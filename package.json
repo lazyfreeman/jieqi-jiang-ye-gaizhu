@@ -1,0 +1,18 @@
+{
+  "name": "random-king-jieqi",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "揭棋，但是将也盖住 - 揭棋变体小游戏（哔哩哔哩 Toy 版）",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.2",
+    "vite": "^6.2.0",
+    "vitest": "^3.0.8"
+  }
+}

@@ -1,0 +1,1001 @@
+import { describe, expect, it } from 'vitest';
+import { chooseAiMove } from './ai';
+import {
+  applyMove,
+  BOARD_COLS,
+  BOARD_ROWS,
+  computeDynamicPalace,
+  createInitialState,
+  getAllLegalMoves,
+  getApparentSide,
+  getBlockedMoveThreats,
+  getCheckingPieces,
+  getLegalMovesForPiece,
+  getPseudoLegalMovesForPiece,
+  getRuleWarning,
+  isSideInCheck,
+  isSquareAttackedBySide,
+  NATURAL_LIMIT_PLIES,
+  NATURAL_LIMIT_WARN_PLIES,
+  oppositeSide,
+} from './rules';
+import type { Coord, GameState, Piece, PieceType, Side } from './types';
+
+function createEmptyState(turn: Side = 'red'): GameState {
+  return {
+    board: Array.from({ length: 10 }, () => Array<Piece | null>(9).fill(null)),
+    turn,
+    palaces: { red: null, black: null },
+    winner: null,
+    winReason: null,
+    draw: false,
+    drawReason: null,
+    captured: { red: [], black: [] },
+    history: [],
+    lastMove: null,
+    lastEvents: [],
+    inCheck: { red: false, black: false },
+    moveCount: 0,
+    positionKeys: [],
+    lastProgressPly: 0,
+  };
+}
+
+function putPiece(
+  state: GameState,
+  opts: {
+    id: number;
+    row: number;
+    col: number;
+    owner: Side;
+    type: PieceType;
+    slotSide?: Side;
+    slotType?: PieceType;
+    revealed?: boolean;
+  }
+): Piece {
+  const piece: Piece = {
+    id: opts.id,
+    row: opts.row,
+    col: opts.col,
+    owner: opts.owner,
+    type: opts.type,
+    slotSide: opts.slotSide ?? opts.owner,
+    slotType: opts.slotType ?? opts.type,
+    revealed: opts.revealed ?? true,
+  };
+  state.board[opts.row][opts.col] = piece;
+  return piece;
+}
+
+describe('揭棋，但是将也盖住 核心规则引擎', () => {
+  it('开局应正确混洗 32 枚棋子（包含红帅与黑将）并全部背面朝上', () => {
+    const state = createInitialState(() => 0.37);
+    const pieces: Piece[] = [];
+    for (let r = 0; r < 10; r++) {
+      for (let c = 0; c < 9; c++) {
+        const p = state.board[r][c];
+        if (p) pieces.push(p);
+      }
+    }
+    expect(pieces).toHaveLength(32);
+    expect(pieces.every((p) => !p.revealed)).toBe(true);
+    expect(pieces.filter((p) => p.type === 'king' && p.owner === 'red')).toHaveLength(1);
+    expect(pieces.filter((p) => p.type === 'king' && p.owner === 'black')).toHaveLength(1);
+    expect(state.palaces.red).toBeNull();
+    expect(state.palaces.black).toBeNull();
+  });
+
+  it('动态九宫格在盘中居中生成，在边角自动向盘内偏移保持完整 3×3', () => {
+    // 盘中 (5, 4) -> rows 4..6, cols 3..5
+    expect(computeDynamicPalace(5, 4)).toEqual({
+      minRow: 4,
+      maxRow: 6,
+      minCol: 3,
+      maxCol: 5,
+      origin: { row: 5, col: 4 },
+    });
+
+    // 左上角 (0, 0) -> rows 0..2, cols 0..2
+    expect(computeDynamicPalace(0, 0)).toEqual({
+      minRow: 0,
+      maxRow: 2,
+      minCol: 0,
+      maxCol: 2,
+      origin: { row: 0, col: 0 },
+    });
+
+    // 右下角 (9, 8) -> rows 7..9, cols 6..8
+    expect(computeDynamicPalace(9, 8)).toEqual({
+      minRow: 7,
+      maxRow: 9,
+      minCol: 6,
+      maxCol: 8,
+      origin: { row: 9, col: 8 },
+    });
+
+    // 贴左边 (4, 0) -> rows 3..5, cols 0..2
+    expect(computeDynamicPalace(4, 0)).toEqual({
+      minRow: 3,
+      maxRow: 5,
+      minCol: 0,
+      maxCol: 2,
+      origin: { row: 4, col: 0 },
+    });
+  });
+
+  it('翻出己方老将时生成动态九宫格，且之后老将不能走出该九宫格', () => {
+    const state = createEmptyState('red');
+    // 红方车位 (9, 0) 藏着红帅
+    putPiece(state, {
+      id: 1,
+      row: 9,
+      col: 0,
+      owner: 'red',
+      type: 'king',
+      slotSide: 'red',
+      slotType: 'chariot',
+      revealed: false,
+    });
+    // 给黑方放一个明子避免困毙判负
+    putPiece(state, { id: 2, row: 0, col: 8, owner: 'black', type: 'chariot', revealed: true });
+
+    // 红方按车位走法直冲到 (5, 0) 翻出红帅
+    const next = applyMove(state, { row: 9, col: 0 }, { row: 5, col: 0 });
+    expect(next.palaces.red).toEqual({
+      minRow: 4,
+      maxRow: 6,
+      minCol: 0,
+      maxCol: 2,
+      origin: { row: 5, col: 0 },
+    });
+    expect(next.lastEvents.some((e) => e.kind === 'palace_spawn_ally')).toBe(true);
+
+    // 验证红帅在 (5,0) 的合法步数：(4,0), (6,0), (5,1)
+    const redKing = next.board[5][0]!;
+    const kingMoves = getLegalMovesForPiece(next, redKing);
+    expect(kingMoves).toHaveLength(3);
+
+    // 把红帅移动到九宫边缘 (4,0)，验证不能往上走到 (3,0)
+    next.turn = 'red';
+    const next2 = applyMove(next, { row: 5, col: 0 }, { row: 4, col: 0 });
+    const kingAtTopEdge = next2.board[4][0]!;
+    const edgeMoves = getLegalMovesForPiece(next2, kingAtTopEdge);
+    expect(edgeMoves.some((m) => m.row === 3 && m.col === 0)).toBe(false);
+    expect(edgeMoves).toEqual(
+      expect.arrayContaining([
+        { row: 5, col: 0 },
+        { row: 4, col: 1 },
+      ])
+    );
+  });
+
+  it('暗子翻出对方老将时（卧底叛变）：归对方所有并立即生成对方动态九宫格', () => {
+    const state = createEmptyState('red');
+    putPiece(state, {
+      id: 1,
+      row: 6,
+      col: 4,
+      owner: 'black',
+      type: 'king',
+      slotSide: 'red',
+      slotType: 'soldier',
+      revealed: false,
+    });
+    putPiece(state, { id: 2, row: 9, col: 0, owner: 'red', type: 'chariot', revealed: true });
+
+    const next = applyMove(state, { row: 6, col: 4 }, { row: 5, col: 4 });
+    expect(next.board[5][4]?.owner).toBe('black');
+    expect(next.board[5][4]?.revealed).toBe(true);
+    expect(next.palaces.black).toEqual({
+      minRow: 4,
+      maxRow: 6,
+      minCol: 3,
+      maxCol: 5,
+      origin: { row: 5, col: 4 },
+    });
+    expect(next.lastEvents.some((e) => e.kind === 'palace_spawn_enemy')).toBe(true);
+  });
+
+  it('揭棋自由规则：翻出后的仕全盘斜走、相可过河走田字（仍判塞象眼）', () => {
+    const state = createEmptyState('red');
+    const advisor = putPiece(state, { id: 1, row: 3, col: 2, owner: 'red', type: 'advisor' });
+    expect(getLegalMovesForPiece(state, advisor)).toHaveLength(4);
+
+    // 红相在 (5, 4)，可过河走到 (3, 2) 和 (3, 6)
+    const elephant = putPiece(state, { id: 2, row: 5, col: 4, owner: 'red', type: 'elephant' });
+    // 堵住左上象眼 (4, 3)
+    putPiece(state, { id: 3, row: 4, col: 3, owner: 'black', type: 'soldier' });
+    const eleMoves = getLegalMovesForPiece(state, elephant);
+    expect(eleMoves.some((m) => m.row === 3 && m.col === 2)).toBe(false); // 被塞象眼
+    expect(eleMoves.some((m) => m.row === 3 && m.col === 6)).toBe(true); // 成功过河
+  });
+
+  it('盲吃对方暗将直接获胜；误杀己方暗将直接判负', () => {
+    // 1. 盲吃敌方暗将 -> 红胜
+    const s1 = createEmptyState('red');
+    putPiece(s1, { id: 1, row: 5, col: 0, owner: 'red', type: 'chariot', revealed: true });
+    putPiece(s1, {
+      id: 2,
+      row: 0,
+      col: 0,
+      owner: 'black',
+      type: 'king',
+      slotSide: 'black',
+      slotType: 'chariot',
+      revealed: false,
+    });
+    const r1 = applyMove(s1, { row: 5, col: 0 }, { row: 0, col: 0 });
+    expect(r1.winner).toBe('red');
+    expect(r1.lastEvents.some((e) => e.kind === 'win_blind_king')).toBe(true);
+
+    // 2. 误杀己方藏在黑方半场的暗帅 -> 黑胜
+    const s2 = createEmptyState('red');
+    putPiece(s2, { id: 1, row: 5, col: 0, owner: 'red', type: 'chariot', revealed: true });
+    putPiece(s2, {
+      id: 2,
+      row: 0,
+      col: 0,
+      owner: 'red',
+      type: 'king',
+      slotSide: 'black',
+      slotType: 'chariot',
+      revealed: false,
+    });
+    const r2 = applyMove(s2, { row: 5, col: 0 }, { row: 0, col: 0 });
+    expect(r2.winner).toBe('black');
+    expect(r2.lastEvents.some((e) => e.kind === 'lose_self_king')).toBe(true);
+  });
+
+  it('将帅照面（飞将）可直接跨盘吃将获胜', () => {
+    const state = createEmptyState('red');
+    state.palaces.red = computeDynamicPalace(8, 4);
+    state.palaces.black = computeDynamicPalace(1, 4);
+    putPiece(state, { id: 1, row: 8, col: 4, owner: 'red', type: 'king', revealed: true });
+    putPiece(state, { id: 2, row: 1, col: 4, owner: 'black', type: 'king', revealed: true });
+
+    const next = applyMove(state, { row: 8, col: 4 }, { row: 1, col: 4 });
+    expect(next.winner).toBe('red');
+    expect(next.lastEvents.some((e) => e.kind === 'win_flying_general')).toBe(true);
+  });
+
+  it('同行照面同样算照将：横向飞将可直接吃将获胜，有阻隔或主动送照面则不行', () => {
+    const state = createEmptyState('red');
+    state.palaces.red = computeDynamicPalace(4, 3);
+    state.palaces.black = computeDynamicPalace(4, 5);
+    putPiece(state, { id: 1, row: 4, col: 3, owner: 'red', type: 'king', revealed: true });
+    putPiece(state, { id: 2, row: 4, col: 5, owner: 'black', type: 'king', revealed: true });
+
+    // 同行无阻隔：双方都被照将，且红方可以横向飞将斩首
+    expect(isSideInCheck(state, 'red')).toBe(true);
+    expect(isSideInCheck(state, 'black')).toBe(true);
+    expect(getCheckingPieces(state, 'red').map((p) => p.id)).toEqual([2]);
+
+    const next = applyMove(state, { row: 4, col: 3 }, { row: 4, col: 5 });
+    expect(next.winner).toBe('red');
+    expect(next.lastEvents.some((e) => e.kind === 'win_flying_general')).toBe(true);
+
+    // 同行中间有棋子阻隔：不算照将，也不能横向飞将
+    const blocked = createEmptyState('red');
+    blocked.palaces.red = computeDynamicPalace(4, 3);
+    blocked.palaces.black = computeDynamicPalace(4, 5);
+    putPiece(blocked, { id: 1, row: 4, col: 3, owner: 'red', type: 'king', revealed: true });
+    putPiece(blocked, { id: 2, row: 4, col: 5, owner: 'black', type: 'king', revealed: true });
+    putPiece(blocked, { id: 3, row: 4, col: 4, owner: 'black', type: 'soldier', revealed: true });
+    expect(isSideInCheck(blocked, 'red')).toBe(false);
+    expect(isSideInCheck(blocked, 'black')).toBe(false);
+    expect(
+      getLegalMovesForPiece(blocked, blocked.board[4][3]!).some((m) => m.row === 4 && m.col === 5)
+    ).toBe(false);
+
+    // 主动走成同行照面属于送将，必须被过滤
+    const approach = createEmptyState('red');
+    approach.palaces.red = computeDynamicPalace(3, 3);
+    approach.palaces.black = computeDynamicPalace(4, 5);
+    putPiece(approach, { id: 1, row: 3, col: 3, owner: 'red', type: 'king', revealed: true });
+    putPiece(approach, { id: 2, row: 4, col: 5, owner: 'black', type: 'king', revealed: true });
+    expect(
+      getLegalMovesForPiece(approach, approach.board[3][3]!).some(
+        (m) => m.row === 4 && m.col === 3
+      )
+    ).toBe(false);
+  });
+
+  it('AI 在三种难度下都能快速返回合法走法', () => {
+    const state = createInitialState(() => 0.25);
+    for (const diff of ['easy', 'medium', 'hard'] as const) {
+      const move = chooseAiMove(state, diff, () => 0.5);
+      expect(move).not.toBeNull();
+      const legal = getAllLegalMoves(state, 'red');
+      expect(
+        legal.some(
+          (m) =>
+            m.from.row === move!.from.row &&
+            m.from.col === move!.from.col &&
+            m.to.row === move!.to.row &&
+            m.to.col === move!.to.col
+        )
+      ).toBe(true);
+    }
+  });
+
+  it('复现对局终局：黑马吃炮架无法解将，不能走子；红傌落位即直接绝杀将死', () => {
+    // 复现用户对局 #57 局面（1-indexed 转 0-indexed）：
+    // 黑将在 (5,7) => (4,6)，动态九宫格由 #1 (6,9) => (5,8) 生成：rows 4..6, cols 6..8
+    // 红炮在 (5,4) => (4,3)，红俥在 (6,6) => (5,5)，红傌从 (6,3) => (5,2) 跳到 (5,5) => (4,4)
+    // 黑馬在 (3,4) => (2,3)，黑車在 (3,5) => (2,4)
+    const state = createEmptyState('red');
+    state.palaces.black = computeDynamicPalace(5, 8);
+    putPiece(state, { id: 1, row: 4, col: 6, owner: 'black', type: 'king', revealed: true });
+    putPiece(state, { id: 2, row: 4, col: 3, owner: 'red', type: 'cannon', revealed: true });
+    putPiece(state, { id: 3, row: 5, col: 5, owner: 'red', type: 'chariot', revealed: true });
+    putPiece(state, { id: 4, row: 5, col: 2, owner: 'red', type: 'horse', revealed: true });
+    putPiece(state, { id: 5, row: 2, col: 3, owner: 'black', type: 'horse', revealed: true });
+    putPiece(state, { id: 6, row: 2, col: 4, owner: 'black', type: 'chariot', revealed: true });
+
+    // 红傌 (5,2) -> (4,4) 构成炮架将军，且黑方所有走法均无法解将，直接判红方绝杀获胜！
+    const next = applyMove(state, { row: 5, col: 2 }, { row: 4, col: 4 });
+    expect(next.inCheck.black).toBe(true);
+    expect(next.winner).toBe('red');
+    expect(next.lastEvents.some((e) => e.kind === 'win_checkmate')).toBe(true);
+    expect(next.lastMove?.notation).toContain('[绝杀]');
+
+    // 即使单独检查黑马在 (2,3) 面对炮将时的合法步数，也不能跳 (4,4) 吃红傌（吃掉后自己仍是炮架）
+    const checkOnlyState = createEmptyState('black');
+    checkOnlyState.palaces.black = computeDynamicPalace(5, 8);
+    putPiece(checkOnlyState, { id: 1, row: 4, col: 6, owner: 'black', type: 'king', revealed: true });
+    putPiece(checkOnlyState, { id: 2, row: 4, col: 3, owner: 'red', type: 'cannon', revealed: true });
+    putPiece(checkOnlyState, { id: 4, row: 4, col: 4, owner: 'red', type: 'horse', revealed: true });
+    const blackHorse = putPiece(checkOnlyState, {
+      id: 5,
+      row: 2,
+      col: 3,
+      owner: 'black',
+      type: 'horse',
+      revealed: true,
+    });
+    const horseMoves = getLegalMovesForPiece(checkOnlyState, blackHorse);
+    expect(horseMoves).toHaveLength(0);
+    // 而黑将可以避让到 (5,6)（此时没有红俥封锁第 5 行，且红傌在 (4,4) 攻击 (5,6) 吗？马腿(4,5)空所以也攻(5,6)）
+    // 但黑将也不能走到 (4,7)（仍在炮线），所以此局面依然无解
+    expect(getAllLegalMoves(checkOnlyState, 'black')).toHaveLength(0);
+  });
+
+  it('被将军时仅允许解将走法：可吃将军子、垫子阻断或老将躲避，禁止无关走法与送将', () => {
+    const state = createEmptyState('black');
+    state.palaces.black = computeDynamicPalace(1, 4);
+    putPiece(state, { id: 1, row: 0, col: 4, owner: 'black', type: 'king', revealed: true });
+    putPiece(state, { id: 2, row: 5, col: 4, owner: 'red', type: 'chariot', revealed: true });
+    const blackChariot = putPiece(state, {
+      id: 3,
+      row: 2,
+      col: 1,
+      owner: 'black',
+      type: 'chariot',
+      revealed: true,
+    });
+    const blackHorse = putPiece(state, {
+      id: 4,
+      row: 0,
+      col: 0,
+      owner: 'black',
+      type: 'horse',
+      revealed: true,
+    });
+
+    // 黑马完全无法解将 -> 0 合法步
+    expect(getLegalMovesForPiece(state, blackHorse)).toHaveLength(0);
+    // 黑车只能横移到 (2,4) 垫将
+    expect(getLegalMovesForPiece(state, blackChariot)).toEqual([{ row: 2, col: 4 }]);
+    // 黑将只能避开第 4 列，走到 (0,3) 或 (0,5)（不能走到 (1,4) 仍在车线）
+    const kingMoves = getLegalMovesForPiece(state, state.board[0][4]!);
+    expect(kingMoves).toEqual(
+      expect.arrayContaining([
+        { row: 0, col: 3 },
+        { row: 0, col: 5 },
+      ])
+    );
+    expect(kingMoves).toHaveLength(2);
+  });
+
+  it('反水翻子自曝明将且无解时，立即判绝杀对方获胜，无需等吃将', () => {
+    // 复现用户对局 #12 局面（0-indexed）：黑方揭兵位 (3,2)->(4,2) 翻出红俥（反水），
+    // 黑将 (6,2) 被 (4,2) 红俥沿第 2 列将军；(5,2)/(7,2) 仍在车线，
+    // (6,1) 又被 (2,1) 红俥封锁，黑方无任何解法 -> 立即判红方绝杀获胜。
+    const state = createEmptyState('black');
+    state.palaces.black = computeDynamicPalace(6, 1);
+    putPiece(state, { id: 1, row: 6, col: 2, owner: 'black', type: 'king', revealed: true });
+    putPiece(state, { id: 2, row: 2, col: 1, owner: 'red', type: 'chariot', revealed: true });
+    putPiece(state, {
+      id: 3,
+      row: 3,
+      col: 2,
+      owner: 'red',
+      type: 'chariot',
+      slotSide: 'black',
+      slotType: 'soldier',
+      revealed: false,
+    });
+
+    const next = applyMove(state, { row: 3, col: 2 }, { row: 4, col: 2 });
+    expect(next.inCheck.black).toBe(true);
+    expect(next.winner).toBe('red');
+    expect(next.lastEvents.some((e) => e.kind === 'win_checkmate')).toBe(true);
+    expect(next.lastMove?.notation).toContain('[反水]');
+    expect(next.lastMove?.notation).toContain('[绝杀]');
+  });
+
+  it('轮走方可一步斩首自曝敌将时，立即判自曝方负，无需等实际吃将', () => {
+    // 复现用户对局 #33 局面（0-indexed）：红方揭象位 (9,6)->(7,4) 翻出黑車（反水），
+    // 红帅 (3,4) 沿第 4 列直接暴露在黑車 (7,4) 火力下；红帅虽仍可逃 (3,3)/(3,5)，
+    // 但黑方可一步吃帅 -> 立即判红方负。
+    const state = createEmptyState('red');
+    state.palaces.red = computeDynamicPalace(4, 4);
+    putPiece(state, { id: 1, row: 3, col: 4, owner: 'red', type: 'king', revealed: true });
+    putPiece(state, { id: 2, row: 3, col: 2, owner: 'black', type: 'soldier', revealed: true });
+    putPiece(state, {
+      id: 3,
+      row: 9,
+      col: 6,
+      owner: 'black',
+      type: 'chariot',
+      slotSide: 'red',
+      slotType: 'elephant',
+      revealed: false,
+    });
+
+    const next = applyMove(state, { row: 9, col: 6 }, { row: 7, col: 4 });
+    expect(next.inCheck.red).toBe(true);
+    // 红帅仍有逃步（不走“无解绝杀”分支），但黑方一步斩首直接终局
+    expect(getLegalMovesForPiece(next, next.board[3][4]!).length).toBeGreaterThan(0);
+    expect(next.winner).toBe('black');
+    expect(next.lastEvents.some((e) => e.kind === 'win_exposed_king')).toBe(true);
+    expect(next.lastMove?.notation).toContain('[反水]');
+    expect(next.lastMove?.notation).toContain('[自曝斩首]');
+  });
+
+  it('火力被阻隔、明将未自曝时不作斩首裁决，对局继续', () => {
+    const state = createEmptyState('red');
+    state.palaces.red = computeDynamicPalace(4, 4);
+    putPiece(state, { id: 1, row: 3, col: 4, owner: 'red', type: 'king', revealed: true });
+    putPiece(state, { id: 2, row: 5, col: 4, owner: 'black', type: 'soldier', revealed: true });
+    putPiece(state, {
+      id: 3,
+      row: 9,
+      col: 6,
+      owner: 'black',
+      type: 'chariot',
+      slotSide: 'red',
+      slotType: 'elephant',
+      revealed: false,
+    });
+
+    const next = applyMove(state, { row: 9, col: 6 }, { row: 7, col: 4 });
+    expect(next.inCheck.red).toBe(false);
+    expect(next.winner).toBeNull();
+  });
+
+  it('翻子随机出生导致将帅照面时，立即判自曝方负（自动飞将）', () => {
+    // 红方翻出己方帅恰好与黑将同列无阻隔照面：黑方可一步飞将斩首 -> 立即判红负
+    const state = createEmptyState('red');
+    state.palaces.black = computeDynamicPalace(1, 4);
+    putPiece(state, { id: 1, row: 1, col: 4, owner: 'black', type: 'king', revealed: true });
+    putPiece(state, {
+      id: 2,
+      row: 9,
+      col: 4,
+      owner: 'red',
+      type: 'king',
+      slotSide: 'red',
+      slotType: 'chariot',
+      revealed: false,
+    });
+
+    const next = applyMove(state, { row: 9, col: 4 }, { row: 5, col: 4 });
+    expect(next.inCheck.red).toBe(true);
+    expect(next.winner).toBe('black');
+    expect(next.lastEvents.some((e) => e.kind === 'win_flying_general')).toBe(true);
+    expect(next.lastMove?.notation).toContain('[飞将]');
+  });
+
+  it('禁止送将与将帅照面（含白脸将绝杀与牵制子不可离位）', () => {
+    const state = createEmptyState('red');
+    state.palaces.red = computeDynamicPalace(8, 4);
+    state.palaces.black = computeDynamicPalace(1, 4);
+    putPiece(state, { id: 1, row: 8, col: 4, owner: 'red', type: 'king', revealed: true });
+    putPiece(state, { id: 2, row: 0, col: 3, owner: 'black', type: 'king', revealed: true });
+    // 红车在 (1, 0) 封住第 1 行，红另一车从 (2, 8) -> (0, 8) 将军形成白脸将绝杀
+    putPiece(state, { id: 3, row: 1, col: 0, owner: 'red', type: 'chariot', revealed: true });
+    putPiece(state, { id: 4, row: 2, col: 8, owner: 'red', type: 'chariot', revealed: true });
+
+    // 黑将无法向右走到 (0,4)（会与红帅 (8,4) 照面），也无法下移到 (1,3)（红车封锁）
+    const next = applyMove(state, { row: 2, col: 8 }, { row: 0, col: 8 });
+    expect(next.winner).toBe('red');
+    expect(next.lastEvents.some((e) => e.kind === 'win_checkmate')).toBe(true);
+
+    // 验证牵制：双方明将同列，中间仅有己方暗子阻挡时，该暗子不能离开该列
+    const pinState = createEmptyState('red');
+    pinState.palaces.red = computeDynamicPalace(8, 4);
+    pinState.palaces.black = computeDynamicPalace(1, 4);
+    putPiece(pinState, { id: 1, row: 8, col: 4, owner: 'red', type: 'king', revealed: true });
+    putPiece(pinState, { id: 2, row: 1, col: 4, owner: 'black', type: 'king', revealed: true });
+    const pinnedDark = putPiece(pinState, {
+      id: 3,
+      row: 6,
+      col: 4,
+      owner: 'black', // 哪怕里面藏着黑子，也绝不泄漏身份
+      type: 'chariot',
+      slotSide: 'red',
+      slotType: 'chariot',
+      revealed: false,
+    });
+    const pinnedMoves = getLegalMovesForPiece(pinState, pinnedDark);
+    // 只能沿第 4 列直走，不能横移离开第 4 列
+    expect(pinnedMoves.every((m) => m.col === 4)).toBe(true);
+    expect(pinnedMoves.length).toBeGreaterThan(0);
+  });
+
+  it('困毙判定：未被将军但所有走法都会送将时，立即判对方困毙获胜', () => {
+    const state = createEmptyState('red');
+    state.palaces.red = computeDynamicPalace(8, 4);
+    state.palaces.black = computeDynamicPalace(1, 4);
+    putPiece(state, { id: 1, row: 8, col: 4, owner: 'red', type: 'king', revealed: true });
+    putPiece(state, { id: 2, row: 0, col: 3, owner: 'black', type: 'king', revealed: true });
+    // 红车从 (2, 0) 移动到 (1, 0) 封住第 1 行；同时红帅在 (8, 4) 封住第 4 列
+    // 黑将未被将军，但 (0, 4) 照面、(1, 3) 送车，无合法走法 -> 红方困毙胜！
+    putPiece(state, { id: 3, row: 2, col: 0, owner: 'red', type: 'chariot', revealed: true });
+
+    const next = applyMove(state, { row: 2, col: 0 }, { row: 1, col: 0 });
+    expect(next.inCheck.black).toBe(false);
+    expect(next.winner).toBe('red');
+    expect(next.lastEvents.some((e) => e.kind === 'win_no_moves')).toBe(true);
+    expect(next.lastMove?.notation).toContain('[困毙]');
+  });
+
+  it('快速攻击检测 isSquareAttackedBySide 与暴力伪合法走法在随机盘面上 100% 等价', () => {
+    let seed = 1234567;
+    const rng = (): number => {
+      seed = (seed * 1664525 + 1013904223) >>> 0;
+      return seed / 0x100000000;
+    };
+
+    const bruteAttacked = (
+      s: GameState,
+      tr: number,
+      tc: number,
+      attackerSide: Side
+    ): boolean => {
+      for (let r = 0; r < BOARD_ROWS; r++) {
+        for (let c = 0; c < BOARD_COLS; c++) {
+          const p = s.board[r][c];
+          if (!p || getApparentSide(p) !== attackerSide) continue;
+          const moves = getPseudoLegalMovesForPiece(s, p);
+          if (moves.some((m) => m.row === tr && m.col === tc)) {
+            return true;
+          }
+        }
+      }
+      return false;
+    };
+
+    for (let trial = 0; trial < 80; trial++) {
+      let s = createInitialState(rng);
+      // 随机推进若干步以制造明暗混杂与动态九宫格局面
+      for (let step = 0; step < 25 && !s.winner; step++) {
+        const all = getAllLegalMoves(s, s.turn);
+        if (all.length === 0) break;
+        const pick = all[Math.floor(rng() * all.length)];
+        s = applyMove(s, pick.from, pick.to);
+      }
+
+      for (const side of ['red', 'black'] as const) {
+        const attacker = oppositeSide(side);
+        // 检验每个被己方占据的格子（含明将、明子、暗子）的吃子攻击判定是否 100% 一致
+        for (let r = 0; r < BOARD_ROWS; r++) {
+          for (let c = 0; c < BOARD_COLS; c++) {
+            const p = s.board[r][c];
+            if (!p || getApparentSide(p) !== side) continue;
+            expect(isSquareAttackedBySide(s, r, c, attacker)).toBe(
+              bruteAttacked(s, r, c, attacker)
+            );
+          }
+        }
+        // 同时检验 isSideInCheck
+        expect(isSideInCheck(s, side)).toBe(
+          s.board.flat().some(
+            (p) =>
+              p &&
+              p.revealed &&
+              p.owner === side &&
+              p.type === 'king' &&
+              bruteAttacked(s, p.row, p.col, attacker)
+          )
+        );
+      }
+    }
+  });
+
+  it('AI 在有一步绝杀时能够直接走出将死走法', () => {
+    const state = createEmptyState('red');
+    state.palaces.black = computeDynamicPalace(5, 8);
+    putPiece(state, { id: 1, row: 4, col: 6, owner: 'black', type: 'king', revealed: true });
+    putPiece(state, { id: 2, row: 4, col: 3, owner: 'red', type: 'cannon', revealed: true });
+    putPiece(state, { id: 3, row: 5, col: 5, owner: 'red', type: 'chariot', revealed: true });
+    putPiece(state, { id: 4, row: 5, col: 2, owner: 'red', type: 'horse', revealed: true });
+    putPiece(state, { id: 5, row: 2, col: 3, owner: 'black', type: 'horse', revealed: true });
+
+    const mv = chooseAiMove(state, 'medium', () => 0.5);
+    expect(mv).not.toBeNull();
+    const after = applyMove(state, mv!.from, mv!.to);
+    expect(after.winner).toBe('red');
+    expect(after.lastEvents.some((e) => e.kind === 'win_checkmate')).toBe(true);
+  });
+
+  it('威胁来源分析：准确标出将军暗子、暗马封锁格与将帅照面来源', () => {
+    const state = createEmptyState('red');
+    state.palaces.red = computeDynamicPalace(1, 4);
+    state.palaces.black = computeDynamicPalace(7, 4);
+
+    const redKing = putPiece(state, { id: 1, row: 1, col: 4, owner: 'red', type: 'king', revealed: true });
+    putPiece(state, { id: 2, row: 7, col: 5, owner: 'black', type: 'king', revealed: true });
+    // (0,3) 黑方暗士位正在将军红帅；(0,1) 与 (0,7) 黑方暗马位封锁 (1,3) 与 (1,5)
+    putPiece(state, {
+      id: 3,
+      row: 0,
+      col: 3,
+      owner: 'red', // 隐藏身份是红子，也不应影响公开攻击判定
+      type: 'soldier',
+      slotSide: 'black',
+      slotType: 'advisor',
+      revealed: false,
+    });
+    putPiece(state, {
+      id: 4,
+      row: 0,
+      col: 1,
+      owner: 'red',
+      type: 'soldier',
+      slotSide: 'black',
+      slotType: 'horse',
+      revealed: false,
+    });
+    putPiece(state, {
+      id: 5,
+      row: 0,
+      col: 7,
+      owner: 'black',
+      type: 'chariot',
+      slotSide: 'black',
+      slotType: 'horse',
+      revealed: false,
+    });
+
+    // 当前将军来源应是 (0,3) 暗士
+    const checkers = getCheckingPieces(state, 'red');
+    expect(checkers.map((p) => p.id)).toEqual([3]);
+
+    // 红帅左移 (1,3) 应被 (0,1) 暗马封锁
+    const leftThreat = getBlockedMoveThreats(state, redKing, { row: 1, col: 3 });
+    expect(leftThreat?.kingPos).toEqual({ row: 1, col: 3 });
+    expect(leftThreat?.attackers.map((p) => p.id)).toEqual([4]);
+
+    // 红帅右移 (1,5) 同时被 (0,7) 暗马与 (7,5) 黑将照面封锁
+    const rightThreat = getBlockedMoveThreats(state, redKing, { row: 1, col: 5 });
+    expect(rightThreat?.kingPos).toEqual({ row: 1, col: 5 });
+    expect(rightThreat?.attackers.map((p) => p.id).sort()).toEqual([2, 5]);
+  });
+
+  it('普通三次重复局面判和', () => {
+    const state = createEmptyState('red');
+    state.palaces.red = computeDynamicPalace(9, 4);
+    state.palaces.black = computeDynamicPalace(0, 3);
+    putPiece(state, { id: 1, row: 9, col: 4, owner: 'red', type: 'king', revealed: true });
+    putPiece(state, { id: 2, row: 0, col: 3, owner: 'black', type: 'king', revealed: true });
+
+    const moves: Array<[Coord, Coord]> = [
+      [{ row: 9, col: 4 }, { row: 9, col: 5 }],
+      [{ row: 0, col: 3 }, { row: 0, col: 2 }],
+      [{ row: 9, col: 5 }, { row: 9, col: 4 }],
+      [{ row: 0, col: 2 }, { row: 0, col: 3 }],
+      [{ row: 9, col: 4 }, { row: 9, col: 5 }],
+      [{ row: 0, col: 3 }, { row: 0, col: 2 }],
+      [{ row: 9, col: 5 }, { row: 9, col: 4 }],
+      [{ row: 0, col: 2 }, { row: 0, col: 3 }],
+    ];
+
+    let s = state;
+    for (const [from, to] of moves) {
+      s = applyMove(s, from, to);
+    }
+
+    expect(s.winner).toBeNull();
+    expect(s.draw).toBe(true);
+    expect(s.drawReason).toContain('三次');
+    expect(s.lastEvents.some((e) => e.kind === 'draw_repetition')).toBe(true);
+    expect(s.lastMove?.notation).toContain('[和棋]');
+  });
+
+  it('长捉判和：一方连续威胁同一敌子、对方连续逃避，三次重复后判和', () => {
+    const state = createEmptyState('red');
+    state.palaces.red = computeDynamicPalace(9, 0);
+    state.palaces.black = computeDynamicPalace(0, 8);
+    putPiece(state, { id: 1, row: 9, col: 0, owner: 'red', type: 'king', revealed: true });
+    putPiece(state, { id: 2, row: 0, col: 8, owner: 'black', type: 'king', revealed: true });
+    // 红车在两条竖线之间来回，始终威胁同一名黑卒；黑卒左右逃避
+    putPiece(state, { id: 3, row: 4, col: 2, owner: 'red', type: 'chariot', revealed: true });
+    putPiece(state, { id: 4, row: 5, col: 1, owner: 'black', type: 'soldier', revealed: true });
+
+    const moves: Array<[Coord, Coord]> = [
+      [{ row: 4, col: 2 }, { row: 4, col: 1 }],
+      [{ row: 5, col: 1 }, { row: 5, col: 2 }],
+      [{ row: 4, col: 1 }, { row: 4, col: 2 }],
+      [{ row: 5, col: 2 }, { row: 5, col: 1 }],
+      [{ row: 4, col: 2 }, { row: 4, col: 1 }],
+      [{ row: 5, col: 1 }, { row: 5, col: 2 }],
+      [{ row: 4, col: 1 }, { row: 4, col: 2 }],
+      [{ row: 5, col: 2 }, { row: 5, col: 1 }],
+    ];
+
+    let s = state;
+    for (const [from, to] of moves) {
+      s = applyMove(s, from, to);
+    }
+
+    expect(s.winner).toBeNull();
+    expect(s.draw).toBe(true);
+    expect(s.drawReason).toContain('长捉');
+    expect(s.lastEvents.some((e) => e.kind === 'draw_perpetual_chase')).toBe(true);
+  });
+
+  it('长将判负：循环内一方每步将军，三次重复后判长将方负', () => {
+    const state = createEmptyState('red');
+    state.palaces.red = computeDynamicPalace(9, 5);
+    state.palaces.black = computeDynamicPalace(0, 3);
+    putPiece(state, { id: 1, row: 9, col: 5, owner: 'red', type: 'king', revealed: true });
+    putPiece(state, { id: 2, row: 0, col: 3, owner: 'black', type: 'king', revealed: true });
+    // 红车沿两列来回将军，黑将左右躲避
+    putPiece(state, { id: 3, row: 2, col: 2, owner: 'red', type: 'chariot', revealed: true });
+
+    const moves: Array<[Coord, Coord]> = [
+      [{ row: 2, col: 2 }, { row: 2, col: 3 }],
+      [{ row: 0, col: 3 }, { row: 0, col: 4 }],
+      [{ row: 2, col: 3 }, { row: 2, col: 4 }],
+      [{ row: 0, col: 4 }, { row: 0, col: 3 }],
+      [{ row: 2, col: 4 }, { row: 2, col: 3 }],
+      [{ row: 0, col: 3 }, { row: 0, col: 4 }],
+      [{ row: 2, col: 3 }, { row: 2, col: 4 }],
+      [{ row: 0, col: 4 }, { row: 0, col: 3 }],
+      [{ row: 2, col: 4 }, { row: 2, col: 3 }],
+    ];
+
+    let s = state;
+    for (const [from, to] of moves) {
+      s = applyMove(s, from, to);
+    }
+
+    expect(s.draw).toBe(false);
+    expect(s.winner).toBe('black');
+    expect(s.winReason).toContain('长将');
+    expect(s.lastEvents.some((e) => e.kind === 'lose_perpetual_check')).toBe(true);
+    expect(s.lastMove?.notation).toContain('[长将判负]');
+  });
+
+  it('自然限着：120 步无吃子且无翻子判和', () => {
+    const state = createEmptyState('red');
+    state.palaces.red = computeDynamicPalace(9, 4);
+    state.palaces.black = computeDynamicPalace(0, 3);
+    putPiece(state, { id: 1, row: 9, col: 4, owner: 'red', type: 'king', revealed: true });
+    putPiece(state, { id: 2, row: 0, col: 3, owner: 'black', type: 'king', revealed: true });
+    state.moveCount = 119;
+    state.lastProgressPly = 0;
+
+    const next = applyMove(state, { row: 9, col: 4 }, { row: 9, col: 5 });
+
+    expect(next.winner).toBeNull();
+    expect(next.draw).toBe(true);
+    expect(next.drawReason).toContain('自然限着');
+    expect(next.lastEvents.some((e) => e.kind === 'draw_natural_limit')).toBe(true);
+  });
+
+  it('长将提前预警：提前 4 步（第 2 次重复）即触发预警，最后 1 步升级为紧急警告并标出危险走法', () => {
+    const state = createEmptyState('red');
+    state.palaces.red = computeDynamicPalace(9, 5);
+    state.palaces.black = computeDynamicPalace(0, 3);
+    putPiece(state, { id: 1, row: 9, col: 5, owner: 'red', type: 'king', revealed: true });
+    putPiece(state, { id: 2, row: 0, col: 3, owner: 'black', type: 'king', revealed: true });
+    putPiece(state, { id: 3, row: 2, col: 2, owner: 'red', type: 'chariot', revealed: true });
+
+    const moves: Array<[Coord, Coord]> = [
+      [{ row: 2, col: 2 }, { row: 2, col: 3 }], // #1
+      [{ row: 0, col: 3 }, { row: 0, col: 4 }], // #2
+      [{ row: 2, col: 3 }, { row: 2, col: 4 }], // #3
+      [{ row: 0, col: 4 }, { row: 0, col: 3 }], // #4
+      [{ row: 2, col: 4 }, { row: 2, col: 3 }], // #5 (第2次重复，距判负还剩4步)
+      [{ row: 0, col: 3 }, { row: 0, col: 4 }], // #6 (距判负还剩3步)
+      [{ row: 2, col: 3 }, { row: 2, col: 4 }], // #7 (距判负还剩2步)
+      [{ row: 0, col: 4 }, { row: 0, col: 3 }], // #8 (距判负仅剩1步)
+      [{ row: 2, col: 4 }, { row: 2, col: 3 }], // #9 (触发长将判负)
+    ];
+
+    let s = state;
+    // 前 4 步尚未构成重复，不应误报
+    for (let i = 0; i < 4; i++) {
+      s = applyMove(s, moves[i][0], moves[i][1]);
+      expect(getRuleWarning(s)).toBeNull();
+    }
+
+    // 第 5、6、7 步（提前 4、3、2 步）应持续发出长将预警
+    for (let i = 4; i < 7; i++) {
+      s = applyMove(s, moves[i][0], moves[i][1]);
+      const warn = getRuleWarning(s);
+      expect(warn).not.toBeNull();
+      expect(warn?.kind).toBe('lose_perpetual_check');
+      expect(warn?.urgency).toBe('upcoming');
+      expect(warn?.tone).toBe('danger');
+      expect(warn?.losingSide).toBe('red');
+      expect(warn?.repetitionCount).toBe(2);
+      expect(warn?.triggerMoves).toHaveLength(0);
+    }
+
+    // 第 8 步（提前 1 步，轮到红方）：升级为紧急警告并精确标出 (2,4)->(2,3)
+    s = applyMove(s, moves[7][0], moves[7][1]);
+    const imminent = getRuleWarning(s);
+    expect(imminent).not.toBeNull();
+    expect(imminent?.kind).toBe('lose_perpetual_check');
+    expect(imminent?.urgency).toBe('imminent');
+    expect(imminent?.tone).toBe('danger');
+    expect(imminent?.losingSide).toBe('red');
+    expect(imminent?.triggerMoves).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          from: { row: 2, col: 4 },
+          to: { row: 2, col: 3 },
+          kind: 'lose_perpetual_check',
+          winner: 'black',
+        }),
+      ])
+    );
+
+    // 若红方此时变着不重复（如车平 (2,5)），预警立即解除
+    const deviated = applyMove(s, { row: 2, col: 4 }, { row: 2, col: 5 });
+    expect(deviated.winner).toBeNull();
+    expect(getRuleWarning(deviated)).toBeNull();
+
+    // 若红方坚持走危险步 #9，立即触发长将判负且终局后预警清空
+    const ended = applyMove(s, moves[8][0], moves[8][1]);
+    expect(ended.winner).toBe('black');
+    expect(getRuleWarning(ended)).toBeNull();
+  });
+
+  it('长捉与普通三次重复提前预警：第 2 次重复起持续提示，最后 1 步标出触发和棋的落点', () => {
+    // 1. 长捉场景
+    const chaseState = createEmptyState('red');
+    chaseState.palaces.red = computeDynamicPalace(9, 0);
+    chaseState.palaces.black = computeDynamicPalace(0, 8);
+    putPiece(chaseState, { id: 1, row: 9, col: 0, owner: 'red', type: 'king', revealed: true });
+    putPiece(chaseState, { id: 2, row: 0, col: 8, owner: 'black', type: 'king', revealed: true });
+    putPiece(chaseState, { id: 3, row: 4, col: 2, owner: 'red', type: 'chariot', revealed: true });
+    putPiece(chaseState, { id: 4, row: 5, col: 1, owner: 'black', type: 'soldier', revealed: true });
+
+    const chaseMoves: Array<[Coord, Coord]> = [
+      [{ row: 4, col: 2 }, { row: 4, col: 1 }],
+      [{ row: 5, col: 1 }, { row: 5, col: 2 }],
+      [{ row: 4, col: 1 }, { row: 4, col: 2 }],
+      [{ row: 5, col: 2 }, { row: 5, col: 1 }], // #4: 第2次重复（提前4步）
+      [{ row: 4, col: 2 }, { row: 4, col: 1 }], // #5
+      [{ row: 5, col: 1 }, { row: 5, col: 2 }], // #6
+      [{ row: 4, col: 1 }, { row: 4, col: 2 }], // #7: 提前1步，轮到黑方
+    ];
+
+    let cs = chaseState;
+    for (let i = 0; i < 4; i++) {
+      cs = applyMove(cs, chaseMoves[i][0], chaseMoves[i][1]);
+    }
+    const chaseUpcoming = getRuleWarning(cs);
+    expect(chaseUpcoming?.kind).toBe('draw_perpetual_chase');
+    expect(chaseUpcoming?.urgency).toBe('upcoming');
+    expect(chaseUpcoming?.tone).toBe('warning');
+    expect(chaseUpcoming?.chaseActor).toBe('红方长捉');
+
+    for (let i = 4; i < 7; i++) {
+      cs = applyMove(cs, chaseMoves[i][0], chaseMoves[i][1]);
+    }
+    const chaseImminent = getRuleWarning(cs);
+    expect(chaseImminent?.kind).toBe('draw_perpetual_chase');
+    expect(chaseImminent?.urgency).toBe('imminent');
+    expect(chaseImminent?.chaseActor).toBe('红方长捉');
+    expect(chaseImminent?.triggerMoves).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          from: { row: 5, col: 2 },
+          to: { row: 5, col: 1 },
+          kind: 'draw_perpetual_chase',
+          winner: null,
+        }),
+      ])
+    );
+
+    // 2. 普通三次重复场景
+    const repState = createEmptyState('red');
+    repState.palaces.red = computeDynamicPalace(9, 4);
+    repState.palaces.black = computeDynamicPalace(0, 3);
+    putPiece(repState, { id: 1, row: 9, col: 4, owner: 'red', type: 'king', revealed: true });
+    putPiece(repState, { id: 2, row: 0, col: 3, owner: 'black', type: 'king', revealed: true });
+
+    const repMoves: Array<[Coord, Coord]> = [
+      [{ row: 9, col: 4 }, { row: 9, col: 5 }],
+      [{ row: 0, col: 3 }, { row: 0, col: 2 }],
+      [{ row: 9, col: 5 }, { row: 9, col: 4 }],
+      [{ row: 0, col: 2 }, { row: 0, col: 3 }], // #4: 提前4步
+      [{ row: 9, col: 4 }, { row: 9, col: 5 }], // #5
+      [{ row: 0, col: 3 }, { row: 0, col: 2 }], // #6
+      [{ row: 9, col: 5 }, { row: 9, col: 4 }], // #7: 提前1步
+    ];
+
+    let rs = repState;
+    for (let i = 0; i < 4; i++) {
+      rs = applyMove(rs, repMoves[i][0], repMoves[i][1]);
+    }
+    expect(getRuleWarning(rs)?.kind).toBe('draw_repetition');
+    expect(getRuleWarning(rs)?.urgency).toBe('upcoming');
+
+    for (let i = 4; i < 7; i++) {
+      rs = applyMove(rs, repMoves[i][0], repMoves[i][1]);
+    }
+    const repImminent = getRuleWarning(rs);
+    expect(repImminent?.kind).toBe('draw_repetition');
+    expect(repImminent?.urgency).toBe('imminent');
+    expect(repImminent?.triggerMoves).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          from: { row: 0, col: 2 },
+          to: { row: 0, col: 3 },
+          kind: 'draw_repetition',
+          winner: null,
+        }),
+      ])
+    );
+  });
+
+  it('自然限着提前预警：剩余 ≤ 10 步开始倒计时提示，最后 1 步升级为紧急预警，吃子或翻子后解除', () => {
+    const state = createEmptyState('red');
+    state.palaces.red = computeDynamicPalace(9, 4);
+    state.palaces.black = computeDynamicPalace(0, 3);
+    putPiece(state, { id: 1, row: 9, col: 4, owner: 'red', type: 'king', revealed: true });
+    putPiece(state, { id: 2, row: 0, col: 3, owner: 'black', type: 'king', revealed: true });
+    putPiece(state, {
+      id: 3,
+      row: 6,
+      col: 0,
+      owner: 'red',
+      type: 'soldier',
+      slotSide: 'red',
+      slotType: 'soldier',
+      revealed: false,
+    });
+
+    // 剩余 11 步时不提示
+    state.moveCount = NATURAL_LIMIT_PLIES - NATURAL_LIMIT_WARN_PLIES - 1;
+    state.lastProgressPly = 0;
+    expect(getRuleWarning(state)).toBeNull();
+
+    // 剩余 10 步时开始 upcoming 提示
+    state.moveCount = NATURAL_LIMIT_PLIES - NATURAL_LIMIT_WARN_PLIES;
+    const tenLeft = getRuleWarning(state);
+    expect(tenLeft?.kind).toBe('draw_natural_limit');
+    expect(tenLeft?.urgency).toBe('upcoming');
+    expect(tenLeft?.remainingPlies).toBe(NATURAL_LIMIT_WARN_PLIES);
+
+    // 剩余 1 步时升级为 imminent 预警
+    state.moveCount = NATURAL_LIMIT_PLIES - 1;
+    const oneLeft = getRuleWarning(state);
+    expect(oneLeft?.kind).toBe('draw_natural_limit');
+    expect(oneLeft?.urgency).toBe('imminent');
+    expect(oneLeft?.remainingPlies).toBe(1);
+
+    // 走一步翻暗子（有进展）后，不判和且预警立刻清除
+    const progressed = applyMove(state, { row: 6, col: 0 }, { row: 5, col: 0 });
+    expect(progressed.draw).toBe(false);
+    expect(getRuleWarning(progressed)).toBeNull();
+  });
+});

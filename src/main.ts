@@ -1,0 +1,1685 @@
+import './styles.css';
+import { chooseAiMove } from './engine/ai';
+import { buildGameLogFilename, buildGameLogText } from './engine/gameLog';
+import {
+  applyMove,
+  BOARD_COLS,
+  BOARD_ROWS,
+  createInitialState,
+  findRevealedKing,
+  getApparentSide,
+  getBlockedMoveThreats,
+  getCheckingPieces,
+  getLegalMovesForPiece,
+  getPseudoLegalMovesForPiece,
+  getRemainingHiddenPool,
+  getRuleWarning,
+  PIECE_LABELS,
+  REPETITION_LIMIT,
+  sideName,
+} from './engine/rules';
+import type {
+  AiDifficulty,
+  Coord,
+  GameMode,
+  GameState,
+  Palace,
+  Piece,
+  PieceType,
+  RuleWarning,
+  Side,
+} from './engine/types';
+import { sound } from './ui/sound';
+
+type AppView = 'home' | 'game';
+
+interface InspectedThreat {
+  target: Coord;
+  kingPos: Coord;
+  attackers: Piece[];
+}
+
+interface AppStore {
+  view: AppView;
+  mode: GameMode;
+  difficulty: AiDifficulty;
+  pveSide: Side; // 首页人机卡片选择的执棋方
+  humanSide: Side; // 当前人机对局玩家实际执棋方
+  flippedView: boolean;
+  initialState: GameState;
+  gameStartedAt: string;
+  state: GameState;
+  undoStack: GameState[];
+  selected: Coord | null;
+  legalTargets: Coord[];
+  blockedTargets: Coord[];
+  inspectedThreat: InspectedThreat | null;
+  aiThinking: boolean;
+  showMenu: boolean;
+  showRulesModal: boolean;
+  showVictoryModal: boolean;
+  toastMessage: string | null;
+  lastSpawnedPalaceSide: Side | null;
+  lastFlippedCoord: Coord | null;
+  animateLastMove: boolean;
+  ruleWarning: RuleWarning | null;
+}
+
+const initialGameState = createInitialState();
+
+const store: AppStore = {
+  view: 'home',
+  mode: 'pve',
+  difficulty: 'medium',
+  pveSide: 'red',
+  humanSide: 'red',
+  flippedView: false,
+  initialState: initialGameState,
+  gameStartedAt: new Date().toISOString(),
+  state: initialGameState,
+  undoStack: [],
+  selected: null,
+  legalTargets: [],
+  blockedTargets: [],
+  inspectedThreat: null,
+  aiThinking: false,
+  showMenu: false,
+  showRulesModal: false,
+  showVictoryModal: false,
+  toastMessage: null,
+  lastSpawnedPalaceSide: null,
+  lastFlippedCoord: null,
+  animateLastMove: false,
+  ruleWarning: null,
+};
+
+let aiTimer: number | null = null;
+let toastTimer: number | null = null;
+let victoryModalTimer: number | null = null;
+
+const VICTORY_MODAL_DELAY_MS = 1600;
+
+function clearVictoryModalTimer(): void {
+  if (victoryModalTimer !== null) {
+    window.clearTimeout(victoryModalTimer);
+    victoryModalTimer = null;
+  }
+}
+
+function scheduleVictoryModal(): void {
+  clearVictoryModalTimer();
+  victoryModalTimer = window.setTimeout(() => {
+    victoryModalTimer = null;
+    if (
+      store.view === 'game' &&
+      (store.state.winner || store.state.draw) &&
+      !store.showRulesModal
+    ) {
+      store.showVictoryModal = true;
+      render();
+    }
+  }, VICTORY_MODAL_DELAY_MS);
+}
+
+function clearToast(): void {
+  if (toastTimer !== null) {
+    window.clearTimeout(toastTimer);
+    toastTimer = null;
+  }
+  store.toastMessage = null;
+}
+
+function showToast(message: string): void {
+  clearToast();
+  store.toastMessage = message;
+  render();
+  toastTimer = window.setTimeout(() => {
+    toastTimer = null;
+    store.toastMessage = null;
+    render();
+  }, 2400);
+}
+
+function clearAiTimer(): void {
+  if (aiTimer !== null) {
+    window.clearTimeout(aiTimer);
+    aiTimer = null;
+  }
+  store.aiThinking = false;
+}
+
+function clearSelection(): void {
+  store.selected = null;
+  store.legalTargets = [];
+  store.blockedTargets = [];
+  store.inspectedThreat = null;
+}
+
+function hasResumableGame(): boolean {
+  return store.state.moveCount > 0 && !store.state.winner && !store.state.draw;
+}
+
+function resetGame(): void {
+  clearAiTimer();
+  clearVictoryModalTimer();
+  const freshState = createInitialState();
+  store.initialState = freshState;
+  store.gameStartedAt = new Date().toISOString();
+  store.state = freshState;
+  store.undoStack = [];
+  clearSelection();
+  store.showMenu = false;
+  store.showVictoryModal = false;
+  store.lastSpawnedPalaceSide = null;
+  store.lastFlippedCoord = null;
+  store.ruleWarning = null;
+  render();
+  maybeTriggerAi();
+}
+
+function exportGameLog(): void {
+  const now = new Date();
+  const filename = buildGameLogFilename(store.state, now);
+  const content = buildGameLogText(store.initialState, store.state, {
+    mode: store.mode,
+    difficulty: store.difficulty,
+    humanSide: store.humanSide,
+    startedAt: store.gameStartedAt,
+    exportedAt: now.toISOString(),
+  });
+
+  const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  link.style.display = 'none';
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+
+  sound.playSelect();
+  showToast(`已导出日志：${filename}`);
+}
+
+function startMode(mode: GameMode): void {
+  clearToast();
+  store.mode = mode;
+  store.view = 'game';
+  if (mode === 'pve') {
+    store.humanSide = store.pveSide;
+    store.flippedView = store.humanSide === 'black';
+  } else {
+    store.flippedView = false;
+  }
+  store.showMenu = false;
+  sound.playSelect();
+  resetGame();
+}
+
+function resumeGame(): void {
+  clearToast();
+  store.showMenu = false;
+  store.view = 'game';
+  sound.playSelect();
+  render();
+  maybeTriggerAi();
+}
+
+function goHome(): void {
+  clearAiTimer();
+  clearVictoryModalTimer();
+  clearToast();
+  clearSelection();
+  store.showMenu = false;
+  store.showVictoryModal = false;
+  store.view = 'home';
+  sound.playSelect();
+  render();
+}
+
+function isHumanTurn(): boolean {
+  if (store.state.winner || store.state.draw) return false;
+  if (store.mode === 'pvp') return true;
+  return store.state.turn === store.humanSide;
+}
+
+function playMoveFeedback(next: GameState): void {
+  if (next.draw) {
+    sound.playDraw();
+    return;
+  }
+  if (next.winner) {
+    if (store.mode === 'pve' && next.winner !== store.humanSide) {
+      sound.playLose();
+    } else {
+      sound.playWin();
+    }
+    return;
+  }
+  const hasPalace = next.lastEvents.some(
+    (e) => e.kind === 'palace_spawn_ally' || e.kind === 'palace_spawn_enemy'
+  );
+  if (hasPalace) {
+    sound.playPalaceSpawn();
+    return;
+  }
+  if (next.inCheck[next.turn]) {
+    sound.playCheck();
+    return;
+  }
+  if (next.lastMove?.betrayal) {
+    sound.playBetrayal();
+    return;
+  }
+  if (next.lastMove?.captured) {
+    sound.playCapture();
+    return;
+  }
+  sound.playMove();
+}
+
+function executeMove(from: Coord, to: Coord): void {
+  store.undoStack.push(store.state);
+  const next = applyMove(store.state, from, to);
+  store.state = next;
+  store.ruleWarning = getRuleWarning(next);
+  clearSelection();
+  store.lastSpawnedPalaceSide = next.lastMove?.spawnedPalaceFor ?? null;
+  store.lastFlippedCoord = next.lastMove?.wasDark ? { ...to } : null;
+  store.animateLastMove = true;
+  clearVictoryModalTimer();
+  if (next.winner || next.draw) {
+    store.showMenu = false;
+    scheduleVictoryModal();
+  }
+  playMoveFeedback(next);
+  render();
+  maybeTriggerAi();
+}
+
+function maybeTriggerAi(): void {
+  clearAiTimer();
+  if (store.view !== 'game') return;
+  if (store.mode !== 'pve') return;
+  if (store.state.winner || store.state.draw) return;
+  if (store.state.turn === store.humanSide) return;
+
+  store.aiThinking = true;
+  render();
+
+  aiTimer = window.setTimeout(() => {
+    aiTimer = null;
+    if (
+      store.view !== 'game' ||
+      store.mode !== 'pve' ||
+      store.state.winner ||
+      store.state.draw ||
+      store.state.turn === store.humanSide
+    ) {
+      store.aiThinking = false;
+      render();
+      return;
+    }
+    const move = chooseAiMove(store.state, store.difficulty);
+    store.aiThinking = false;
+    if (move) {
+      executeMove(move.from, move.to);
+    } else {
+      render();
+    }
+  }, 430);
+}
+
+function canUndo(): boolean {
+  if (store.mode === 'pvp') return store.undoStack.length > 0;
+  return store.undoStack.some((s) => s.turn === store.humanSide);
+}
+
+function handleUndo(): void {
+  if (!canUndo()) return;
+  clearAiTimer();
+  clearVictoryModalTimer();
+
+  if (store.mode === 'pve') {
+    // 人机模式回退到玩家上一回合
+    while (store.undoStack.length > 0) {
+      const prev = store.undoStack.pop()!;
+      store.state = prev;
+      if (prev.turn === store.humanSide) break;
+    }
+  } else {
+    store.state = store.undoStack.pop()!;
+  }
+
+  clearSelection();
+  store.ruleWarning = getRuleWarning(store.state);
+  store.showVictoryModal = false;
+  store.lastSpawnedPalaceSide = null;
+  store.lastFlippedCoord = null;
+  sound.playSelect();
+  render();
+}
+
+function handleCellClick(row: number, col: number): void {
+  if (!isHumanTurn() || store.aiThinking) return;
+
+  const piece = store.state.board[row][col];
+  const turn = store.state.turn;
+
+  // 若已选中棋子，且点击的是合法目标格，直接走子
+  if (store.selected && store.legalTargets.some((t) => t.row === row && t.col === col)) {
+    executeMove(store.selected, { row, col });
+    return;
+  }
+
+  // 若已选中棋子，且点击的是因送将/未应将被禁的格，高亮威胁来源连线
+  if (store.selected && store.blockedTargets.some((t) => t.row === row && t.col === col)) {
+    const selPiece = store.state.board[store.selected.row][store.selected.col];
+    if (selPiece) {
+      const threat = getBlockedMoveThreats(store.state, selPiece, { row, col });
+      if (threat) {
+        store.inspectedThreat = {
+          target: { row, col },
+          kingPos: threat.kingPos,
+          attackers: threat.attackers,
+        };
+        sound.playSelect();
+        render();
+        return;
+      }
+    }
+  }
+
+  // 选中当前回合可操控的棋子（己方明子或己方初始半场暗子）
+  if (piece && getApparentSide(piece) === turn) {
+    if (store.selected && store.selected.row === row && store.selected.col === col) {
+      clearSelection();
+    } else {
+      const legal = getLegalMovesForPiece(store.state, piece);
+      const pseudo = getPseudoLegalMovesForPiece(store.state, piece);
+      const blocked = pseudo.filter((p) => !legal.some((l) => l.row === p.row && l.col === p.col));
+      store.selected = { row, col };
+      store.legalTargets = legal;
+      store.blockedTargets = blocked;
+      store.inspectedThreat = null;
+      sound.playSelect();
+    }
+    render();
+    return;
+  }
+
+  // 点击空白或不可控格取消选中
+  if (store.selected) {
+    clearSelection();
+    render();
+  }
+}
+
+function toDisplayRow(row: number): number {
+  return store.flippedView ? BOARD_ROWS - 1 - row : row;
+}
+
+function toDisplayCol(col: number): number {
+  return store.flippedView ? BOARD_COLS - 1 - col : col;
+}
+
+function renderPalaceSvg(palace: Palace, side: Side, overlap: boolean, animate: boolean): string {
+  const r1 = toDisplayRow(palace.minRow);
+  const r2 = toDisplayRow(palace.maxRow);
+  const c1 = toDisplayCol(palace.minCol);
+  const c2 = toDisplayCol(palace.maxCol);
+
+  const minR = Math.min(r1, r2);
+  const maxR = Math.max(r1, r2);
+  const minC = Math.min(c1, c2);
+  const maxC = Math.max(c1, c2);
+
+  const x1 = 50 + minC * 100;
+  const y1 = 50 + minR * 100;
+  const x2 = 50 + maxC * 100;
+  const y2 = 50 + maxR * 100;
+  const inset = overlap && side === 'black' ? 7 : 0;
+
+  const isRed = side === 'red';
+  const fill = isRed ? 'rgba(181, 43, 34, 0.09)' : 'rgba(36, 53, 71, 0.10)';
+  const stroke = isRed ? '#b52b22' : '#2c4a69';
+  const accent = isRed ? '#d97706' : '#537ca6';
+  const label = isRed ? '红帅九宫' : '黑将九宫';
+
+  const rawBadgeX = (x1 + x2) / 2 + (overlap ? (isRed ? -48 : 48) : 0);
+  const badgeX = Math.min(820, Math.max(80, rawBadgeX));
+  const badgeY = minR === 0 ? y2 + 12 - inset : y1 - 12 + inset;
+  const badgeW = 92;
+  const badgeH = 24;
+
+  return `
+    <g class="${animate ? 'palace-anim' : ''}">
+      <rect
+        x="${x1 - 12 + inset}"
+        y="${y1 - 12 + inset}"
+        width="${x2 - x1 + 24 - inset * 2}"
+        height="${y2 - y1 + 24 - inset * 2}"
+        rx="12"
+        fill="${fill}"
+        stroke="${stroke}"
+        stroke-width="3.2"
+      />
+      <rect
+        x="${x1 - 5 + inset}"
+        y="${y1 - 5 + inset}"
+        width="${x2 - x1 + 10 - inset * 2}"
+        height="${y2 - y1 + 10 - inset * 2}"
+        rx="8"
+        fill="none"
+        stroke="${accent}"
+        stroke-width="1.5"
+        stroke-dasharray="8 6"
+      />
+      <line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="${stroke}" stroke-width="2.2" stroke-opacity="0.68" />
+      <line x1="${x2}" y1="${y1}" x2="${x1}" y2="${y2}" stroke="${stroke}" stroke-width="2.2" stroke-opacity="0.68" />
+      <rect
+        x="${badgeX - badgeW / 2}"
+        y="${badgeY - badgeH / 2}"
+        width="${badgeW}"
+        height="${badgeH}"
+        rx="12"
+        fill="#f4e6ca"
+        stroke="${stroke}"
+        stroke-width="1.6"
+      />
+      <text
+        x="${badgeX}"
+        y="${badgeY + 5.5}"
+        text-anchor="middle"
+        font-size="16"
+        font-weight="700"
+        fill="${stroke}"
+        font-family="STKaiti, KaiTi, serif"
+      >${label}</text>
+    </g>
+  `;
+}
+
+function renderCornerMark(row: number, col: number): string {
+  const x = 50 + col * 100;
+  const y = 50 + row * 100;
+  const d = 10;
+  const l = 18;
+  const segs: string[] = [];
+
+  if (col > 0) {
+    segs.push(`M ${x - d - l} ${y - d} L ${x - d} ${y - d} L ${x - d} ${y - d - l}`);
+    segs.push(`M ${x - d - l} ${y + d} L ${x - d} ${y + d} L ${x - d} ${y + d + l}`);
+  }
+  if (col < BOARD_COLS - 1) {
+    segs.push(`M ${x + d + l} ${y - d} L ${x + d} ${y - d} L ${x + d} ${y - d - l}`);
+    segs.push(`M ${x + d + l} ${y + d} L ${x + d} ${y + d} L ${x + d} ${y + d + l}`);
+  }
+  return `<path d="${segs.join(' ')}" fill="none" stroke="#6e4d2d" stroke-width="2.1" />`;
+}
+
+interface ActiveThreatVisual {
+  kingPos: Coord;
+  attackers: Piece[];
+  mode: 'inspect' | 'check';
+}
+
+function getActiveThreatVisual(state: GameState): ActiveThreatVisual | null {
+  if (state.winner || state.draw) return null;
+  if (store.inspectedThreat) {
+    return {
+      kingPos: store.inspectedThreat.kingPos,
+      attackers: store.inspectedThreat.attackers,
+      mode: 'inspect',
+    };
+  }
+  if (state.inCheck[state.turn]) {
+    const king = findRevealedKing(state.board, state.turn);
+    if (!king) return null;
+    const attackers = getCheckingPieces(state, state.turn);
+    if (attackers.length > 0) {
+      return {
+        kingPos: { row: king.row, col: king.col },
+        attackers,
+        mode: 'check',
+      };
+    }
+  }
+  return null;
+}
+
+function renderThreatArrowsSvg(visual: ActiveThreatVisual): string {
+  const tx = 50 + toDisplayCol(visual.kingPos.col) * 100;
+  const ty = 50 + toDisplayRow(visual.kingPos.row) * 100;
+  const color = visual.mode === 'inspect' ? '#c2410c' : '#c62828';
+  const markerId = visual.mode === 'inspect' ? 'threat-arrow-inspect' : 'threat-arrow-check';
+
+  const defs = `
+    <defs>
+      <marker id="${markerId}" viewBox="0 0 12 12" refX="9" refY="6" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+        <path d="M 1 1 L 11 6 L 1 11 z" fill="${color}" />
+      </marker>
+    </defs>
+  `;
+
+  const lines = visual.attackers
+    .map((att) => {
+      const sx = 50 + toDisplayCol(att.col) * 100;
+      const sy = 50 + toDisplayRow(att.row) * 100;
+      const dx = tx - sx;
+      const dy = ty - sy;
+      const len = Math.hypot(dx, dy);
+      if (len < 1) return '';
+      // 起止点略微缩进，避免遮挡棋子中心字
+      const startPad = Math.min(34, len * 0.28);
+      const endPad = Math.min(34, len * 0.28);
+      const x1 = sx + (dx / len) * startPad;
+      const y1 = sy + (dy / len) * startPad;
+      const x2 = tx - (dx / len) * endPad;
+      const y2 = ty - (dy / len) * endPad;
+      return `
+        <line
+          class="threat-line"
+          x1="${x1.toFixed(1)}"
+          y1="${y1.toFixed(1)}"
+          x2="${x2.toFixed(1)}"
+          y2="${y2.toFixed(1)}"
+          stroke="${color}"
+          stroke-width="6"
+          stroke-dasharray="14 9"
+          stroke-linecap="round"
+          marker-end="url(#${markerId})"
+        />
+      `;
+    })
+    .join('');
+
+  return `${defs}<g class="threat-layer">${lines}</g>`;
+}
+
+function buildBoardSvg(state: GameState): string {
+  const lines: string[] = [];
+
+  // 外框双线
+  lines.push(
+    `<rect x="36" y="36" width="828" height="928" fill="none" stroke="#624224" stroke-width="3.8" rx="4" />`
+  );
+  lines.push(
+    `<rect x="50" y="50" width="800" height="900" fill="none" stroke="#624224" stroke-width="2.4" />`
+  );
+
+  // 横线 (10条)
+  for (let r = 1; r < BOARD_ROWS - 1; r++) {
+    const y = 50 + r * 100;
+    lines.push(`<line x1="50" y1="${y}" x2="850" y2="${y}" stroke="#6e4d2d" stroke-width="2" />`);
+  }
+
+  // 竖线 (中间7条在楚河汉界处断开)
+  for (let c = 1; c < BOARD_COLS - 1; c++) {
+    const x = 50 + c * 100;
+    lines.push(`<line x1="${x}" y1="50" x2="${x}" y2="450" stroke="#6e4d2d" stroke-width="2" />`);
+    lines.push(`<line x1="${x}" y1="550" x2="${x}" y2="950" stroke="#6e4d2d" stroke-width="2" />`);
+  }
+
+  // 楚河汉界文字
+  lines.push(`
+    <text x="255" y="514" text-anchor="middle" font-size="44" fill="#725030" fill-opacity="0.62" font-family="STKaiti, KaiTi, serif" letter-spacing="18">楚河</text>
+    <text x="645" y="514" text-anchor="middle" font-size="44" fill="#725030" fill-opacity="0.62" font-family="STKaiti, KaiTi, serif" letter-spacing="18">汉界</text>
+  `);
+
+  // 炮位与兵卒位星标
+  const starCoords: Array<[number, number]> = [
+    [2, 1],
+    [2, 7],
+    [3, 0],
+    [3, 2],
+    [3, 4],
+    [3, 6],
+    [3, 8],
+    [6, 0],
+    [6, 2],
+    [6, 4],
+    [6, 6],
+    [6, 8],
+    [7, 1],
+    [7, 7],
+  ];
+  for (const [r, c] of starCoords) {
+    lines.push(renderCornerMark(r, c));
+  }
+
+  // 动态九宫格（红帅/黑将翻出后才绘制）
+  const rp = state.palaces.red;
+  const bp = state.palaces.black;
+  const overlap = Boolean(
+    rp &&
+      bp &&
+      rp.minRow <= bp.maxRow &&
+      rp.maxRow >= bp.minRow &&
+      rp.minCol <= bp.maxCol &&
+      rp.maxCol >= bp.minCol
+  );
+
+  if (rp) {
+    lines.push(
+      renderPalaceSvg(rp, 'red', overlap, store.animateLastMove && store.lastSpawnedPalaceSide === 'red')
+    );
+  }
+  if (bp) {
+    lines.push(
+      renderPalaceSvg(
+        bp,
+        'black',
+        overlap,
+        store.animateLastMove && store.lastSpawnedPalaceSide === 'black'
+      )
+    );
+  }
+
+  return `<svg class="board-svg" viewBox="0 0 900 1000" aria-hidden="true">${lines.join('')}</svg>`;
+}
+
+function buildLastMoveOverlaySvg(state: GameState): string {
+  const lastMove = state.lastMove;
+  if (!lastMove) return '';
+
+  const sx = 50 + toDisplayCol(lastMove.from.col) * 100;
+  const sy = 50 + toDisplayRow(lastMove.from.row) * 100;
+  const tx = 50 + toDisplayCol(lastMove.to.col) * 100;
+  const ty = 50 + toDisplayRow(lastMove.to.row) * 100;
+  const dx = tx - sx;
+  const dy = ty - sy;
+  const len = Math.hypot(dx, dy);
+  if (len < 1) return '';
+
+  const ux = dx / len;
+  const uy = dy / len;
+  // 起点略微离开原点圆点，终点停在目标棋子外缘（半径约43），避免遮挡棋子文字
+  const startPad = Math.min(16, len * 0.16);
+  const endPad = Math.min(46, len * 0.44);
+  const x1 = sx + ux * startPad;
+  const y1 = sy + uy * startPad;
+  const x2 = tx - ux * endPad;
+  const y2 = ty - uy * endPad;
+
+  const animClass = store.animateLastMove ? ' animate' : '';
+
+  return `
+    <svg class="board-svg last-move-overlay-svg${animClass}" viewBox="0 0 900 1000" aria-hidden="true">
+      <defs>
+        <marker id="last-move-arrowhead" viewBox="0 0 12 12" refX="9.5" refY="6" markerWidth="4.4" markerHeight="4.4" orient="auto">
+          <path d="M 1 1.5 L 11 6 L 1 10.5 L 3.4 6 z" fill="#d97706" stroke="rgba(255, 250, 238, 0.85)" stroke-width="0.9" stroke-linejoin="round" />
+        </marker>
+      </defs>
+      <g class="last-move-arrow-layer">
+        <line
+          class="last-move-arrow-halo"
+          x1="${x1.toFixed(1)}"
+          y1="${y1.toFixed(1)}"
+          x2="${x2.toFixed(1)}"
+          y2="${y2.toFixed(1)}"
+          stroke="rgba(255, 250, 238, 0.72)"
+          stroke-width="11"
+          stroke-linecap="round"
+        />
+        <line
+          class="last-move-arrow-line"
+          x1="${x1.toFixed(1)}"
+          y1="${y1.toFixed(1)}"
+          x2="${x2.toFixed(1)}"
+          y2="${y2.toFixed(1)}"
+          stroke="#d97706"
+          stroke-width="6.5"
+          stroke-linecap="round"
+          marker-end="url(#last-move-arrowhead)"
+        />
+      </g>
+    </svg>
+  `;
+}
+
+function buildThreatOverlaySvg(threatVisual: ActiveThreatVisual | null): string {
+  if (!threatVisual) return '';
+  return `<svg class="board-svg threat-overlay-svg" viewBox="0 0 900 1000" aria-hidden="true">${renderThreatArrowsSvg(threatVisual)}</svg>`;
+}
+
+function renderPieceHtml(
+  piece: Piece,
+  state: GameState,
+  threatVisual: ActiveThreatVisual | null
+): string {
+  const isSel = store.selected?.row === piece.row && store.selected?.col === piece.col;
+  const canPick = isHumanTurn() && !store.aiThinking && getApparentSide(piece) === state.turn;
+  const justFlipped =
+    store.animateLastMove &&
+    store.lastFlippedCoord?.row === piece.row &&
+    store.lastFlippedCoord?.col === piece.col;
+  const isLastTo =
+    state.lastMove?.to.row === piece.row && state.lastMove?.to.col === piece.col;
+  const justMoved = store.animateLastMove && isLastTo && !justFlipped;
+  const isThreatAttacker = Boolean(threatVisual?.attackers.some((a) => a.id === piece.id));
+  const threatMode = threatVisual?.mode ?? 'check';
+
+  if (!piece.revealed) {
+    const cls = [
+      'piece',
+      'dark',
+      `slot-${piece.slotSide}`,
+      canPick ? 'selectable' : '',
+      isSel ? 'selected' : '',
+      isLastTo ? 'last-moved-piece' : '',
+      justMoved ? 'just-moved' : '',
+      isThreatAttacker ? `threat-attacker mode-${threatMode}` : '',
+    ]
+      .filter(Boolean)
+      .join(' ');
+    const ariaLabel = piece.slotSide === 'red' ? '红方暗子' : '黑方暗子';
+    return `<div class="${cls}" aria-label="${ariaLabel}"></div>`;
+  }
+
+  const inCheck = piece.type === 'king' && state.inCheck[piece.owner];
+  const cls = [
+    'piece',
+    'revealed',
+    `owner-${piece.owner}`,
+    `type-${piece.type}`,
+    canPick ? 'selectable' : '',
+    isSel ? 'selected' : '',
+    isLastTo ? 'last-moved-piece' : '',
+    justFlipped ? 'just-flipped' : '',
+    justMoved ? 'just-moved' : '',
+    inCheck ? 'in-check' : '',
+    isThreatAttacker ? `threat-attacker mode-${threatMode}` : '',
+  ]
+    .filter(Boolean)
+    .join(' ');
+
+  return `
+    <div class="${cls}">
+      <span class="piece-char">${PIECE_LABELS[piece.owner][piece.type]}</span>
+    </div>
+  `;
+}
+
+function renderBoardCells(state: GameState, threatVisual: ActiveThreatVisual | null): string {
+  const items: string[] = [];
+  const lastFrom = state.lastMove?.from;
+  const lastTo = state.lastMove?.to;
+
+  for (let r = 0; r < BOARD_ROWS; r++) {
+    for (let c = 0; c < BOARD_COLS; c++) {
+      const dr = toDisplayRow(r);
+      const dc = toDisplayCol(c);
+      const leftPct = ((50 + dc * 100) / 900) * 100;
+      const topPct = ((50 + dr * 100) / 1000) * 100;
+
+      const piece = state.board[r][c];
+      const isTarget = store.legalTargets.some((t) => t.row === r && t.col === c);
+      const isBlocked = store.blockedTargets.some((t) => t.row === r && t.col === c);
+      const isInspectedTarget =
+        store.inspectedThreat?.target.row === r && store.inspectedThreat?.target.col === c;
+      const isLastFrom = Boolean(lastFrom && lastFrom.row === r && lastFrom.col === c);
+      const isLastTo = Boolean(lastTo && lastTo.row === r && lastTo.col === c);
+
+      let inner = '';
+      if (isLastFrom && !piece) {
+        inner += `<span class="last-from-dot"></span>`;
+      }
+      if (isLastTo) {
+        inner += `<span class="last-to-frame"></span>`;
+      }
+      if (piece) {
+        inner += renderPieceHtml(piece, state, threatVisual);
+      }
+      if (isTarget) {
+        const triggerMove =
+          !piece && store.selected && store.ruleWarning
+            ? store.ruleWarning.triggerMoves.find(
+                (m) =>
+                  m.from.row === store.selected!.row &&
+                  m.from.col === store.selected!.col &&
+                  m.to.row === r &&
+                  m.to.col === c
+              )
+            : undefined;
+        if (triggerMove) {
+          const badgeClass =
+            triggerMove.winner && triggerMove.winner !== state.turn
+              ? 'warn-lose'
+              : triggerMove.winner === state.turn
+                ? 'warn-win'
+                : 'warn-draw';
+          const badgeChar =
+            triggerMove.winner && triggerMove.winner !== state.turn
+              ? '负'
+              : triggerMove.winner === state.turn
+                ? '胜'
+                : '和';
+          const badgeTitle =
+            triggerMove.winner && triggerMove.winner !== state.turn
+              ? `警告：走此步将触发${triggerMove.reason}`
+              : `提示：走此步将触发${triggerMove.reason}`;
+          inner += `<span class="rep-target-dot ${badgeClass}" title="${badgeTitle}">${badgeChar}</span>`;
+        } else {
+          inner += piece ? `<span class="capture-ring"></span>` : `<span class="move-dot"></span>`;
+        }
+      } else if (isBlocked) {
+        inner += `<span class="blocked-dot ${piece ? 'on-piece' : ''} ${isInspectedTarget ? 'active' : ''}" title="禁步：会导致被将军，点击查看原因">×</span>`;
+      }
+
+      items.push(`
+        <div
+          class="cell-hit"
+          data-row="${r}"
+          data-col="${c}"
+          style="left:${leftPct.toFixed(4)}%;top:${topPct.toFixed(4)}%;"
+        >${inner}</div>
+      `);
+    }
+  }
+  return items.join('');
+}
+
+const CAPTURED_PIECE_ORDER: Record<PieceType, number> = {
+  king: 0,
+  chariot: 1,
+  horse: 2,
+  cannon: 3,
+  elephant: 4,
+  advisor: 5,
+  soldier: 6,
+};
+
+function renderCaptureStrip(position: 'top' | 'bottom', state: GameState): string {
+  const side: Side =
+    position === 'top'
+      ? store.flippedView
+        ? 'red'
+        : 'black'
+      : store.flippedView
+        ? 'black'
+        : 'red';
+  const justCapturedId = store.animateLastMove ? state.lastMove?.captured?.id ?? null : null;
+  const groupedPieces = new Map<
+    string,
+    { owner: Side; type: PieceType; count: number; isJustCaptured: boolean }
+  >();
+  for (const m of state.history) {
+    if (m.moverSide !== side || !m.captured) continue;
+    const { id, owner, type } = m.captured;
+    const key = `${owner}:${type}`;
+    const existing = groupedPieces.get(key);
+    if (existing) {
+      existing.count += 1;
+      if (justCapturedId === id) existing.isJustCaptured = true;
+    } else {
+      groupedPieces.set(key, {
+        owner,
+        type,
+        count: 1,
+        isJustCaptured: justCapturedId === id,
+      });
+    }
+  }
+  const pieces = Array.from(groupedPieces.values()).sort(
+    (a, b) =>
+      CAPTURED_PIECE_ORDER[a.type] - CAPTURED_PIECE_ORDER[b.type] ||
+      (a.owner === b.owner ? 0 : a.owner === 'red' ? -1 : 1)
+  );
+
+  const isOver = Boolean(state.winner || state.draw);
+  const isActive = !isOver && state.turn === side;
+  const tagText =
+    store.mode === 'pve'
+      ? side === store.humanSide
+        ? '我方'
+        : 'AI'
+      : side === 'red'
+        ? '红方'
+        : '黑方';
+
+  const iconsHtml = pieces
+    .map((p) => {
+      const sideText = p.owner === 'red' ? '红' : '黑';
+      const label = PIECE_LABELS[p.owner][p.type];
+      const titleText = p.count > 1 ? `${sideText}${label} ×${p.count}` : `${sideText}${label}`;
+      const countBadgeHtml =
+        p.count > 1 ? `<span class="captured-piece-count" aria-hidden="true">${p.count}</span>` : '';
+      return `
+        <span
+          class="captured-piece owner-${p.owner} ${p.type === 'king' ? 'type-king' : ''} ${p.isJustCaptured ? 'just-captured' : ''}"
+          title="${titleText}"
+          aria-label="${titleText}"
+        >
+          <span class="captured-piece-char">${label}</span>
+          ${countBadgeHtml}
+        </span>
+      `;
+    })
+    .join('');
+
+  const undoBtnHtml =
+    position === 'bottom'
+      ? `
+      <button
+        type="button"
+        class="undo-btn"
+        data-action="undo"
+        ${!canUndo() ? 'disabled' : ''}
+        aria-label="悔棋"
+        title="悔棋 (Ctrl+Z)"
+      >悔棋</button>
+    `
+      : '';
+
+  return `
+    <div class="capture-strip pos-${position}">
+      <span class="side-chip ${side} ${isActive ? 'is-active' : ''}">
+        <span class="side-chip-dot" aria-hidden="true"></span>
+        <span>${tagText}</span>
+      </span>
+      <div class="capture-pieces" aria-label="${sideName(side)}已吃棋子">${iconsHtml}</div>
+      ${undoBtnHtml}
+    </div>
+  `;
+}
+
+function renderBackIconSvg(): string {
+  return `
+    <svg width="17" height="17" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+      <path d="M11.2 4.2L6.4 9L11.2 13.8" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    </svg>
+  `;
+}
+
+function renderMenuIconSvg(isOpen: boolean): string {
+  if (isOpen) {
+    return `
+      <svg width="17" height="17" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+        <path d="M4.5 4.5L13.5 13.5M13.5 4.5L4.5 13.5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+      </svg>
+    `;
+  }
+  return `
+    <svg width="17" height="17" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+      <path d="M3 5H15M3 9H15M3 13H15" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+    </svg>
+  `;
+}
+
+function renderActionMenu(state: GameState): string {
+  if (!store.showMenu) return '';
+  const pool = getRemainingHiddenPool(state);
+
+  return `
+    <div class="menu-backdrop" data-action="close-menu"></div>
+    <div class="action-menu" role="menu">
+      <div class="action-menu-meta">第 ${state.moveCount} 步 · 余暗子 ${pool.total}</div>
+      <button type="button" class="action-menu-item" role="menuitem" data-action="flip-view">翻转棋盘</button>
+      <button type="button" class="action-menu-item primary" role="menuitem" data-action="restart">重新开始</button>
+      <div class="action-menu-divider"></div>
+      <div class="action-menu-row">
+        <span class="action-menu-label">模式</span>
+        <div class="seg-group" role="group" aria-label="对战模式">
+          <button type="button" class="seg-btn ${store.mode === 'pve' ? 'active' : ''}" data-action="mode-pve">人机</button>
+          <button type="button" class="seg-btn ${store.mode === 'pvp' ? 'active' : ''}" data-action="mode-pvp">双人</button>
+        </div>
+      </div>
+      ${
+        store.mode === 'pve'
+          ? `
+        <div class="action-menu-row">
+          <span class="action-menu-label">执棋</span>
+          <div class="seg-group" role="group" aria-label="选择执红或执黑">
+            <button type="button" class="seg-btn ${store.humanSide === 'red' ? 'active side-red' : ''}" data-action="side-red">执红</button>
+            <button type="button" class="seg-btn ${store.humanSide === 'black' ? 'active side-black' : ''}" data-action="side-black">执黑</button>
+          </div>
+        </div>
+        <div class="action-menu-row">
+          <span class="action-menu-label">难度</span>
+          <div class="seg-group" role="group" aria-label="AI难度">
+            <button type="button" class="seg-btn ${store.difficulty === 'easy' ? 'active' : ''}" data-action="diff-easy">入门</button>
+            <button type="button" class="seg-btn ${store.difficulty === 'medium' ? 'active' : ''}" data-action="diff-medium">进阶</button>
+            <button type="button" class="seg-btn ${store.difficulty === 'hard' ? 'active' : ''}" data-action="diff-hard">高手</button>
+          </div>
+        </div>
+      `
+          : ''
+      }
+      <button type="button" class="action-menu-item" role="menuitem" data-action="toggle-sound">${sound.enabled ? '音效：开' : '音效：关'}</button>
+      <button type="button" class="action-menu-item" role="menuitem" data-action="export-log">导出对局日志</button>
+      <div class="action-menu-divider"></div>
+      <button type="button" class="action-menu-item" role="menuitem" data-action="open-rules">玩法规则</button>
+      <button type="button" class="action-menu-item" role="menuitem" data-action="go-home">返回首页</button>
+    </div>
+  `;
+}
+
+function renderRulesModal(): string {
+  if (!store.showRulesModal) return '';
+  return `
+    <div class="modal-backdrop" data-action="close-rules">
+      <div class="modal-box rules-modal" data-stop-prop="true">
+        <h2>揭棋，但是将也盖住 · 玩法规则</h2>
+        <ul class="rules-core-list">
+          <li><strong>全盘混洗</strong>：32 枚棋子（含红帅与黑将）全盘随机暗置。</li>
+          <li><strong>走位翻子</strong>：暗子按初始位置走法走一步后翻开，若为敌子则立即归对方所有。</li>
+          <li><strong>随机定宫</strong>：翻出红帅或黑将时，以落点为中心生成专属 3×3 九宫格（靠边角自动贴边）。</li>
+          <li><strong>自由仕相</strong>：翻出的仕可全盘斜走，相可过河走田字（仍判塞象眼）。</li>
+        </ul>
+        <details class="rules-details">
+          <summary>胜负与判和细则</summary>
+          <ul>
+            <li><strong>应将与将死</strong>：明将现身后不可送将、被将须应将；绝杀将死或困毙立即判负。</li>
+            <li><strong>暗将盲狙与误杀</strong>：吃掉敌方半场的对方暗将直接获胜；误吃己方暗帅直接判负。</li>
+            <li><strong>飞将照面</strong>：双将现身后同行或同列无阻隔即构成照将，不可主动走成该局面。</li>
+            <li><strong>重复与自然限着</strong>：同局面三次出现时，长将判负（双方长将判和），长捉与普通重复判和；连续 60 回合无吃翻判和。</li>
+          </ul>
+        </details>
+        <div class="modal-actions">
+          <button type="button" class="icon-btn primary" data-action="close-rules">知道了</button>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function getShortResultReason(state: GameState): string {
+  switch (state.lastEvents[0]?.kind) {
+    case 'win_checkmate':
+      return '绝杀';
+    case 'win_exposed_king':
+      return '一步斩首';
+    case 'win_capture_king':
+      return state.winner === 'red' ? '吃将' : '吃帅';
+    case 'win_blind_king':
+      return state.winner === 'red' ? '盲吃暗将' : '盲吃暗帅';
+    case 'win_flying_general':
+      return '飞将照面';
+    case 'lose_self_king':
+      return state.winner === 'red' ? '误吃己将' : '误吃己帅';
+    case 'win_no_moves':
+      return '困毙';
+    case 'lose_perpetual_check':
+      return '长将判负';
+    case 'draw_perpetual_check':
+      return '双方长将';
+    case 'draw_perpetual_chase':
+      return '长捉不变';
+    case 'draw_repetition':
+      return '三次重复';
+    case 'draw_natural_limit':
+      return '自然限着';
+    default:
+      return '';
+  }
+}
+
+function getResultPresentation(state: GameState): {
+  headline: string;
+  sealChar: string;
+  sealClass: string;
+  badgeClass: string;
+} {
+  if (state.draw) {
+    return {
+      headline: '和棋',
+      sealChar: '和',
+      sealClass: 'draw',
+      badgeClass: 'over',
+    };
+  }
+  if (store.mode === 'pve') {
+    const humanWon = state.winner === store.humanSide;
+    return humanWon
+      ? {
+          headline: '你赢了',
+          sealChar: '胜',
+          sealClass: 'win',
+          badgeClass: 'over win',
+        }
+      : {
+          headline: '你输了',
+          sealChar: '败',
+          sealClass: 'lose',
+          badgeClass: 'over lose',
+        };
+  }
+  return {
+    headline: `${sideName(state.winner!)}胜`,
+    sealChar: '胜',
+    sealClass: state.winner!,
+    badgeClass: 'over',
+  };
+}
+
+function renderVictoryModal(state: GameState): string {
+  if (!store.showVictoryModal || (!state.winner && !state.draw)) return '';
+  const { headline, sealChar, sealClass } = getResultPresentation(state);
+  const reason = getShortResultReason(state);
+  const subtitle = `${reason ? `${reason} · ` : ''}${state.moveCount} 步`;
+
+  return `
+    <div class="modal-backdrop" data-action="close-victory">
+      <div class="modal-box victory-modal" data-stop-prop="true">
+        <div class="victory-head">
+          <span class="victory-seal ${sealClass}" aria-hidden="true">${sealChar}</span>
+          <div class="victory-titles">
+            <h2>${headline}</h2>
+            <p class="victory-detail">${subtitle}</p>
+          </div>
+        </div>
+        <div class="modal-actions">
+          <button type="button" class="icon-btn subtle" data-action="go-home">返回首页</button>
+          <button type="button" class="icon-btn" data-action="export-log">导出日志</button>
+          <button type="button" class="icon-btn" data-action="close-victory">查看棋盘</button>
+          <button type="button" class="icon-btn primary" data-action="restart">再来一局</button>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function renderHomeView(): string {
+  const resumeMeta =
+    store.mode === 'pve'
+      ? `人机对战 · 执${store.humanSide === 'red' ? '红' : '黑'} · 第 ${store.state.moveCount} 步`
+      : `双人同屏 · 第 ${store.state.moveCount} 步`;
+  const resumeHtml = hasResumableGame()
+    ? `
+      <div class="resume-card" role="button" tabindex="0" data-action="resume-game">
+        <div class="resume-info">
+          <span class="resume-title">继续对局</span>
+          <span class="resume-meta">${resumeMeta}</span>
+        </div>
+        <span class="resume-cta">继续 →</span>
+      </div>
+    `
+    : '';
+
+  return `
+    <div class="home-shell">
+      <header class="home-hero">
+        <div class="home-emblem" aria-hidden="true">
+          <span class="emblem-piece red">帅</span>
+          <span class="emblem-piece dark"></span>
+          <span class="emblem-piece black">将</span>
+        </div>
+        <h1 class="home-title">揭棋，但是将也盖住</h1>
+      </header>
+
+      ${resumeHtml}
+
+      <section class="mode-grid" aria-label="选择对战模式">
+        <div class="mode-card mode-pve" role="button" tabindex="0" data-action="enter-pve">
+          <div class="mode-card-head">
+            <span class="mode-seal ${store.pveSide}">${store.pveSide === 'red' ? '帅' : '将'}</span>
+            <div class="mode-card-titles">
+              <h2>人机对战</h2>
+              <p class="mode-desc">${store.pveSide === 'red' ? '执红先手' : '执黑后手'} · 对阵 AI</p>
+            </div>
+          </div>
+          <div class="home-diff-row" data-stop-card="true">
+            <span class="home-diff-label">执棋</span>
+            <div class="seg-group home-side-group" role="group" aria-label="选择执红或执黑">
+              <button type="button" class="seg-btn ${store.pveSide === 'red' ? 'active side-red' : ''}" data-action="home-side-red">执红先手</button>
+              <button type="button" class="seg-btn ${store.pveSide === 'black' ? 'active side-black' : ''}" data-action="home-side-black">执黑后手</button>
+            </div>
+          </div>
+          <div class="home-diff-row" data-stop-card="true">
+            <span class="home-diff-label">难度</span>
+            <div class="seg-group home-diff-group" role="group" aria-label="选择AI难度">
+              <button type="button" class="seg-btn ${store.difficulty === 'easy' ? 'active' : ''}" data-action="diff-easy">入门</button>
+              <button type="button" class="seg-btn ${store.difficulty === 'medium' ? 'active' : ''}" data-action="diff-medium">进阶</button>
+              <button type="button" class="seg-btn ${store.difficulty === 'hard' ? 'active' : ''}" data-action="diff-hard">高手</button>
+            </div>
+          </div>
+          <div class="mode-cta primary">开始对局</div>
+        </div>
+
+        <div class="mode-card mode-pvp" role="button" tabindex="0" data-action="enter-pvp">
+          <div class="mode-card-head">
+            <span class="mode-seal black">将</span>
+            <div class="mode-card-titles">
+              <h2>双人同屏</h2>
+              <p class="mode-desc">本地轮流执棋</p>
+            </div>
+          </div>
+          <div class="mode-cta">开始对局</div>
+        </div>
+      </section>
+
+      <footer class="home-footer">
+        <button type="button" class="icon-btn" data-action="open-rules">玩法规则</button>
+        <button type="button" class="icon-btn" data-action="toggle-sound">${sound.enabled ? '音效: 开' : '音效: 关'}</button>
+        <button type="button" class="icon-btn subtle" data-action="enter-online">联机 · 敬请期待</button>
+      </footer>
+    </div>
+  `;
+}
+
+function getRuleWarningCopy(
+  state: GameState,
+  warning: RuleWarning
+): { tag: string; text: string } {
+  const actorLabel = (side: Side): string => {
+    if (store.mode === 'pve') {
+      return side === store.humanSide ? '你' : 'AI';
+    }
+    return sideName(side);
+  };
+
+  if (warning.urgency === 'imminent') {
+    switch (warning.kind) {
+      case 'lose_perpetual_check': {
+        const loser = warning.losingSide ?? state.turn;
+        if (loser === state.turn) {
+          return {
+            tag: '长将警告',
+            text: `本步若继续重复将军，${actorLabel(loser)}将立即判负`,
+          };
+        }
+        return {
+          tag: '长将警告',
+          text: `${actorLabel(loser)}长将已达上限，本步重复将判其负`,
+        };
+      }
+      case 'draw_perpetual_check':
+        return {
+          tag: '即将判和',
+          text: '本步若继续重复，将触发双方长将判和',
+        };
+      case 'draw_perpetual_chase':
+        return {
+          tag: '即将判和',
+          text: `本步若继续重复，将触发${warning.chaseActor ?? '长捉'}判和`,
+        };
+      case 'draw_repetition':
+        return {
+          tag: '即将判和',
+          text: '本步若继续重复，将触发三次重复判和',
+        };
+      case 'draw_natural_limit':
+        return {
+          tag: '自然限着',
+          text: '本步若无吃子或翻子，将触发自然限着判和',
+        };
+    }
+  }
+
+  const count = warning.repetitionCount ?? REPETITION_LIMIT - 1;
+  switch (warning.kind) {
+    case 'lose_perpetual_check': {
+      const loser = warning.losingSide ?? state.turn;
+      return {
+        tag: '长将预警',
+        text: `${actorLabel(loser)}已重复将军 ${count}/${REPETITION_LIMIT} 次，继续重复将判负`,
+      };
+    }
+    case 'draw_perpetual_check':
+      return {
+        tag: '长将预警',
+        text: `双方已重复将军 ${count}/${REPETITION_LIMIT} 次，继续重复将判和`,
+      };
+    case 'draw_perpetual_chase':
+      return {
+        tag: '长捉提示',
+        text: `${warning.chaseActor ?? '长捉'}（${count}/${REPETITION_LIMIT}），再重复 1 次将判和`,
+      };
+    case 'draw_repetition':
+      return {
+        tag: '重复提示',
+        text: `局面已重复 ${count}/${REPETITION_LIMIT} 次，再重复 1 次将判和`,
+      };
+    case 'draw_natural_limit':
+      return {
+        tag: '自然限着',
+        text: `再走 ${warning.remainingPlies ?? 1} 步无吃子或翻子将判和`,
+      };
+  }
+}
+
+function renderRuleWarningBanner(state: GameState, warning: RuleWarning | null): string {
+  if (!warning || state.winner || state.draw) return '';
+  const { tag, text } = getRuleWarningCopy(state, warning);
+  return `
+    <div
+      class="rule-warning-banner tone-${warning.tone} urgency-${warning.urgency}"
+      role="status"
+      aria-live="polite"
+    >
+      <span class="rule-warning-tag">${tag}</span>
+      <span class="rule-warning-text">${text}</span>
+    </div>
+  `;
+}
+
+function renderGameView(state: GameState): string {
+  const threatVisual = getActiveThreatVisual(state);
+  const isOver = Boolean(state.winner || state.draw);
+  const isCheck = !isOver && state.inCheck[state.turn];
+  const result = isOver ? getResultPresentation(state) : null;
+  const activeWarning = isOver ? null : store.ruleWarning;
+
+  const turnText = result
+    ? `${result.headline} · 结算`
+    : store.aiThinking
+      ? 'AI 思考...'
+      : store.mode === 'pve'
+        ? state.turn === store.humanSide
+          ? isCheck
+            ? '你被将军'
+            : '轮到你走'
+          : isCheck
+            ? 'AI 被将'
+            : 'AI 回合'
+        : isCheck
+          ? `${sideName(state.turn)}被将`
+          : `${sideName(state.turn)}行棋`;
+  const turnClass = result ? result.badgeClass : state.turn;
+
+  return `
+    <div class="app-shell game-shell ${activeWarning ? 'has-rule-warning' : ''}">
+      <main class="board-stage">
+        <header class="game-topbar">
+          <button
+            type="button"
+            class="nav-icon-btn"
+            data-action="go-home"
+            aria-label="返回首页"
+            title="返回首页"
+          >${renderBackIconSvg()}</button>
+
+          <span
+            class="turn-badge ${turnClass} ${isCheck ? 'in-check' : ''} ${isOver ? 'clickable' : ''}"
+            ${isOver ? 'data-action="open-victory" role="button" tabindex="0" title="查看结算"' : ''}
+          >${turnText}</span>
+
+          <div class="topbar-right">
+            <div class="menu-anchor">
+              <button
+                type="button"
+                class="nav-icon-btn ${store.showMenu ? 'open' : ''}"
+                data-action="toggle-menu"
+                aria-label="对局菜单"
+                aria-expanded="${store.showMenu ? 'true' : 'false'}"
+                aria-haspopup="menu"
+                title="对局菜单"
+              >${renderMenuIconSvg(store.showMenu)}</button>
+              ${renderActionMenu(state)}
+            </div>
+          </div>
+        </header>
+
+        ${renderRuleWarningBanner(state, activeWarning)}
+
+        ${renderCaptureStrip('top', state)}
+
+        <div class="board-frame">
+          <div class="board-inner">
+            ${buildBoardSvg(state)}
+            <div class="board-hit-layer">
+              ${renderBoardCells(state, threatVisual)}
+            </div>
+            ${buildLastMoveOverlaySvg(state)}
+            ${buildThreatOverlaySvg(threatVisual)}
+          </div>
+        </div>
+
+        ${renderCaptureStrip('bottom', state)}
+      </main>
+    </div>
+  `;
+}
+
+function render(): void {
+  const app = document.getElementById('app');
+  if (!app) return;
+
+  const { state } = store;
+  const toastHtml = store.toastMessage
+    ? `<div class="home-toast" role="status" aria-live="polite">${store.toastMessage}</div>`
+    : '';
+
+  if (store.view === 'home') {
+    app.innerHTML = `${renderHomeView()}${renderRulesModal()}${toastHtml}`;
+    store.animateLastMove = false;
+    return;
+  }
+
+  app.innerHTML = `
+    ${renderGameView(state)}
+    ${renderRulesModal()}
+    ${renderVictoryModal(state)}
+    ${toastHtml}
+  `;
+
+  // 动画仅在落子当次渲染触发，避免后续点击选子重复播放
+  store.animateLastMove = false;
+}
+
+// 统一事件委托，避免重绘时反复绑定监听器
+document.addEventListener('click', (ev) => {
+  const target = ev.target as HTMLElement | null;
+  if (!target) return;
+
+  // 处理棋盘点击
+  if (store.view === 'game') {
+    const cell = target.closest<HTMLElement>('.cell-hit');
+    if (cell) {
+      const row = Number(cell.dataset.row);
+      const col = Number(cell.dataset.col);
+      if (!Number.isNaN(row) && !Number.isNaN(col)) {
+        handleCellClick(row, col);
+      }
+      return;
+    }
+  }
+
+  const actionEl = target.closest<HTMLElement>('[data-action]');
+  if (!actionEl) return;
+
+  // 点击难度行留白不触发整张模式卡跳转
+  if (actionEl.classList.contains('mode-card') && target.closest('[data-stop-card="true"]')) {
+    return;
+  }
+
+  // 点击弹窗内部不关闭遮罩
+  const action = actionEl.dataset.action;
+  if (
+    (action === 'close-rules' || action === 'close-victory') &&
+    target.closest('[data-stop-prop="true"]') &&
+    actionEl.classList.contains('modal-backdrop')
+  ) {
+    return;
+  }
+
+  switch (action) {
+    case 'enter-pve':
+      startMode('pve');
+      break;
+    case 'enter-pvp':
+      startMode('pvp');
+      break;
+    case 'resume-game':
+      resumeGame();
+      break;
+    case 'enter-online':
+      sound.playSelect();
+      showToast('在线对战暂未推出，敬请期待');
+      break;
+    case 'go-home':
+      goHome();
+      break;
+    case 'toggle-menu':
+      store.showMenu = !store.showMenu;
+      sound.playSelect();
+      render();
+      break;
+    case 'close-menu':
+      store.showMenu = false;
+      render();
+      break;
+    case 'open-victory':
+      if (store.state.winner || store.state.draw) {
+        clearVictoryModalTimer();
+        store.showMenu = false;
+        store.showVictoryModal = true;
+        render();
+      }
+      break;
+    case 'mode-pve':
+      store.showMenu = false;
+      if (store.mode !== 'pve') {
+        store.mode = 'pve';
+        store.humanSide = store.pveSide;
+        store.flippedView = store.humanSide === 'black';
+        resetGame();
+      } else {
+        render();
+      }
+      break;
+    case 'mode-pvp':
+      store.showMenu = false;
+      if (store.mode !== 'pvp') {
+        store.mode = 'pvp';
+        store.flippedView = false;
+        resetGame();
+      } else {
+        render();
+      }
+      break;
+    case 'home-side-red':
+      store.pveSide = 'red';
+      sound.playSelect();
+      render();
+      break;
+    case 'home-side-black':
+      store.pveSide = 'black';
+      sound.playSelect();
+      render();
+      break;
+    case 'side-red':
+      store.showMenu = false;
+      if (store.humanSide !== 'red' || store.pveSide !== 'red') {
+        store.pveSide = 'red';
+        store.humanSide = 'red';
+        store.flippedView = false;
+        sound.playSelect();
+        resetGame();
+      } else {
+        render();
+      }
+      break;
+    case 'side-black':
+      store.showMenu = false;
+      if (store.humanSide !== 'black' || store.pveSide !== 'black') {
+        store.pveSide = 'black';
+        store.humanSide = 'black';
+        store.flippedView = true;
+        sound.playSelect();
+        resetGame();
+      } else {
+        render();
+      }
+      break;
+    case 'diff-easy':
+      store.difficulty = 'easy';
+      sound.playSelect();
+      render();
+      break;
+    case 'diff-medium':
+      store.difficulty = 'medium';
+      sound.playSelect();
+      render();
+      break;
+    case 'diff-hard':
+      store.difficulty = 'hard';
+      sound.playSelect();
+      render();
+      break;
+    case 'toggle-sound':
+      sound.enabled = !sound.enabled;
+      if (sound.enabled) sound.playSelect();
+      render();
+      break;
+    case 'open-rules':
+      store.showMenu = false;
+      store.showRulesModal = true;
+      render();
+      break;
+    case 'close-rules':
+      store.showRulesModal = false;
+      render();
+      break;
+    case 'close-victory':
+      store.showVictoryModal = false;
+      render();
+      break;
+    case 'undo':
+      store.showMenu = false;
+      handleUndo();
+      break;
+    case 'flip-view':
+      store.showMenu = false;
+      store.flippedView = !store.flippedView;
+      sound.playSelect();
+      render();
+      break;
+    case 'restart':
+      resetGame();
+      break;
+    case 'export-log':
+      store.showMenu = false;
+      exportGameLog();
+      break;
+  }
+});
+
+// 键盘辅助：Escape 关闭浮层或取消选子，Ctrl/Cmd+Z 悔棋，回车/空格触发首页卡片或终局徽章
+document.addEventListener('keydown', (ev) => {
+  if (ev.key === 'Escape') {
+    if (store.showRulesModal) {
+      store.showRulesModal = false;
+      render();
+    } else if (store.showVictoryModal) {
+      store.showVictoryModal = false;
+      render();
+    } else if (store.showMenu) {
+      store.showMenu = false;
+      render();
+    } else if (store.view === 'game' && store.selected) {
+      clearSelection();
+      render();
+    }
+    return;
+  }
+
+  if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'z') {
+    if (
+      store.view === 'game' &&
+      !store.showRulesModal &&
+      !store.showVictoryModal &&
+      canUndo()
+    ) {
+      ev.preventDefault();
+      handleUndo();
+    }
+    return;
+  }
+
+  if (ev.key !== 'Enter' && ev.key !== ' ') return;
+  const target = ev.target as HTMLElement | null;
+  if (!target || target.tagName === 'BUTTON') return;
+  const card = target.closest<HTMLElement>(
+    '.mode-card[data-action], .resume-card[data-action], .turn-badge[data-action]'
+  );
+  if (card) {
+    ev.preventDefault();
+    card.click();
+  }
+});
+
+render();
