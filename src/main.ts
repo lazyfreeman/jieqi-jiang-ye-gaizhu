@@ -2098,7 +2098,12 @@ function renderBoardCells(state: GameState, threatVisual: ActiveThreatVisual | n
               : `提示：走此步将触发${triggerMove.reason}`;
           inner += `<span class="rep-target-dot ${badgeClass}" title="${badgeTitle}">${badgeChar}</span>`;
         } else {
-          inner += piece ? `<span class="capture-ring"></span>` : `<span class="move-dot"></span>`;
+          if (piece) {
+            const isOwnDarkTarget = !piece.revealed && piece.slotSide === state.turn;
+            inner += `<span class="capture-ring${isOwnDarkTarget ? ' own-dark' : ''}"></span>`;
+          } else {
+            inner += `<span class="move-dot"></span>`;
+          }
         }
       } else if (isBlocked) {
         inner += `<span class="blocked-dot ${piece ? 'on-piece' : ''} ${isInspectedTarget ? 'active' : ''}" title="禁步：会导致被将军，点击查看原因">×</span>`;
@@ -2338,6 +2343,7 @@ function renderRulesModal(): string {
         <ul class="rules-core-list">
           <li><strong>全盘混洗</strong>：32 枚棋子（含红帅与黑将）全盘随机暗置。</li>
           <li><strong>走位翻子</strong>：暗子按初始位置走法走一步后翻开，若为敌子则立即归对方所有。</li>
+          <li><strong>自由吃暗子</strong>：明子与暗子均可直接吃掉场上任意未翻开的暗子（包含己方半场的暗子）。</li>
           <li><strong>随机定宫</strong>：翻出红帅或黑将时，以落点为中心生成专属 3×3 九宫格（靠边角自动贴边）。</li>
           <li><strong>自由仕相</strong>：翻出的仕可全盘斜走，相可过河走田字（仍判塞象眼）。</li>
         </ul>
@@ -2345,7 +2351,7 @@ function renderRulesModal(): string {
           <summary>胜负与判和细则</summary>
           <ul>
             <li><strong>应将与将死</strong>：明将现身后不可送将、被将须应将；绝杀将死或困毙立即判负。</li>
-            <li><strong>暗将盲狙与误杀</strong>：吃掉敌方半场的对方暗将直接获胜；误吃己方暗帅直接判负。</li>
+            <li><strong>暗将盲狙与误杀</strong>：吃掉任意暗子（含己方半场暗子）若为对方暗将直接获胜；误吃己方暗帅/暗将直接判负。</li>
             <li><strong>飞将照面</strong>：双将现身后同行或同列无阻隔即构成照将，不可主动走成该局面。</li>
             <li><strong>重复与自然限着</strong>：同局面三次出现时，长将判负（双方长将判和），长捉与普通重复判和；连续 60 回合无吃翻判和。</li>
           </ul>

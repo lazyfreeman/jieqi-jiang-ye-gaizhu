@@ -17,7 +17,7 @@ export interface CapturedDisplayItem {
   owner: Side | null;
   /** revealed 时为真实兵种；hidden_dark 时为 null（不泄漏信息） */
   type: PieceType | null;
-  /** hidden_dark 时为该暗子原本所在的公开半场 oppositeSide(capturerSide)；revealed 时为 null */
+  /** hidden_dark 时为该暗子原本所在的公开半场（可能为己方或对方半场）；revealed 时为 null */
   darkSlotSide: Side | null;
   count: number;
   isJustCaptured: boolean;
@@ -50,7 +50,8 @@ export function buildCapturedDisplayItems(
     const isJustCaptured = options.animateLastMove && isLastCaptured;
 
     if (hideDarkIdentity && wasDark) {
-      const key = 'hidden_dark';
+      const darkSlotSide = move.captured.slotSide ?? oppositeSide(options.capturerSide);
+      const key = `hidden_dark:${darkSlotSide}`;
       const existing = groupedPieces.get(key);
       if (existing) {
         existing.count += 1;
@@ -61,7 +62,7 @@ export function buildCapturedDisplayItems(
           kind: 'hidden_dark',
           owner: null,
           type: null,
-          darkSlotSide: oppositeSide(options.capturerSide),
+          darkSlotSide,
           count: 1,
           isJustCaptured,
           isLastCaptured,
@@ -94,7 +95,8 @@ export function buildCapturedDisplayItems(
       return a.kind === 'revealed' ? -1 : 1;
     }
     if (a.kind === 'hidden_dark' && b.kind === 'hidden_dark') {
-      return 0;
+      if (a.darkSlotSide === b.darkSlotSide) return 0;
+      return a.darkSlotSide === 'red' ? -1 : 1;
     }
     return (
       CAPTURED_PIECE_ORDER[a.type!] - CAPTURED_PIECE_ORDER[b.type!] ||

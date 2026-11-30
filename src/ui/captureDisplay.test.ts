@@ -313,4 +313,51 @@ describe('buildCapturedDisplayItems', () => {
       },
     ]);
   });
+
+  it('separates opponent dark captures by slotSide in online mode when capturing both sides dark pieces', () => {
+    const state = makeStateWithCaptures([
+      makeMoveRecord(1, 'black', {
+        id: 101,
+        owner: 'red',
+        type: 'horse',
+        wasDark: true,
+        slotSide: 'red',
+      }),
+      makeMoveRecord(2, 'black', {
+        id: 102,
+        owner: 'red',
+        type: 'chariot',
+        wasDark: true,
+        slotSide: 'black',
+      }),
+    ]);
+
+    const items = buildCapturedDisplayItems(state, {
+      capturerSide: 'black',
+      mode: 'online',
+      viewerSide: 'red',
+      animateLastMove: true,
+    });
+
+    expect(items).toEqual([
+      {
+        kind: 'hidden_dark',
+        owner: null,
+        type: null,
+        darkSlotSide: 'red',
+        count: 1,
+        isJustCaptured: false,
+        isLastCaptured: false,
+      },
+      {
+        kind: 'hidden_dark',
+        owner: null,
+        type: null,
+        darkSlotSide: 'black',
+        count: 1,
+        isJustCaptured: true,
+        isLastCaptured: true,
+      },
+    ]);
+  });
 });

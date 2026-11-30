@@ -76,6 +76,18 @@ function computeFairPoolStats(state: GameState, perspective: Side): PoolStats {
   };
 }
 
+/** 零泄漏视角翻转：仅基于根节点已算好的公开暗子池统计切换敌我视角 */
+function flipPoolStats(pool: PoolStats): PoolStats {
+  return {
+    total: pool.total,
+    expectedOwnValue: pool.expectedEnemyValue,
+    expectedEnemyValue: pool.expectedOwnValue,
+    ownKingProb: pool.enemyKingProb,
+    enemyKingProb: pool.ownKingProb,
+    ownPieceProb: pool.total > 0 ? 1 - pool.ownPieceProb : 0,
+  };
+}
+
 function positionBonus(piece: Piece): number {
   const { row, col, owner, type } = piece;
   const centerBonus = (4 - Math.abs(col - 4)) * 6;
@@ -218,6 +230,7 @@ function simulatePublicMove(
   state: GameState,
   from: Coord,
   to: Coord,
+  pool: PoolStats,
   tracker: SearchRepetitionTracker
 ): {
   nextState: GameState;
@@ -230,7 +243,6 @@ function simulatePublicMove(
   const enemy = oppositeSide(mover);
   const src = state.board[from.row][from.col]!;
   const dst = state.board[to.row][to.col];
-  const pool = computeFairPoolStats(state, mover);
 
   let immediateBonus = 0;
   let terminalWinner: Side | null = null;
@@ -245,10 +257,22 @@ function simulatePublicMove(
       immediateBonus += dst.owner === enemy ? PIECE_VALUES[dst.type] * 0.2 : -PIECE_VALUES[dst.type];
     }
   } else if (dst && !dst.revealed) {
-    // 盲吃暗子：公平期望收益（吃到敌将加分、误杀己将扣分、吃到敌子加分、吃到己子扣分）
-    const expectedKingSwing = (pool.enemyKingProb - pool.ownKingProb) * 1400;
-    const expectedMaterialSwing = (pool.expectedEnemyValue - pool.expectedOwnValue) * 0.65;
-    immediateBonus += expectedKingSwing + expectedMaterialSwing + 45;
+    // 盲吃暗子：公平算牌，不读取暗子真实身份
+    if (pool.total === 1 && pool.enemyKingProb === 1) {
+      // 公开暗子池仅剩最后 1 枚且必为敌将 -> 必然盲狙绝杀
+      terminalWinner = mover;
+      immediateBonus += 20000;
+    } else if (pool.total === 1 && pool.ownKingProb === 1) {
+      // 公开暗子池仅剩最后 1 枚且必为己将 -> 必然误杀判负
+      terminalWinner = enemy;
+      immediateBonus -= 20000;
+    } else {
+      const isOwnDark = dst.slotSide === mover;
+      const expectedKingSwing = (pool.enemyKingProb - pool.ownKingProb) * 2200;
+      const expectedMaterialSwing = (pool.expectedEnemyValue - pool.expectedOwnValue) * 0.65;
+      const slotControlDelta = isOwnDark ? -35 : 45;
+      immediateBonus += expectedKingSwing + expectedMaterialSwing + slotControlDelta;
+    }
   }
 
   // 若移动的是暗子，按期望值评估翻子利弊（避免大优时盲目瞎翻把子送给对手）
@@ -305,8 +329,14 @@ function simulatePublicMove(
 
 function orderMoves(
   state: GameState,
-  moves: Array<{ from: Coord; to: Coord; piece: Piece }>
+  moves: Array<{ from: Coord; to: Coord; piece: Piece }>,
+  pool: PoolStats
 ): Array<{ from: Coord; to: Coord; piece: Piece }> {
+  const mover = state.turn;
+  const darkCaptureEv =
+    (pool.enemyKingProb - pool.ownKingProb) * 2200 +
+    (pool.expectedEnemyValue - pool.expectedOwnValue) * 0.65;
+
   return moves.slice().sort((a, b) => {
     const scoreOf = (m: { from: Coord; to: Coord; piece: Piece }): number => {
       const target = state.board[m.to.row][m.to.col];
@@ -314,8 +344,14 @@ function orderMoves(
       if (target) {
         if (target.revealed) {
           s += target.type === 'king' ? 100000 : PIECE_VALUES[target.type] * 2;
+        } else if (target.slotSide !== mover) {
+          s += Math.max(120, 320 + darkCaptureEv * 0.5);
+        } else if (pool.total === 1 && pool.enemyKingProb === 1) {
+          s += 90000;
+        } else if (darkCaptureEv > 40) {
+          s += 180 + darkCaptureEv * 0.5;
         } else {
-          s += 320;
+          s += -60;
         }
       }
       if (!m.piece.revealed) {
@@ -332,15 +368,17 @@ function negamax(
   depth: number,
   alpha: number,
   beta: number,
+  rootSide: Side,
   rootPool: PoolStats,
   tracker: SearchRepetitionTracker
 ): number {
   const current = state.turn;
+  const currentPool = current === rootSide ? rootPool : flipPoolStats(rootPool);
   if (depth === 0 || state.winner || state.draw) {
-    return evaluatePublicState(state, current, rootPool);
+    return evaluatePublicState(state, current, currentPool);
   }
 
-  const legal = orderMoves(state, getAllLegalMoves(state, current));
+  const legal = orderMoves(state, getAllLegalMoves(state, current), currentPool);
   if (legal.length === 0) {
     return -15000 - depth * 10;
   }
@@ -352,7 +390,7 @@ function negamax(
   for (let i = 0; i < limit; i++) {
     const mv = legal[i];
     const { nextState, immediateBonus, terminalWinner, terminalDraw, nextTracker } =
-      simulatePublicMove(state, mv.from, mv.to, tracker);
+      simulatePublicMove(state, mv.from, mv.to, currentPool, tracker);
 
     let val: number;
     if (terminalWinner) {
@@ -360,7 +398,7 @@ function negamax(
     } else if (terminalDraw) {
       val = 0;
     } else {
-      val = immediateBonus - negamax(nextState, depth - 1, -beta, -alpha, rootPool, nextTracker);
+      val = immediateBonus - negamax(nextState, depth - 1, -beta, -alpha, rootSide, rootPool, nextTracker);
     }
 
     if (val > best) best = val;
@@ -378,7 +416,8 @@ export function chooseAiMove(
 ): AiMove | null {
   if (state.winner || state.draw) return null;
   const side = state.turn;
-  const legal = orderMoves(state, getAllLegalMoves(state, side));
+  const pool = computeFairPoolStats(state, side);
+  const legal = orderMoves(state, getAllLegalMoves(state, side), pool);
   if (legal.length === 0) return null;
 
   // 第一优先级：如果可以直接吃掉对方已翻出的明将（含飞将），任何难度立刻吃！
@@ -389,7 +428,16 @@ export function chooseAiMove(
     }
   }
 
-  const pool = computeFairPoolStats(state, side);
+  // 公平算牌必胜：若全盘仅剩最后 1 枚暗子且己将已现身、敌将未现身，吃掉它必赢（含己方半场暗子）
+  if (pool.total === 1 && pool.enemyKingProb === 1) {
+    for (const mv of legal) {
+      const target = state.board[mv.to.row][mv.to.col];
+      if (target && !target.revealed) {
+        return { from: mv.from, to: mv.to };
+      }
+    }
+  }
+
   const rootTracker = createRepetitionTracker(state);
   const depth = difficulty === 'easy' ? 1 : difficulty === 'medium' ? 2 : 3;
   const noiseRange = difficulty === 'easy' ? 220 : difficulty === 'medium' ? 45 : 10;
@@ -398,8 +446,9 @@ export function chooseAiMove(
   let bestMoves: AiMove[] = [];
 
   for (const mv of legal) {
+    const dst = state.board[mv.to.row][mv.to.col];
     const { nextState, immediateBonus, terminalWinner, terminalDraw, nextTracker } =
-      simulatePublicMove(state, mv.from, mv.to, rootTracker);
+      simulatePublicMove(state, mv.from, mv.to, pool, rootTracker);
 
     let score: number;
     if (terminalWinner) {
@@ -407,10 +456,14 @@ export function chooseAiMove(
     } else if (terminalDraw) {
       score = 0;
     } else if (mv.piece.revealed && getAllLegalMoves(nextState, oppositeSide(side)).length === 0) {
-      // 明子走出直接绝杀 / 困毙，立即锁定胜局
-      score = 29000;
+      // 明子走出直接绝杀 / 困毙，立即锁定胜局（若吃掉暗子且有误杀己将风险，按期望折算）
+      if (!dst || dst.revealed || pool.ownKingProb === 0) {
+        score = 29000;
+      } else {
+        score = (1 - 2 * pool.ownKingProb) * 26000;
+      }
     } else {
-      score = immediateBonus - negamax(nextState, depth - 1, -Infinity, Infinity, pool, nextTracker);
+      score = immediateBonus - negamax(nextState, depth - 1, -Infinity, Infinity, side, pool, nextTracker);
     }
 
     score += (rng() - 0.5) * noiseRange;

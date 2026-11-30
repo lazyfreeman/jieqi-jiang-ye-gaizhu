@@ -590,11 +590,11 @@ describe('揭棋，但是将也盖住 核心规则引擎', () => {
 
       for (const side of ['red', 'black'] as const) {
         const attacker = oppositeSide(side);
-        // 检验每个被己方占据的格子（含明将、明子、暗子）的吃子攻击判定是否 100% 一致
+        // 检验盘面上所有非空格（含明将、明子、双方暗子）的吃子攻击判定是否 100% 一致
         for (let r = 0; r < BOARD_ROWS; r++) {
           for (let c = 0; c < BOARD_COLS; c++) {
             const p = s.board[r][c];
-            if (!p || getApparentSide(p) !== side) continue;
+            if (!p) continue;
             expect(isSquareAttackedBySide(s, r, c, attacker)).toBe(
               bruteAttacked(s, r, c, attacker)
             );
@@ -1092,6 +1092,313 @@ describe('揭棋，但是将也盖住 核心规则引擎', () => {
       expect(mv).not.toBeNull();
       const after = applyMove(s, mv!.from, mv!.to);
       expect(after.winner).toBeNull();
+    }
+  });
+
+  it('允许吃己方半场暗子（明子、暗子、炮翻山均可），但仍不可吃己方明子', () => {
+    const state = createEmptyState('red');
+    // 红明车 (9,0)，前方 (7,0) 为红方半场暗子，(5,0) 为红方明子
+    const redChariot = putPiece(state, { id: 1, row: 9, col: 0, owner: 'red', type: 'chariot', revealed: true });
+    putPiece(state, {
+      id: 2,
+      row: 7,
+      col: 0,
+      owner: 'red',
+      type: 'soldier',
+      slotSide: 'red',
+      slotType: 'cannon',
+      revealed: false,
+    });
+    // 右侧 (9,2) 放一个红方明子，验证车不能吃己方明子
+    putPiece(state, { id: 3, row: 9, col: 2, owner: 'red', type: 'soldier', revealed: true });
+    // 暗炮 (7,1)，隔 (7,3) 炮架可打 (7,5) 的己方半场暗子，不能打 (7,0) 还是能打？(7,1)->(7,0)无炮架不可，改放 (7,3) 炮架打 (7,5) 己方半场暗子
+    const darkCannon = putPiece(state, {
+      id: 4,
+      row: 7,
+      col: 1,
+      owner: 'red',
+      type: 'horse',
+      slotSide: 'red',
+      slotType: 'cannon',
+      revealed: false,
+    });
+    putPiece(state, { id: 5, row: 7, col: 3, owner: 'red', type: 'advisor', revealed: true });
+    putPiece(state, {
+      id: 6,
+      row: 7,
+      col: 5,
+      owner: 'black',
+      type: 'horse',
+      slotSide: 'red',
+      slotType: 'soldier',
+      revealed: false,
+    });
+    // 红方暗仕 (9,3) 可吃 (8,4) 的己方半场暗子
+    const darkAdvisor = putPiece(state, {
+      id: 7,
+      row: 9,
+      col: 3,
+      owner: 'red',
+      type: 'elephant',
+      slotSide: 'red',
+      slotType: 'advisor',
+      revealed: false,
+    });
+    putPiece(state, {
+      id: 8,
+      row: 8,
+      col: 4,
+      owner: 'red',
+      type: 'chariot',
+      slotSide: 'red',
+      slotType: 'soldier',
+      revealed: false,
+    });
+
+    const chariotMoves = getLegalMovesForPiece(state, redChariot);
+    expect(chariotMoves.some((m) => m.row === 7 && m.col === 0)).toBe(true);
+    expect(chariotMoves.some((m) => m.row === 9 && m.col === 2)).toBe(false);
+
+    const cannonMoves = getLegalMovesForPiece(state, darkCannon);
+    expect(cannonMoves.some((m) => m.row === 7 && m.col === 5)).toBe(true);
+
+    const advisorMoves = getLegalMovesForPiece(state, darkAdvisor);
+    expect(advisorMoves.some((m) => m.row === 8 && m.col === 4)).toBe(true);
+  });
+
+  it('自吃己方暗子结算：吃到敌将获胜、误吃己将判负、普通子亮明身份并记录 slotSide', () => {
+    // 1. 自吃己方暗子翻出敌方暗将 -> 盲狙获胜
+    const s1 = createEmptyState('red');
+    putPiece(s1, { id: 1, row: 9, col: 0, owner: 'red', type: 'chariot', revealed: true });
+    putPiece(s1, {
+      id: 2,
+      row: 7,
+      col: 0,
+      owner: 'black',
+      type: 'king',
+      slotSide: 'red',
+      slotType: 'soldier',
+      revealed: false,
+    });
+    const r1 = applyMove(s1, { row: 9, col: 0 }, { row: 7, col: 0 });
+    expect(r1.winner).toBe('red');
+    expect(r1.lastEvents.some((e) => e.kind === 'win_blind_king')).toBe(true);
+    expect(r1.lastMove?.captured?.slotSide).toBe('red');
+
+    // 2. 自吃己方暗子翻出己方暗帅 -> 误杀判负
+    const s2 = createEmptyState('red');
+    putPiece(s2, { id: 1, row: 9, col: 0, owner: 'red', type: 'chariot', revealed: true });
+    putPiece(s2, {
+      id: 2,
+      row: 7,
+      col: 0,
+      owner: 'red',
+      type: 'king',
+      slotSide: 'red',
+      slotType: 'soldier',
+      revealed: false,
+    });
+    const r2 = applyMove(s2, { row: 9, col: 0 }, { row: 7, col: 0 });
+    expect(r2.winner).toBe('black');
+    expect(r2.lastEvents.some((e) => e.kind === 'lose_self_king')).toBe(true);
+    expect(r2.lastMove?.captured?.slotSide).toBe('red');
+
+    // 3. 自吃己方暗子翻出普通敌子 -> 清理卧底，记录 capture_dark_reveal 与 slotSide
+    const s3 = createEmptyState('red');
+    putPiece(s3, { id: 1, row: 9, col: 0, owner: 'red', type: 'chariot', revealed: true });
+    putPiece(s3, {
+      id: 2,
+      row: 7,
+      col: 0,
+      owner: 'black',
+      type: 'chariot',
+      slotSide: 'red',
+      slotType: 'soldier',
+      revealed: false,
+    });
+    putPiece(s3, { id: 3, row: 0, col: 8, owner: 'black', type: 'soldier', revealed: true });
+    const r3 = applyMove(s3, { row: 9, col: 0 }, { row: 7, col: 0 });
+    expect(r3.winner).toBeNull();
+    expect(r3.lastEvents.some((e) => e.kind === 'capture_dark_reveal')).toBe(true);
+    expect(r3.lastEvents[0]?.title).toContain('清理己方暗子卧底');
+    expect(r3.lastMove?.captured).toEqual({
+      id: 2,
+      owner: 'black',
+      type: 'chariot',
+      wasDark: true,
+      slotSide: 'red',
+    });
+  });
+
+  it('被将军时允许自吃己方暗子以解将，且仍过滤送将走法', () => {
+    const state = createEmptyState('red');
+    state.palaces.red = computeDynamicPalace(9, 4);
+    const redKing = putPiece(state, { id: 1, row: 9, col: 4, owner: 'red', type: 'king', revealed: true });
+    // 黑车 (5,4) 沿第 4 列将军红帅 (9,4)：
+    // - (9,3) 为红方明兵，不可自吃；(8,4) 仍在黑车火力线上
+    // - (9,5) 为红方半场暗子，红帅可自吃该暗子躲避将军
+    // - 红车 (7,2) 只能走到 (7,4) 垫将，不可自吃 (7,1) 无关暗子（不能解将）
+    putPiece(state, { id: 2, row: 5, col: 4, owner: 'black', type: 'chariot', revealed: true });
+    putPiece(state, { id: 3, row: 9, col: 3, owner: 'red', type: 'soldier', revealed: true });
+    putPiece(state, {
+      id: 4,
+      row: 9,
+      col: 5,
+      owner: 'red',
+      type: 'advisor',
+      slotSide: 'red',
+      slotType: 'advisor',
+      revealed: false,
+    });
+    const redChariot = putPiece(state, { id: 5, row: 7, col: 2, owner: 'red', type: 'chariot', revealed: true });
+    putPiece(state, {
+      id: 6,
+      row: 7,
+      col: 1,
+      owner: 'red',
+      type: 'horse',
+      slotSide: 'red',
+      slotType: 'soldier',
+      revealed: false,
+    });
+
+    expect(isSideInCheck(state, 'red')).toBe(true);
+    expect(getLegalMovesForPiece(state, redKing)).toEqual([{ row: 9, col: 5 }]);
+    expect(getLegalMovesForPiece(state, redChariot)).toEqual([{ row: 7, col: 4 }]);
+  });
+
+  it('AI 策略：开局不盲目自吃己方暗子，残局确定盲狙必吃，确定误杀必避', () => {
+    // 1. 开局对称暗子池，medium / hard 不应自吃己方暗子
+    const initial = createInitialState(() => 0.42);
+    for (const diff of ['medium', 'hard'] as const) {
+      const mv = chooseAiMove(initial, diff, () => 0.5);
+      expect(mv).not.toBeNull();
+      const target = initial.board[mv!.to.row][mv!.to.col];
+      expect(target && !target.revealed && target.slotSide === 'red').toBeFalsy();
+    }
+
+    // 2. 残局仅剩最后 1 枚暗子（在己方半场），己将已现身、敌将未现身 -> 三种难度均必吃盲狙获胜
+    const blindWin = createEmptyState('red');
+    blindWin.palaces.red = computeDynamicPalace(9, 4);
+    putPiece(blindWin, { id: 1, row: 9, col: 4, owner: 'red', type: 'king', revealed: true });
+    putPiece(blindWin, { id: 2, row: 8, col: 0, owner: 'red', type: 'chariot', revealed: true });
+    putPiece(blindWin, {
+      id: 3,
+      row: 6,
+      col: 0,
+      owner: 'black',
+      type: 'king',
+      slotSide: 'red',
+      slotType: 'soldier',
+      revealed: false,
+    });
+    for (const diff of ['easy', 'medium', 'hard'] as const) {
+      const mv = chooseAiMove(blindWin, diff, () => 0.5);
+      expect(mv).toEqual({ from: { row: 8, col: 0 }, to: { row: 6, col: 0 } });
+    }
+
+    // 3. 残局仅剩最后 1 枚暗子（在己方半场），敌将已现身、己将未现身 -> 三种难度均有其他步时不自杀
+    const avoidSuicide = createEmptyState('red');
+    avoidSuicide.palaces.black = computeDynamicPalace(0, 4);
+    putPiece(avoidSuicide, { id: 1, row: 0, col: 4, owner: 'black', type: 'king', revealed: true });
+    putPiece(avoidSuicide, { id: 2, row: 8, col: 0, owner: 'red', type: 'chariot', revealed: true });
+    putPiece(avoidSuicide, {
+      id: 3,
+      row: 6,
+      col: 0,
+      owner: 'red',
+      type: 'king',
+      slotSide: 'red',
+      slotType: 'soldier',
+      revealed: false,
+    });
+    for (const diff of ['easy', 'medium', 'hard'] as const) {
+      const mv = chooseAiMove(avoidSuicide, diff, () => 0.5);
+      expect(mv).not.toBeNull();
+      expect(mv!.to).not.toEqual({ row: 6, col: 0 });
+    }
+
+    // 4. 双将已现身（错列避免飞将与一步绝杀），且剩余暗子全为敌方高价值子时，medium / hard 会主动自吃己方暗子清理卧底
+    const clearSpy = createEmptyState('red');
+    clearSpy.palaces.red = computeDynamicPalace(9, 3);
+    clearSpy.palaces.black = computeDynamicPalace(0, 4);
+    putPiece(clearSpy, { id: 1, row: 9, col: 3, owner: 'red', type: 'king', revealed: true });
+    putPiece(clearSpy, { id: 2, row: 0, col: 5, owner: 'black', type: 'king', revealed: true });
+    putPiece(clearSpy, { id: 3, row: 8, col: 0, owner: 'red', type: 'chariot', revealed: true });
+    putPiece(clearSpy, {
+      id: 4,
+      row: 6,
+      col: 0,
+      owner: 'black',
+      type: 'chariot',
+      slotSide: 'red',
+      slotType: 'soldier',
+      revealed: false,
+    });
+    for (const diff of ['medium', 'hard'] as const) {
+      const mv = chooseAiMove(clearSpy, diff, () => 0.5);
+      expect(mv).toEqual({ from: { row: 8, col: 0 }, to: { row: 6, col: 0 } });
+    }
+  });
+
+  it('AI 公平信息隔离：交换暗子隐藏身份后，三种难度返回完全相同的走法', () => {
+    const sA = createEmptyState('red');
+    sA.palaces.red = computeDynamicPalace(9, 4);
+    sA.palaces.black = computeDynamicPalace(0, 4);
+    putPiece(sA, { id: 1, row: 9, col: 4, owner: 'red', type: 'king', revealed: true });
+    putPiece(sA, { id: 2, row: 0, col: 5, owner: 'black', type: 'king', revealed: true });
+    putPiece(sA, { id: 3, row: 8, col: 0, owner: 'red', type: 'chariot', revealed: true });
+    putPiece(sA, {
+      id: 4,
+      row: 6,
+      col: 0,
+      owner: 'red',
+      type: 'chariot',
+      slotSide: 'red',
+      slotType: 'soldier',
+      revealed: false,
+    });
+    putPiece(sA, {
+      id: 5,
+      row: 3,
+      col: 8,
+      owner: 'black',
+      type: 'cannon',
+      slotSide: 'black',
+      slotType: 'soldier',
+      revealed: false,
+    });
+
+    const sB = createEmptyState('red');
+    sB.palaces.red = computeDynamicPalace(9, 4);
+    sB.palaces.black = computeDynamicPalace(0, 4);
+    putPiece(sB, { id: 1, row: 9, col: 4, owner: 'red', type: 'king', revealed: true });
+    putPiece(sB, { id: 2, row: 0, col: 5, owner: 'black', type: 'king', revealed: true });
+    putPiece(sB, { id: 3, row: 8, col: 0, owner: 'red', type: 'chariot', revealed: true });
+    // 交换 id 4 和 id 5 的隐藏身份（红车 <-> 黑炮）
+    putPiece(sB, {
+      id: 4,
+      row: 6,
+      col: 0,
+      owner: 'black',
+      type: 'cannon',
+      slotSide: 'red',
+      slotType: 'soldier',
+      revealed: false,
+    });
+    putPiece(sB, {
+      id: 5,
+      row: 3,
+      col: 8,
+      owner: 'red',
+      type: 'chariot',
+      slotSide: 'black',
+      slotType: 'soldier',
+      revealed: false,
+    });
+
+    for (const diff of ['easy', 'medium', 'hard'] as const) {
+      expect(chooseAiMove(sA, diff, () => 0.5)).toEqual(chooseAiMove(sB, diff, () => 0.5));
     }
   });
 });

@@ -861,6 +861,11 @@ body {
   z-index: 4;
 }
 
+.capture-ring.own-dark {
+  border: 2.5px dashed rgba(217, 119, 6, 0.92);
+  box-shadow: 0 0 10px rgba(217, 119, 6, 0.38);
+}
+
 /* 因送将/未应将被禁止的落点标记（点击可查看威胁来源） */
 .blocked-dot {
   position: relative;

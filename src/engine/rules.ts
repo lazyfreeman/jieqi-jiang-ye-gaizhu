@@ -134,6 +134,11 @@ export function getApparentSide(piece: Piece): Side {
   return piece.revealed ? piece.owner : piece.slotSide;
 }
 
+/** 目标棋子是否可被 attackerSide 吃掉：敌方明子，或任意未翻开的暗子（含己方半场暗子） */
+export function canCapturePiece(target: Piece, attackerSide: Side): boolean {
+  return !target.revealed || target.owner !== attackerSide;
+}
+
 /**
  * 动态九宫格计算：
  * 以老将翻出位置为中心生成 3×3 九宫格；
@@ -300,7 +305,7 @@ export function getPseudoLegalMovesForPiece(state: GameState, piece: Piece): Coo
   const canLand = (r: number, c: number): boolean => {
     if (!isInBounds(r, c)) return false;
     const target = board[r][c];
-    return !target || getApparentSide(target) !== side;
+    return !target || canCapturePiece(target, side);
   };
 
   switch (moveType) {
@@ -434,7 +439,7 @@ export function getPseudoLegalMovesForPiece(state: GameState, piece: Piece): Coo
           if (!target) {
             moves.push({ row: nr, col: nc });
           } else {
-            if (getApparentSide(target) !== side) {
+            if (canCapturePiece(target, side)) {
               moves.push({ row: nr, col: nc });
             }
             break;
@@ -467,7 +472,7 @@ export function getPseudoLegalMovesForPiece(state: GameState, piece: Piece): Coo
             }
           } else {
             if (target) {
-              if (getApparentSide(target) !== side) {
+              if (canCapturePiece(target, side)) {
                 moves.push({ row: nr, col: nc });
               }
               break;
@@ -509,7 +514,7 @@ export function isSquareAttackedBySide(
 ): boolean {
   const board = state.board;
   const targetPiece = board[targetRow][targetCol];
-  if (targetPiece && getApparentSide(targetPiece) === attackerSide) {
+  if (targetPiece && !canCapturePiece(targetPiece, attackerSide)) {
     return false;
   }
 
@@ -805,6 +810,7 @@ function getChaseTargetIds(state: GameState, piece: Piece): number[] {
   for (const to of getLegalMovesForPiece(state, piece)) {
     const target = state.board[to.row][to.col];
     if (!target) continue;
+    // 己方半场暗子不计入长捉敌子目标
     if (getApparentSide(target) === side) continue;
     if (target.revealed && target.type === 'king') continue;
     ids.add(target.id);
@@ -1166,6 +1172,7 @@ export function applyMove(state: GameState, from: Coord, to: Coord): GameState {
       owner: target.owner,
       type: target.type,
       wasDark: targetWasDark,
+      slotSide: target.slotSide,
     };
   }
 
@@ -1208,16 +1215,30 @@ export function applyMove(state: GameState, from: Coord, to: Coord): GameState {
   }
 
   // 若吃掉暗子且非老将，公布被吃暗子的真实身份
+  const ownSlotDarkCapture = Boolean(target && targetWasDark && target.slotSide === moverSide);
   if (target && targetWasDark && target.type !== 'king') {
     const selfEat = target.owner === moverSide;
-    events.push({
-      kind: 'capture_dark_reveal',
-      title: selfEat
-        ? `误伤友军暗子【${pieceFullName(target.owner, target.type)}】`
-        : `吃掉暗子【${pieceFullName(target.owner, target.type)}】`,
-      detail: selfEat ? '竟然把己方潜伏在敌营的棋子吃掉了' : '敌方暗子身份已亮明',
-      tone: selfEat ? 'chaos' : 'info',
-    });
+    if (ownSlotDarkCapture) {
+      events.push({
+        kind: 'capture_dark_reveal',
+        title: selfEat
+          ? `误伤友军暗子【${pieceFullName(target.owner, target.type)}】`
+          : `清理己方暗子卧底【${pieceFullName(target.owner, target.type)}】`,
+        detail: selfEat
+          ? '自吃己方暗子，结果吃掉了自家棋子'
+          : '自吃己方暗子，顺手清除了潜伏的敌方卧底',
+        tone: selfEat ? 'chaos' : 'info',
+      });
+    } else {
+      events.push({
+        kind: 'capture_dark_reveal',
+        title: selfEat
+          ? `误伤友军暗子【${pieceFullName(target.owner, target.type)}】`
+          : `吃掉暗子【${pieceFullName(target.owner, target.type)}】`,
+        detail: selfEat ? '竟然把己方潜伏在敌营的棋子吃掉了' : '敌方暗子身份已亮明',
+        tone: selfEat ? 'chaos' : 'info',
+      });
+    }
   }
 
   // 胜负判定：吃将 / 盲吃暗将 / 误杀己方暗将 / 飞将
@@ -1233,7 +1254,9 @@ export function applyMove(state: GameState, from: Coord, to: Coord): GameState {
           tone: 'gold',
         });
       } else if (targetWasDark) {
-        next.winReason = `${sideName(moverSide)}盲狙吃掉敌方暗将【${pieceFullName(target.owner, 'king')}】，直接获胜！`;
+        next.winReason = ownSlotDarkCapture
+          ? `${sideName(moverSide)}自吃己方暗子盲狙敌方暗将【${pieceFullName(target.owner, 'king')}】，直接获胜！`
+          : `${sideName(moverSide)}盲狙吃掉敌方暗将【${pieceFullName(target.owner, 'king')}】，直接获胜！`;
         events.unshift({
           kind: 'win_blind_king',
           title: '盲狙斩首！一击干掉对方暗将！',
@@ -1250,13 +1273,15 @@ export function applyMove(state: GameState, from: Coord, to: Coord): GameState {
         });
       }
     } else {
-      // 误杀己方藏在对方半场的暗将
+      // 误杀己方暗将（藏在对方半场或自吃己方半场暗子）
       const opponent = oppositeSide(moverSide);
       next.winner = opponent;
-      next.winReason = `${sideName(moverSide)}误杀己方暗子【${pieceFullName(target.owner, 'king')}】，大义灭亲直接判负！`;
+      next.winReason = ownSlotDarkCapture
+        ? `${sideName(moverSide)}自吃己方暗子误杀【${pieceFullName(target.owner, 'king')}】，大义灭亲直接判负！`
+        : `${sideName(moverSide)}误杀己方暗子【${pieceFullName(target.owner, 'king')}】，大义灭亲直接判负！`;
       events.unshift({
         kind: 'lose_self_king',
-        title: '误杀己方未翻出的帅！',
+        title: `误杀己方未翻出的${PIECE_LABELS[target.owner].king}！`,
         detail: next.winReason,
         tone: 'danger',
       });

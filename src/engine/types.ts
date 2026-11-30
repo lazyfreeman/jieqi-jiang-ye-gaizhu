@@ -28,7 +28,7 @@ export interface Piece {
   owner: Side;
   /** 真实兵种（翻开后可见） */
   type: PieceType;
-  /** 初始暗子所在半场（未翻开时决定归谁操控、谁能吃） */
+  /** 初始暗子所在半场（未翻开时决定归谁操控；双方均可吃掉任意暗子） */
   slotSide: Side;
   /** 初始位置对应的传统象棋兵种（未翻开时按该兵种走法移动一步） */
   slotType: PieceType;
@@ -71,6 +71,8 @@ export interface CapturedSummary {
   owner: Side;
   type: PieceType;
   wasDark: boolean;
+  /** 被吃棋子原本所在的公开半场（暗子被吃时用于联机端区分显示） */
+  slotSide?: Side;
 }
 
 export interface MoveRecord {
