@@ -5,8 +5,12 @@ import {
   applyMove,
   BOARD_COLS,
   BOARD_ROWS,
+  createAgreedDrawState,
   createInitialState,
+  createInitialStateFromSeed,
+  createResignState,
   findRevealedKing,
+  generateMatchSeed,
   getApparentSide,
   getBlockedMoveThreats,
   getCheckingPieces,
@@ -14,7 +18,9 @@ import {
   getPseudoLegalMovesForPiece,
   getRemainingHiddenPool,
   getRuleWarning,
+  oppositeSide,
   PIECE_LABELS,
+  positionKey,
   REPETITION_LIMIT,
   sideName,
 } from './engine/rules';
@@ -29,6 +35,12 @@ import type {
   RuleWarning,
   Side,
 } from './engine/types';
+import {
+  P2PSession,
+  type P2PConnectionStatus,
+  type P2PRole,
+} from './net/p2pSession';
+import { computeUndoTargetPly, type P2PMessage } from './net/protocol';
 import { sound } from './ui/sound';
 
 type AppView = 'home' | 'game';
@@ -39,12 +51,36 @@ interface InspectedThreat {
   attackers: Piece[];
 }
 
+type OnlinePendingRequest = 'undo' | 'draw' | 'rematch';
+
+type OnlineIncomingRequest =
+  | { kind: 'undo'; targetPly: number }
+  | { kind: 'draw' }
+  | { kind: 'rematch' };
+
+interface OnlineStoreState {
+  tab: P2PRole;
+  hostSideChoice: Side;
+  hostSide: Side;
+  role: P2PRole;
+  status: P2PConnectionStatus;
+  busy: boolean;
+  generatedCode: string;
+  inputCode: string;
+  errorMessage: string | null;
+  matchId: number;
+  pendingOutgoing: OnlinePendingRequest | null;
+  pendingIncoming: OnlineIncomingRequest | null;
+  peerLeft: boolean;
+  desynced: boolean;
+}
+
 interface AppStore {
   view: AppView;
   mode: GameMode;
   difficulty: AiDifficulty;
   pveSide: Side; // 首页人机卡片选择的执棋方
-  humanSide: Side; // 当前人机对局玩家实际执棋方
+  humanSide: Side; // 当前人机/联机对局本地玩家实际执棋方
   flippedView: boolean;
   initialState: GameState;
   gameStartedAt: string;
@@ -58,11 +94,13 @@ interface AppStore {
   showMenu: boolean;
   showRulesModal: boolean;
   showVictoryModal: boolean;
+  showOnlineModal: boolean;
   toastMessage: string | null;
   lastSpawnedPalaceSide: Side | null;
   lastFlippedCoord: Coord | null;
   animateLastMove: boolean;
   ruleWarning: RuleWarning | null;
+  online: OnlineStoreState;
 }
 
 const initialGameState = createInitialState();
@@ -86,12 +124,31 @@ const store: AppStore = {
   showMenu: false,
   showRulesModal: false,
   showVictoryModal: false,
+  showOnlineModal: false,
   toastMessage: null,
   lastSpawnedPalaceSide: null,
   lastFlippedCoord: null,
   animateLastMove: false,
   ruleWarning: null,
+  online: {
+    tab: 'host',
+    hostSideChoice: 'red',
+    hostSide: 'red',
+    role: 'host',
+    status: 'idle',
+    busy: false,
+    generatedCode: '',
+    inputCode: '',
+    errorMessage: null,
+    matchId: 0,
+    pendingOutgoing: null,
+    pendingIncoming: null,
+    peerLeft: false,
+    desynced: false,
+  },
 };
+
+let onlineSession: P2PSession | null = null;
 
 let aiTimer: number | null = null;
 let toastTimer: number | null = null;
@@ -155,11 +212,75 @@ function clearSelection(): void {
   store.inspectedThreat = null;
 }
 
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // 回退到 execCommand
+    }
+  }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', 'true');
+    ta.style.position = 'fixed';
+    ta.style.left = '-9999px';
+    ta.style.top = '0';
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+function resetOnlineSession(keepTab = true, notifyPeer = true): void {
+  if (onlineSession) {
+    onlineSession.close(notifyPeer);
+    onlineSession = null;
+  }
+  const prevTab = store.online.tab;
+  const prevHostSideChoice = store.online.hostSideChoice;
+  store.online = {
+    tab: keepTab ? prevTab : 'host',
+    hostSideChoice: keepTab ? prevHostSideChoice : 'red',
+    hostSide: 'red',
+    role: keepTab ? prevTab : 'host',
+    status: 'idle',
+    busy: false,
+    generatedCode: '',
+    inputCode: '',
+    errorMessage: null,
+    matchId: 0,
+    pendingOutgoing: null,
+    pendingIncoming: null,
+    peerLeft: false,
+    desynced: false,
+  };
+}
+
 function hasResumableGame(): boolean {
+  if (store.mode === 'online') {
+    return store.online.status === 'connected' || (store.state.moveCount > 0 && !store.state.winner && !store.state.draw);
+  }
   return store.state.moveCount > 0 && !store.state.winner && !store.state.draw;
 }
 
 function resetGame(): void {
+  if (store.mode === 'online') return;
   clearAiTimer();
   clearVictoryModalTimer();
   const freshState = createInitialState();
@@ -175,6 +296,527 @@ function resetGame(): void {
   store.ruleWarning = null;
   render();
   maybeTriggerAi();
+}
+
+function startOnlineMatch(seed: number, hostSide: Side, matchId: number, startedAt: string): void {
+  clearAiTimer();
+  clearVictoryModalTimer();
+  const localSide: Side = store.online.role === 'host' ? hostSide : oppositeSide(hostSide);
+  const freshState = createInitialStateFromSeed(seed);
+  store.mode = 'online';
+  store.humanSide = localSide;
+  store.flippedView = localSide === 'black';
+  store.initialState = freshState;
+  store.gameStartedAt = startedAt;
+  store.state = freshState;
+  store.undoStack = [];
+  clearSelection();
+  store.showMenu = false;
+  store.showVictoryModal = false;
+  store.showOnlineModal = false;
+  store.lastSpawnedPalaceSide = null;
+  store.lastFlippedCoord = null;
+  store.animateLastMove = false;
+  store.ruleWarning = null;
+  store.online.hostSide = hostSide;
+  store.online.matchId = matchId;
+  store.online.pendingOutgoing = null;
+  store.online.pendingIncoming = null;
+  store.online.peerLeft = false;
+  store.online.desynced = false;
+  store.online.busy = false;
+  store.online.errorMessage = null;
+  store.view = 'game';
+  sound.playSelect();
+  render();
+}
+
+function startNextOnlineRematch(): void {
+  if (!onlineSession || store.online.role !== 'host' || store.online.status !== 'connected') {
+    return;
+  }
+  const nextHostSide = oppositeSide(store.online.hostSide);
+  const nextMatchId = store.online.matchId + 1;
+  const seed = generateMatchSeed();
+  const startedAt = new Date().toISOString();
+  startOnlineMatch(seed, nextHostSide, nextMatchId, startedAt);
+  onlineSession.send({
+    type: 'game_start',
+    matchId: nextMatchId,
+    seed,
+    hostSide: nextHostSide,
+    startedAt,
+  });
+  showToast(`已开新局：你执${store.humanSide === 'red' ? '红' : '黑'}`);
+}
+
+function rollbackToPly(targetPly: number): void {
+  clearVictoryModalTimer();
+  while (store.state.moveCount > targetPly && store.undoStack.length > 0) {
+    store.state = store.undoStack.pop()!;
+  }
+  clearSelection();
+  store.ruleWarning = getRuleWarning(store.state);
+  store.showVictoryModal = false;
+  store.lastSpawnedPalaceSide = null;
+  store.lastFlippedCoord = null;
+  store.animateLastMove = false;
+  store.online.pendingOutgoing = null;
+  store.online.pendingIncoming = null;
+  sound.playSelect();
+  render();
+}
+
+function applyResignState(resigningSide: Side): void {
+  clearVictoryModalTimer();
+  const next = createResignState(store.state, resigningSide);
+  store.state = next;
+  store.ruleWarning = null;
+  clearSelection();
+  store.showMenu = false;
+  store.online.pendingOutgoing = null;
+  store.online.pendingIncoming = null;
+  scheduleVictoryModal();
+  playMoveFeedback(next);
+  render();
+}
+
+function applyAgreedDrawState(): void {
+  clearVictoryModalTimer();
+  const next = createAgreedDrawState(store.state);
+  store.state = next;
+  store.ruleWarning = null;
+  clearSelection();
+  store.showMenu = false;
+  store.online.pendingOutgoing = null;
+  store.online.pendingIncoming = null;
+  scheduleVictoryModal();
+  playMoveFeedback(next);
+  render();
+}
+
+function handleP2PMessage(msg: P2PMessage): void {
+  switch (msg.type) {
+    case 'game_start': {
+      if (store.online.role === 'guest') {
+        const isRematch = store.online.matchId > 0 && store.mode === 'online';
+        startOnlineMatch(msg.seed, msg.hostSide, msg.matchId, msg.startedAt);
+        showToast(
+          isRematch
+            ? `新局开始：你执${store.humanSide === 'red' ? '红' : '黑'}`
+            : `已连线，你执${store.humanSide === 'red' ? '红' : '黑'}`
+        );
+      }
+      break;
+    }
+
+    case 'move': {
+      if (store.mode !== 'online' || msg.matchId !== store.online.matchId) return;
+      if (store.state.winner || store.state.draw) return;
+      if (msg.ply !== store.state.moveCount + 1) {
+        store.online.desynced = true;
+        render();
+        showToast('收到步数异常的走子，双方局面可能不一致');
+        return;
+      }
+      if (store.state.turn === store.humanSide) return;
+      const piece = store.state.board[msg.from.row]?.[msg.from.col];
+      if (!piece || getApparentSide(piece) !== store.state.turn) return;
+      const legal = getLegalMovesForPiece(store.state, piece);
+      if (!legal.some((m) => m.row === msg.to.row && m.col === msg.to.col)) {
+        store.online.desynced = true;
+        render();
+        showToast('收到不合法的远端走子，建议导出日志');
+        return;
+      }
+      if (store.online.pendingOutgoing === 'undo') {
+        store.online.pendingOutgoing = null;
+      }
+      executeMove(msg.from, msg.to, 'remote');
+      if (positionKey(store.state) !== msg.posKey) {
+        store.online.desynced = true;
+        render();
+        showToast('检测到双方局面哈希不一致，建议导出日志');
+      }
+      break;
+    }
+
+    case 'undo_request': {
+      if (store.mode !== 'online' || msg.matchId !== store.online.matchId) return;
+      if (
+        store.state.winner ||
+        store.state.draw ||
+        msg.targetPly >= store.state.moveCount ||
+        store.undoStack.length < store.state.moveCount - msg.targetPly
+      ) {
+        onlineSession?.send({
+          type: 'undo_response',
+          matchId: msg.matchId,
+          targetPly: msg.targetPly,
+          accepted: false,
+        });
+        return;
+      }
+      store.online.pendingIncoming = { kind: 'undo', targetPly: msg.targetPly };
+      sound.playSelect();
+      render();
+      break;
+    }
+
+    case 'undo_response': {
+      if (store.mode !== 'online' || msg.matchId !== store.online.matchId) return;
+      if (store.online.pendingOutgoing === 'undo') {
+        store.online.pendingOutgoing = null;
+      }
+      if (msg.accepted) {
+        rollbackToPly(msg.targetPly);
+        showToast('对方同意了悔棋');
+      } else {
+        render();
+        showToast('对方拒绝了悔棋');
+      }
+      break;
+    }
+
+    case 'draw_request': {
+      if (store.mode !== 'online' || msg.matchId !== store.online.matchId) return;
+      if (store.state.winner || store.state.draw) return;
+      if (store.online.pendingOutgoing === 'draw') {
+        onlineSession?.send({ type: 'draw_response', matchId: msg.matchId, accepted: true });
+        applyAgreedDrawState();
+        showToast('双方同意和棋');
+        return;
+      }
+      store.online.pendingIncoming = { kind: 'draw' };
+      sound.playSelect();
+      render();
+      break;
+    }
+
+    case 'draw_response': {
+      if (store.mode !== 'online' || msg.matchId !== store.online.matchId) return;
+      if (store.online.pendingOutgoing === 'draw') {
+        store.online.pendingOutgoing = null;
+      }
+      if (msg.accepted) {
+        applyAgreedDrawState();
+        showToast('对方同意了和棋');
+      } else {
+        render();
+        showToast('对方拒绝了和棋');
+      }
+      break;
+    }
+
+    case 'resign': {
+      if (store.mode !== 'online' || msg.matchId !== store.online.matchId) return;
+      if (store.state.winner || store.state.draw) return;
+      applyResignState(oppositeSide(store.humanSide));
+      showToast('对方已认输');
+      break;
+    }
+
+    case 'rematch_request': {
+      if (store.mode !== 'online' || msg.matchId !== store.online.matchId) return;
+      if (store.online.pendingOutgoing === 'rematch') {
+        store.online.pendingOutgoing = null;
+        if (store.online.role === 'host') {
+          startNextOnlineRematch();
+        } else {
+          onlineSession?.send({ type: 'rematch_response', matchId: msg.matchId, accepted: true });
+          showToast('正在等待房主发牌开新局…');
+        }
+        return;
+      }
+      store.online.pendingIncoming = { kind: 'rematch' };
+      sound.playSelect();
+      render();
+      break;
+    }
+
+    case 'rematch_response': {
+      if (store.mode !== 'online' || msg.matchId !== store.online.matchId) return;
+      if (store.online.pendingOutgoing === 'rematch') {
+        store.online.pendingOutgoing = null;
+      }
+      if (msg.accepted) {
+        if (store.online.role === 'host') {
+          startNextOnlineRematch();
+        } else {
+          showToast('对方同意再来一局，正在等待发牌…');
+        }
+      } else {
+        render();
+        showToast('对方婉拒了再来一局');
+      }
+      break;
+    }
+
+    case 'leave': {
+      store.online.peerLeft = true;
+      store.online.pendingOutgoing = null;
+      store.online.pendingIncoming = null;
+      if (onlineSession) {
+        onlineSession.close(false);
+        onlineSession = null;
+      }
+      store.online.status = 'disconnected';
+      render();
+      showToast('对方已离开联机房间');
+      break;
+    }
+  }
+}
+
+function createOnlineSession(role: P2PRole): P2PSession {
+  if (onlineSession) {
+    onlineSession.close(true);
+    onlineSession = null;
+  }
+  store.online.role = role;
+  store.online.status = 'idle';
+  store.online.errorMessage = null;
+  store.online.peerLeft = false;
+
+  const session = new P2PSession(role, {
+    onStatusChange: (status) => {
+      if (onlineSession !== session) return;
+      store.online.status = status;
+      if (status === 'connected') {
+        store.online.busy = false;
+        store.online.errorMessage = null;
+        if (role === 'host') {
+          const seed = generateMatchSeed();
+          const nextMatchId = store.online.matchId + 1;
+          const startedAt = new Date().toISOString();
+          const hostSide = store.online.hostSideChoice;
+          startOnlineMatch(seed, hostSide, nextMatchId, startedAt);
+          session.send({
+            type: 'game_start',
+            matchId: nextMatchId,
+            seed,
+            hostSide,
+            startedAt,
+          });
+          showToast(`P2P 已直连，你执${hostSide === 'red' ? '红' : '黑'}`);
+          return;
+        }
+      } else if (status === 'disconnected' || status === 'failed') {
+        store.online.busy = false;
+        store.online.pendingOutgoing = null;
+        store.online.pendingIncoming = null;
+        if (store.mode === 'online' && store.view === 'game') {
+          showToast(status === 'failed' ? 'P2P 连接失败' : '好友连接已断开');
+        }
+      }
+      render();
+    },
+    onMessage: (msg) => {
+      if (onlineSession !== session) return;
+      handleP2PMessage(msg);
+    },
+    onError: (message) => {
+      if (onlineSession !== session) return;
+      store.online.busy = false;
+      store.online.errorMessage = message;
+      render();
+    },
+  });
+
+  onlineSession = session;
+  return session;
+}
+
+async function handleCreateHostOffer(): Promise<void> {
+  if (store.online.busy) return;
+  store.online.busy = true;
+  store.online.errorMessage = null;
+  store.online.generatedCode = '';
+  store.online.inputCode = '';
+  render();
+
+  const session = createOnlineSession('host');
+  try {
+    const token = await session.createHostOffer(store.online.hostSideChoice);
+    if (onlineSession !== session) return;
+    store.online.generatedCode = token;
+    store.online.busy = false;
+    sound.playSelect();
+    render();
+  } catch (err) {
+    if (onlineSession === session) {
+      session.close(false);
+      onlineSession = null;
+      store.online.status = 'failed';
+    }
+    store.online.busy = false;
+    store.online.errorMessage = err instanceof Error ? err.message : '生成邀请口令失败';
+    render();
+  }
+}
+
+async function handleAcceptGuestAnswer(): Promise<void> {
+  if (store.online.busy) return;
+  if (!onlineSession || store.online.role !== 'host') {
+    store.online.errorMessage = '请先生成邀请口令';
+    render();
+    return;
+  }
+  const code = store.online.inputCode.trim();
+  if (!code) {
+    store.online.errorMessage = '请先粘贴好友发回的应答口令';
+    render();
+    return;
+  }
+
+  store.online.busy = true;
+  store.online.errorMessage = null;
+  render();
+
+  try {
+    await onlineSession.acceptGuestAnswer(code);
+    store.online.busy = false;
+    render();
+  } catch (err) {
+    store.online.busy = false;
+    store.online.errorMessage = err instanceof Error ? err.message : '应答口令无效';
+    render();
+  }
+}
+
+async function handleJoinWithHostOffer(): Promise<void> {
+  if (store.online.busy) return;
+  const code = store.online.inputCode.trim();
+  if (!code) {
+    store.online.errorMessage = '请先粘贴房主发来的邀请口令';
+    render();
+    return;
+  }
+
+  store.online.busy = true;
+  store.online.errorMessage = null;
+  store.online.generatedCode = '';
+  render();
+
+  const session = createOnlineSession('guest');
+  try {
+    const { answerToken, hostSide } = await session.joinWithHostOffer(code);
+    if (onlineSession !== session) return;
+    store.online.hostSide = hostSide;
+    store.online.generatedCode = answerToken;
+    store.online.busy = false;
+    sound.playSelect();
+    render();
+  } catch (err) {
+    if (onlineSession === session) {
+      session.close(false);
+      onlineSession = null;
+      store.online.status = 'failed';
+    }
+    store.online.busy = false;
+    store.online.errorMessage = err instanceof Error ? err.message : '解析邀请口令失败';
+    render();
+  }
+}
+
+function handleOnlineDrawRequest(): void {
+  if (store.mode !== 'online' || !onlineSession || store.online.status !== 'connected') return;
+  if (store.state.winner || store.state.draw) return;
+  if (store.online.pendingOutgoing || store.online.pendingIncoming) {
+    showToast('当前有待处理请求，请先完成');
+    return;
+  }
+  const ok = onlineSession.send({ type: 'draw_request', matchId: store.online.matchId });
+  if (!ok) {
+    showToast('发送求和请求失败，连接可能已断开');
+    return;
+  }
+  store.online.pendingOutgoing = 'draw';
+  store.showMenu = false;
+  sound.playSelect();
+  render();
+  showToast('已向对方发出求和请求');
+}
+
+function handleOnlineResign(): void {
+  if (store.mode !== 'online' || !onlineSession || store.online.status !== 'connected') return;
+  if (store.state.winner || store.state.draw) return;
+  if (!window.confirm('确定向对方认输吗？')) return;
+  onlineSession.send({ type: 'resign', matchId: store.online.matchId });
+  applyResignState(store.humanSide);
+}
+
+function handleOnlineRematchRequest(): void {
+  if (store.mode !== 'online' || !onlineSession || store.online.status !== 'connected') return;
+  if (store.online.pendingOutgoing === 'rematch') return;
+  if (store.online.pendingIncoming?.kind === 'rematch') {
+    handleRespondIncoming(true);
+    return;
+  }
+  const ok = onlineSession.send({ type: 'rematch_request', matchId: store.online.matchId });
+  if (!ok) {
+    showToast('发送失败，好友连接已断开');
+    return;
+  }
+  store.online.pendingOutgoing = 'rematch';
+  sound.playSelect();
+  render();
+  showToast('已发送再来一局邀请，等待对方确认');
+}
+
+function handleRespondIncoming(accepted: boolean): void {
+  const incoming = store.online.pendingIncoming;
+  if (!incoming || !onlineSession) return;
+  store.online.pendingIncoming = null;
+
+  if (incoming.kind === 'undo') {
+    onlineSession.send({
+      type: 'undo_response',
+      matchId: store.online.matchId,
+      targetPly: incoming.targetPly,
+      accepted,
+    });
+    if (accepted) {
+      rollbackToPly(incoming.targetPly);
+      showToast('已同意对方悔棋');
+      return;
+    }
+    showToast('已拒绝对方悔棋');
+  } else if (incoming.kind === 'draw') {
+    onlineSession.send({
+      type: 'draw_response',
+      matchId: store.online.matchId,
+      accepted,
+    });
+    if (accepted) {
+      applyAgreedDrawState();
+      showToast('已同意和棋');
+      return;
+    }
+    showToast('已拒绝对方求和');
+  } else if (incoming.kind === 'rematch') {
+    if (accepted) {
+      if (store.online.role === 'host') {
+        startNextOnlineRematch();
+        return;
+      }
+      onlineSession.send({
+        type: 'rematch_response',
+        matchId: store.online.matchId,
+        accepted: true,
+      });
+      showToast('已同意再来一局，等待房主开局…');
+    } else {
+      onlineSession.send({
+        type: 'rematch_response',
+        matchId: store.online.matchId,
+        accepted: false,
+      });
+      showToast('已婉拒再来一局');
+    }
+  }
+  sound.playSelect();
+  render();
 }
 
 function exportGameLog(): void {
@@ -205,6 +847,9 @@ function exportGameLog(): void {
 
 function startMode(mode: GameMode): void {
   clearToast();
+  if (mode !== 'online' && (onlineSession || store.mode === 'online')) {
+    resetOnlineSession(true, true);
+  }
   store.mode = mode;
   store.view = 'game';
   if (mode === 'pve') {
@@ -221,6 +866,7 @@ function startMode(mode: GameMode): void {
 function resumeGame(): void {
   clearToast();
   store.showMenu = false;
+  store.showOnlineModal = false;
   store.view = 'game';
   sound.playSelect();
   render();
@@ -242,6 +888,9 @@ function goHome(): void {
 function isHumanTurn(): boolean {
   if (store.state.winner || store.state.draw) return false;
   if (store.mode === 'pvp') return true;
+  if (store.mode === 'online') {
+    return store.online.status === 'connected' && store.state.turn === store.humanSide;
+  }
   return store.state.turn === store.humanSide;
 }
 
@@ -251,7 +900,7 @@ function playMoveFeedback(next: GameState): void {
     return;
   }
   if (next.winner) {
-    if (store.mode === 'pve' && next.winner !== store.humanSide) {
+    if ((store.mode === 'pve' || store.mode === 'online') && next.winner !== store.humanSide) {
       sound.playLose();
     } else {
       sound.playWin();
@@ -280,7 +929,7 @@ function playMoveFeedback(next: GameState): void {
   sound.playMove();
 }
 
-function executeMove(from: Coord, to: Coord): void {
+function executeMove(from: Coord, to: Coord, source: 'local' | 'remote' = 'local'): void {
   store.undoStack.push(store.state);
   const next = applyMove(store.state, from, to);
   store.state = next;
@@ -293,6 +942,19 @@ function executeMove(from: Coord, to: Coord): void {
   if (next.winner || next.draw) {
     store.showMenu = false;
     scheduleVictoryModal();
+  }
+  if (store.mode === 'online' && source === 'local') {
+    const sent = onlineSession?.send({
+      type: 'move',
+      matchId: store.online.matchId,
+      ply: next.moveCount,
+      from,
+      to,
+      posKey: positionKey(next),
+    });
+    if (!sent) {
+      showToast('走子同步失败：好友连接已断开');
+    }
   }
   playMoveFeedback(next);
   render();
@@ -334,11 +996,38 @@ function maybeTriggerAi(): void {
 
 function canUndo(): boolean {
   if (store.mode === 'pvp') return store.undoStack.length > 0;
+  if (store.mode === 'online') {
+    return (
+      store.online.status === 'connected' &&
+      !store.online.pendingOutgoing &&
+      !store.online.pendingIncoming &&
+      computeUndoTargetPly(store.state, store.humanSide, store.undoStack.length) !== null
+    );
+  }
   return store.undoStack.some((s) => s.turn === store.humanSide);
 }
 
 function handleUndo(): void {
   if (!canUndo()) return;
+  if (store.mode === 'online') {
+    const targetPly = computeUndoTargetPly(store.state, store.humanSide, store.undoStack.length);
+    if (targetPly === null || !onlineSession) return;
+    const sent = onlineSession.send({
+      type: 'undo_request',
+      matchId: store.online.matchId,
+      targetPly,
+    });
+    if (!sent) {
+      showToast('发送悔棋请求失败，连接可能已断开');
+      return;
+    }
+    store.online.pendingOutgoing = 'undo';
+    sound.playSelect();
+    render();
+    showToast('已发送悔棋请求，等待对方同意');
+    return;
+  }
+
   clearAiTimer();
   clearVictoryModalTimer();
 
@@ -936,9 +1625,18 @@ function renderCaptureStrip(position: 'top' | 'bottom', state: GameState): strin
       ? side === store.humanSide
         ? '我方'
         : 'AI'
-      : side === 'red'
-        ? '红方'
-        : '黑方';
+      : store.mode === 'online'
+        ? side === store.humanSide
+          ? '我方'
+          : '对手'
+        : side === 'red'
+          ? '红方'
+          : '黑方';
+
+  const peerConnDotHtml =
+    store.mode === 'online' && side !== store.humanSide
+      ? `<span class="conn-dot ${store.online.status === 'connected' ? 'connected' : 'disconnected'}" title="${store.online.status === 'connected' ? 'P2P 已连接' : '连接已断开'}" aria-hidden="true"></span>`
+      : '';
 
   const iconsHtml = pieces
     .map((p) => {
@@ -979,6 +1677,7 @@ function renderCaptureStrip(position: 'top' | 'bottom', state: GameState): strin
       <span class="side-chip ${side} ${isActive ? 'is-active' : ''}">
         <span class="side-chip-dot" aria-hidden="true"></span>
         <span>${tagText}</span>
+        ${peerConnDotHtml}
       </span>
       <div class="capture-pieces" aria-label="${sideName(side)}已吃棋子">${iconsHtml}</div>
       ${undoBtnHtml}
@@ -1012,6 +1711,40 @@ function renderMenuIconSvg(isOpen: boolean): string {
 function renderActionMenu(state: GameState): string {
   if (!store.showMenu) return '';
   const pool = getRemainingHiddenPool(state);
+
+  if (store.mode === 'online') {
+    const isConnected = store.online.status === 'connected';
+    const isOver = Boolean(state.winner || state.draw);
+    const connText = isConnected ? 'P2P 已连接' : '连接已断开';
+    const canOfferDraw =
+      isConnected && !isOver && !store.online.pendingOutgoing && !store.online.pendingIncoming;
+    const canResign = isConnected && !isOver;
+
+    return `
+      <div class="menu-backdrop" data-action="close-menu"></div>
+      <div class="action-menu" role="menu">
+        <div class="action-menu-meta">联机 · ${connText} · 第 ${state.moveCount} 步 · 余暗子 ${pool.total}</div>
+        <button type="button" class="action-menu-item" role="menuitem" data-action="flip-view">翻转棋盘</button>
+        ${
+          !isOver
+            ? `
+          <button type="button" class="action-menu-item" role="menuitem" data-action="online-draw" ${canOfferDraw ? '' : 'disabled'}>请求求和</button>
+          <button type="button" class="action-menu-item" role="menuitem" data-action="online-resign" ${canResign ? '' : 'disabled'}>认输</button>
+        `
+            : `
+          <button type="button" class="action-menu-item primary" role="menuitem" data-action="online-rematch" ${isConnected ? '' : 'disabled'}>再来一局</button>
+        `
+        }
+        <div class="action-menu-divider"></div>
+        <button type="button" class="action-menu-item" role="menuitem" data-action="toggle-sound">${sound.enabled ? '音效：开' : '音效：关'}</button>
+        <button type="button" class="action-menu-item" role="menuitem" data-action="export-log">导出对局日志</button>
+        <button type="button" class="action-menu-item" role="menuitem" data-action="open-rules">玩法规则</button>
+        <div class="action-menu-divider"></div>
+        <button type="button" class="action-menu-item" role="menuitem" data-action="online-disconnect">断开联机</button>
+        <button type="button" class="action-menu-item" role="menuitem" data-action="go-home">返回首页</button>
+      </div>
+    `;
+  }
 
   return `
     <div class="menu-backdrop" data-action="close-menu"></div>
@@ -1112,6 +1845,10 @@ function getShortResultReason(state: GameState): string {
       return '三次重复';
     case 'draw_natural_limit':
       return '自然限着';
+    case 'win_resign':
+      return '认输';
+    case 'draw_agreed':
+      return '协议和棋';
     default:
       return '';
   }
@@ -1131,7 +1868,7 @@ function getResultPresentation(state: GameState): {
       badgeClass: 'over',
     };
   }
-  if (store.mode === 'pve') {
+  if (store.mode === 'pve' || store.mode === 'online') {
     const humanWon = state.winner === store.humanSide;
     return humanWon
       ? {
@@ -1161,6 +1898,17 @@ function renderVictoryModal(state: GameState): string {
   const reason = getShortResultReason(state);
   const subtitle = `${reason ? `${reason} · ` : ''}${state.moveCount} 步`;
 
+  const onlineActionHtml =
+    store.mode === 'online'
+      ? store.online.status === 'connected'
+        ? store.online.pendingOutgoing === 'rematch'
+          ? `<button type="button" class="icon-btn primary" disabled>等待对方确认…</button>`
+          : store.online.pendingIncoming?.kind === 'rematch'
+            ? `<button type="button" class="icon-btn primary" data-action="online-accept-incoming">同意再来一局</button>`
+            : `<button type="button" class="icon-btn primary" data-action="online-rematch">再来一局（换先）</button>`
+        : `<button type="button" class="icon-btn primary" data-action="enter-online">重新联机</button>`
+      : `<button type="button" class="icon-btn primary" data-action="restart">再来一局</button>`;
+
   return `
     <div class="modal-backdrop" data-action="close-victory">
       <div class="modal-box victory-modal" data-stop-prop="true">
@@ -1175,8 +1923,190 @@ function renderVictoryModal(state: GameState): string {
           <button type="button" class="icon-btn subtle" data-action="go-home">返回首页</button>
           <button type="button" class="icon-btn" data-action="export-log">导出日志</button>
           <button type="button" class="icon-btn" data-action="close-victory">查看棋盘</button>
-          <button type="button" class="icon-btn primary" data-action="restart">再来一局</button>
+          ${onlineActionHtml}
         </div>
+      </div>
+    </div>
+  `;
+}
+
+function renderOnlineModal(): string {
+  if (!store.showOnlineModal) return '';
+
+  const supported = P2PSession.isSupported();
+  const o = store.online;
+  const hasLiveRoom = store.mode === 'online' && o.status === 'connected';
+
+  const activeBanner = hasLiveRoom
+    ? `
+      <div class="online-active-card">
+        <div class="online-active-info">
+          <strong>当前已在联机对局中</strong>
+          <span>本地执${store.humanSide === 'red' ? '红' : '黑'} · 第 ${store.state.moveCount} 步</span>
+        </div>
+        <div class="online-active-actions">
+          <button type="button" class="icon-btn primary" data-action="resume-game">返回对局</button>
+          <button type="button" class="icon-btn subtle" data-action="online-reset-modal">断开重连</button>
+        </div>
+      </div>
+    `
+    : '';
+
+  const statusText = (() => {
+    if (o.busy && o.status === 'gathering') return '正在收集网络地址信息（约 1-4 秒）…';
+    switch (o.status) {
+      case 'waiting_answer':
+        return '已生成邀请口令，请发送给好友并粘贴好友发回的应答口令';
+      case 'waiting_host':
+        return '已生成应答口令，请复制发回给房主，等待房主点击连接…';
+      case 'connecting':
+        return '正在建立 P2P 直连…';
+      case 'connected':
+        return store.mode === 'online' ? 'P2P 已直连，正在对局' : 'P2P 已直连，正在同步开局…';
+      case 'disconnected':
+        return '连接已断开，可重新生成口令建立房间';
+      case 'failed':
+        return '直连未成功，请重试或切换 Wi-Fi / 热点';
+      default:
+        return '无需服务器：双方通过微信/QQ 互发 1 次口令即可直连开打';
+    }
+  })();
+
+  let bodyHtml = '';
+  if (!supported) {
+    bodyHtml = `
+      <div class="online-error-box">
+        当前浏览器或内置窗口禁用了 WebRTC（<code>RTCPeerConnection</code>），无法建立 P2P 直连。请在系统默认浏览器中打开本页面。
+      </div>
+    `;
+  } else if (o.tab === 'host') {
+    const canEditSide = !o.busy && o.status !== 'waiting_answer' && o.status !== 'connecting' && o.status !== 'connected';
+    const hasOffer = Boolean(o.generatedCode) && (o.status === 'waiting_answer' || o.status === 'connecting');
+    bodyHtml = `
+      <div class="online-step-card">
+        <div class="online-step-head">
+          <span class="online-step-num">1</span>
+          <span class="online-step-title">选择房主执棋并生成邀请口令</span>
+        </div>
+        <div class="online-side-row">
+          <span class="online-field-label">房主执棋</span>
+          <div class="seg-group" role="group" aria-label="选择房主执棋方">
+            <button type="button" class="seg-btn ${o.hostSideChoice === 'red' ? 'active side-red' : ''}" data-action="online-host-side-red" ${canEditSide ? '' : 'disabled'}>执红先手</button>
+            <button type="button" class="seg-btn ${o.hostSideChoice === 'black' ? 'active side-black' : ''}" data-action="online-host-side-black" ${canEditSide ? '' : 'disabled'}>执黑后手</button>
+          </div>
+        </div>
+        <div class="online-btn-row">
+          <button type="button" class="icon-btn primary" data-action="online-create-offer" ${o.busy ? 'disabled' : ''}>
+            ${o.busy && o.status === 'gathering' ? '正在生成口令…' : hasOffer ? '重新生成邀请口令' : '生成邀请口令'}
+          </button>
+          ${hasOffer ? `<button type="button" class="icon-btn subtle" data-action="online-reset-modal" ${o.busy ? 'disabled' : ''}>重置</button>` : ''}
+        </div>
+        ${
+          o.generatedCode
+            ? `
+          <textarea
+            class="signal-textarea signal-readonly"
+            readonly
+            rows="3"
+            aria-label="邀请口令"
+          >${escapeHtml(o.generatedCode)}</textarea>
+          <div class="online-btn-row">
+            <button type="button" class="icon-btn" data-action="online-copy-code">复制邀请口令发给好友</button>
+          </div>
+        `
+            : ''
+        }
+      </div>
+
+      ${
+        hasOffer
+          ? `
+        <div class="online-step-card">
+          <div class="online-step-head">
+            <span class="online-step-num">2</span>
+            <span class="online-step-title">粘贴好友发回的应答口令（JQA1-...）</span>
+          </div>
+          <textarea
+            class="signal-textarea"
+            data-online-input="true"
+            rows="3"
+            placeholder="在此粘贴好友发回的应答口令（支持直接粘贴整条聊天消息）"
+            aria-label="粘贴好友应答口令"
+          >${escapeHtml(o.inputCode)}</textarea>
+          <div class="online-btn-row">
+            <button type="button" class="icon-btn primary" data-action="online-accept-answer" ${o.busy || o.status === 'connecting' ? 'disabled' : ''}>
+              ${o.status === 'connecting' || o.busy ? '正在建立连接…' : '确认连接并开局'}
+            </button>
+          </div>
+        </div>
+      `
+          : ''
+      }
+    `;
+  } else {
+    const guestSideText = o.hostSide === 'red' ? '黑方（后手）' : '红方（先手）';
+    const hasAnswer = Boolean(o.generatedCode) && (o.status === 'waiting_host' || o.status === 'connecting' || o.status === 'connected');
+    bodyHtml = `
+      <div class="online-step-card">
+        <div class="online-step-head">
+          <span class="online-step-num">1</span>
+          <span class="online-step-title">粘贴房主的邀请口令（JQO1-...）</span>
+        </div>
+        <textarea
+          class="signal-textarea"
+          data-online-input="true"
+          rows="3"
+          placeholder="在此粘贴房主发来的邀请口令（支持直接粘贴整条聊天消息）"
+          aria-label="粘贴房主邀请口令"
+        >${escapeHtml(o.inputCode)}</textarea>
+        <div class="online-btn-row">
+          <button type="button" class="icon-btn primary" data-action="online-join-offer" ${o.busy ? 'disabled' : ''}>
+            ${o.busy && o.status === 'gathering' ? '正在生成应答…' : '生成应答口令'}
+          </button>
+          ${hasAnswer ? `<button type="button" class="icon-btn subtle" data-action="online-reset-modal" ${o.busy ? 'disabled' : ''}>重置</button>` : ''}
+        </div>
+      </div>
+
+      ${
+        hasAnswer
+          ? `
+        <div class="online-step-card">
+          <div class="online-step-head">
+            <span class="online-step-num">2</span>
+            <span class="online-step-title">把应答口令发回给房主</span>
+          </div>
+          <p class="online-hint">房主执${o.hostSide === 'red' ? '红' : '黑'}，你将执<strong>${guestSideText}</strong>。发回口令后保持本页开启，房主点击确认即自动进入棋盘。</p>
+          <textarea
+            class="signal-textarea signal-readonly"
+            readonly
+            rows="3"
+            aria-label="应答口令"
+          >${escapeHtml(o.generatedCode)}</textarea>
+          <div class="online-btn-row">
+            <button type="button" class="icon-btn primary" data-action="online-copy-code">复制应答口令发给房主</button>
+          </div>
+        </div>
+      `
+          : ''
+      }
+    `;
+  }
+
+  return `
+    <div class="modal-backdrop">
+      <div class="modal-box online-modal" data-stop-prop="true">
+        <div class="online-modal-header">
+          <h2>好友联机 · P2P 口令直连</h2>
+          <button type="button" class="icon-btn subtle online-close-btn" data-action="close-online">关闭</button>
+        </div>
+        ${activeBanner}
+        <div class="seg-group online-tabs" role="tablist" aria-label="联机身份">
+          <button type="button" class="seg-btn ${o.tab === 'host' ? 'active' : ''}" role="tab" aria-selected="${o.tab === 'host'}" data-action="online-tab-host">创建房间（房主）</button>
+          <button type="button" class="seg-btn ${o.tab === 'guest' ? 'active' : ''}" role="tab" aria-selected="${o.tab === 'guest'}" data-action="online-tab-guest">加入房间（好友）</button>
+        </div>
+        <div class="online-status-line">${statusText}</div>
+        ${o.errorMessage ? `<div class="online-error-box">${escapeHtml(o.errorMessage)}</div>` : ''}
+        ${bodyHtml}
       </div>
     </div>
   `;
@@ -1186,7 +2116,9 @@ function renderHomeView(): string {
   const resumeMeta =
     store.mode === 'pve'
       ? `人机对战 · 执${store.humanSide === 'red' ? '红' : '黑'} · 第 ${store.state.moveCount} 步`
-      : `双人同屏 · 第 ${store.state.moveCount} 步`;
+      : store.mode === 'online'
+        ? `好友联机 · 执${store.humanSide === 'red' ? '红' : '黑'} · 第 ${store.state.moveCount} 步`
+        : `双人同屏 · 第 ${store.state.moveCount} 步`;
   const resumeHtml = hasResumableGame()
     ? `
       <div class="resume-card" role="button" tabindex="0" data-action="resume-game">
@@ -1249,12 +2181,22 @@ function renderHomeView(): string {
           </div>
           <div class="mode-cta">开始对局</div>
         </div>
+
+        <div class="mode-card mode-online" role="button" tabindex="0" data-action="enter-online">
+          <div class="mode-card-head">
+            <span class="mode-seal online">联</span>
+            <div class="mode-card-titles">
+              <h2>好友联机</h2>
+              <p class="mode-desc">无需服务器 · P2P 口令直连</p>
+            </div>
+          </div>
+          <div class="mode-cta">创建 / 加入房间</div>
+        </div>
       </section>
 
       <footer class="home-footer">
         <button type="button" class="icon-btn" data-action="open-rules">玩法规则</button>
         <button type="button" class="icon-btn" data-action="toggle-sound">${sound.enabled ? '音效: 开' : '音效: 关'}</button>
-        <button type="button" class="icon-btn subtle" data-action="enter-online">联机 · 敬请期待</button>
       </footer>
     </div>
   `;
@@ -1267,6 +2209,9 @@ function getRuleWarningCopy(
   const actorLabel = (side: Side): string => {
     if (store.mode === 'pve') {
       return side === store.humanSide ? '你' : 'AI';
+    }
+    if (store.mode === 'online') {
+      return side === store.humanSide ? '你' : '对手';
     }
     return sideName(side);
   };
@@ -1356,12 +2301,74 @@ function renderRuleWarningBanner(state: GameState, warning: RuleWarning | null):
   `;
 }
 
+function renderOnlineBanner(): string {
+  if (store.mode !== 'online') return '';
+  const o = store.online;
+
+  if (o.pendingIncoming) {
+    const label =
+      o.pendingIncoming.kind === 'undo'
+        ? '对方请求悔棋'
+        : o.pendingIncoming.kind === 'draw'
+          ? '对方请求和棋'
+          : '对方邀请再来一局';
+    return `
+      <div class="online-banner tone-request" role="status" aria-live="polite">
+        <span class="online-banner-text">${label}</span>
+        <div class="online-banner-actions">
+          <button type="button" class="online-banner-btn accept" data-action="online-accept-incoming">同意</button>
+          <button type="button" class="online-banner-btn reject" data-action="online-reject-incoming">拒绝</button>
+        </div>
+      </div>
+    `;
+  }
+
+  if (o.pendingOutgoing) {
+    const label =
+      o.pendingOutgoing === 'undo'
+        ? '已发送悔棋请求，等待对方确认…'
+        : o.pendingOutgoing === 'draw'
+          ? '已发送和棋请求，等待对方确认…'
+          : '已发送再来一局邀请，等待对方确认…';
+    return `
+      <div class="online-banner tone-info" role="status" aria-live="polite">
+        <span class="online-banner-text">${label}</span>
+      </div>
+    `;
+  }
+
+  if (o.desynced) {
+    return `
+      <div class="online-banner tone-warn" role="status" aria-live="polite">
+        <span class="online-banner-text">双方局面校验不一致，建议导出日志并重新开局</span>
+      </div>
+    `;
+  }
+
+  if (o.status === 'disconnected' || o.status === 'failed') {
+    const text = o.peerLeft ? '对方已离开房间' : '好友连接已断开';
+    return `
+      <div class="online-banner tone-warn" role="status" aria-live="polite">
+        <span class="online-banner-text">${text}</span>
+        <div class="online-banner-actions">
+          <button type="button" class="online-banner-btn" data-action="enter-online">重新联机</button>
+        </div>
+      </div>
+    `;
+  }
+
+  return '';
+}
+
 function renderGameView(state: GameState): string {
   const threatVisual = getActiveThreatVisual(state);
   const isOver = Boolean(state.winner || state.draw);
   const isCheck = !isOver && state.inCheck[state.turn];
   const result = isOver ? getResultPresentation(state) : null;
   const activeWarning = isOver ? null : store.ruleWarning;
+  const onlineBannerHtml = renderOnlineBanner();
+  const warningBannerHtml = renderRuleWarningBanner(state, activeWarning);
+  const hasTopBanner = Boolean(onlineBannerHtml || warningBannerHtml);
 
   const turnText = result
     ? `${result.headline} · 结算`
@@ -1375,13 +2382,23 @@ function renderGameView(state: GameState): string {
           : isCheck
             ? 'AI 被将'
             : 'AI 回合'
-        : isCheck
-          ? `${sideName(state.turn)}被将`
-          : `${sideName(state.turn)}行棋`;
+        : store.mode === 'online'
+          ? store.online.status !== 'connected'
+            ? '连接已断开'
+            : state.turn === store.humanSide
+              ? isCheck
+                ? '你被将军'
+                : '轮到你走'
+              : isCheck
+                ? '对方被将'
+                : '等待对方'
+          : isCheck
+            ? `${sideName(state.turn)}被将`
+            : `${sideName(state.turn)}行棋`;
   const turnClass = result ? result.badgeClass : state.turn;
 
   return `
-    <div class="app-shell game-shell ${activeWarning ? 'has-rule-warning' : ''}">
+    <div class="app-shell game-shell ${activeWarning ? 'has-rule-warning' : ''} ${hasTopBanner ? 'has-top-banner' : ''}">
       <main class="board-stage">
         <header class="game-topbar">
           <button
@@ -1413,7 +2430,8 @@ function renderGameView(state: GameState): string {
           </div>
         </header>
 
-        ${renderRuleWarningBanner(state, activeWarning)}
+        ${onlineBannerHtml}
+        ${warningBannerHtml}
 
         ${renderCaptureStrip('top', state)}
 
@@ -1444,13 +2462,14 @@ function render(): void {
     : '';
 
   if (store.view === 'home') {
-    app.innerHTML = `${renderHomeView()}${renderRulesModal()}${toastHtml}`;
+    app.innerHTML = `${renderHomeView()}${renderOnlineModal()}${renderRulesModal()}${toastHtml}`;
     store.animateLastMove = false;
     return;
   }
 
   app.innerHTML = `
     ${renderGameView(state)}
+    ${renderOnlineModal()}
     ${renderRulesModal()}
     ${renderVictoryModal(state)}
     ${toastHtml}
@@ -1459,6 +2478,17 @@ function render(): void {
   // 动画仅在落子当次渲染触发，避免后续点击选子重复播放
   store.animateLastMove = false;
 }
+
+// 同步联机口令输入框内容，不触发全量重绘以免丢失焦点
+document.addEventListener('input', (ev) => {
+  const target = ev.target as HTMLElement | null;
+  if (!target || target.tagName !== 'TEXTAREA') return;
+  const ta = target as HTMLTextAreaElement;
+  if (ta.dataset.onlineInput === 'true') {
+    store.online.inputCode = ta.value;
+    store.online.errorMessage = null;
+  }
+});
 
 // 统一事件委托，避免重绘时反复绑定监听器
 document.addEventListener('click', (ev) => {
@@ -1508,7 +2538,90 @@ document.addEventListener('click', (ev) => {
       break;
     case 'enter-online':
       sound.playSelect();
-      showToast('在线对战暂未推出，敬请期待');
+      store.showMenu = false;
+      store.showVictoryModal = false;
+      store.showOnlineModal = true;
+      render();
+      break;
+    case 'close-online':
+      store.showOnlineModal = false;
+      sound.playSelect();
+      render();
+      break;
+    case 'online-tab-host':
+      if (store.online.tab !== 'host') {
+        if (store.online.status !== 'connected' && onlineSession) {
+          resetOnlineSession(false, false);
+        }
+        store.online.tab = 'host';
+        store.online.errorMessage = null;
+        sound.playSelect();
+        render();
+      }
+      break;
+    case 'online-tab-guest':
+      if (store.online.tab !== 'guest') {
+        if (store.online.status !== 'connected' && onlineSession) {
+          resetOnlineSession(false, false);
+        }
+        store.online.tab = 'guest';
+        store.online.errorMessage = null;
+        sound.playSelect();
+        render();
+      }
+      break;
+    case 'online-host-side-red':
+      store.online.hostSideChoice = 'red';
+      sound.playSelect();
+      render();
+      break;
+    case 'online-host-side-black':
+      store.online.hostSideChoice = 'black';
+      sound.playSelect();
+      render();
+      break;
+    case 'online-create-offer':
+      void handleCreateHostOffer();
+      break;
+    case 'online-accept-answer':
+      void handleAcceptGuestAnswer();
+      break;
+    case 'online-join-offer':
+      void handleJoinWithHostOffer();
+      break;
+    case 'online-copy-code':
+      if (store.online.generatedCode) {
+        void copyTextToClipboard(store.online.generatedCode).then((ok) => {
+          sound.playSelect();
+          showToast(ok ? '口令已复制到剪贴板' : '自动复制失败，请长按口令框全选复制');
+        });
+      }
+      break;
+    case 'online-reset-modal':
+      resetOnlineSession(true, true);
+      sound.playSelect();
+      render();
+      break;
+    case 'online-draw':
+      handleOnlineDrawRequest();
+      break;
+    case 'online-resign':
+      handleOnlineResign();
+      break;
+    case 'online-rematch':
+      handleOnlineRematchRequest();
+      break;
+    case 'online-accept-incoming':
+      handleRespondIncoming(true);
+      break;
+    case 'online-reject-incoming':
+      handleRespondIncoming(false);
+      break;
+    case 'online-disconnect':
+      resetOnlineSession(true, true);
+      store.showMenu = false;
+      goHome();
+      showToast('已断开联机');
       break;
     case 'go-home':
       goHome();
@@ -1640,8 +2753,16 @@ document.addEventListener('click', (ev) => {
 
 // 键盘辅助：Escape 关闭浮层或取消选子，Ctrl/Cmd+Z 悔棋，回车/空格触发首页卡片或终局徽章
 document.addEventListener('keydown', (ev) => {
+  const target = ev.target as HTMLElement | null;
+  const isEditingField = Boolean(
+    target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)
+  );
+
   if (ev.key === 'Escape') {
-    if (store.showRulesModal) {
+    if (store.showOnlineModal) {
+      store.showOnlineModal = false;
+      render();
+    } else if (store.showRulesModal) {
       store.showRulesModal = false;
       render();
     } else if (store.showVictoryModal) {
@@ -1657,9 +2778,12 @@ document.addEventListener('keydown', (ev) => {
     return;
   }
 
+  if (isEditingField) return;
+
   if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'z') {
     if (
       store.view === 'game' &&
+      !store.showOnlineModal &&
       !store.showRulesModal &&
       !store.showVictoryModal &&
       canUndo()
@@ -1671,7 +2795,6 @@ document.addEventListener('keydown', (ev) => {
   }
 
   if (ev.key !== 'Enter' && ev.key !== ' ') return;
-  const target = ev.target as HTMLElement | null;
   if (!target || target.tagName === 'BUTTON') return;
   const card = target.closest<HTMLElement>(
     '.mode-card[data-action], .resume-card[data-action], .turn-badge[data-action]'
@@ -1679,6 +2802,13 @@ document.addEventListener('keydown', (ev) => {
   if (card) {
     ev.preventDefault();
     card.click();
+  }
+});
+
+window.addEventListener('beforeunload', () => {
+  if (onlineSession) {
+    onlineSession.close(true);
+    onlineSession = null;
   }
 });
 

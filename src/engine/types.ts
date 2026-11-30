@@ -55,7 +55,9 @@ export type GameEventKind =
   | 'draw_perpetual_check'
   | 'draw_perpetual_chase'
   | 'draw_repetition'
-  | 'draw_natural_limit';
+  | 'draw_natural_limit'
+  | 'win_resign'
+  | 'draw_agreed';
 
 export interface GameEvent {
   kind: GameEventKind;
@@ -148,5 +150,5 @@ export interface RuleWarning {
   triggerMoves: RepetitionTriggerMove[];
 }
 
-export type GameMode = 'pve' | 'pvp';
+export type GameMode = 'pve' | 'pvp' | 'online';
 export type AiDifficulty = 'easy' | 'medium' | 'hard';

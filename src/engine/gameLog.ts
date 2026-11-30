@@ -275,7 +275,9 @@ export function buildGameLogText(
   const modeText =
     meta.mode === 'pve'
       ? `人机对战 (玩家执${meta.humanSide === 'red' ? '红' : '黑'}, AI难度: ${DIFFICULTY_LABEL[meta.difficulty]})`
-      : '双人同屏';
+      : meta.mode === 'online'
+        ? `好友联机 (本地执${meta.humanSide === 'red' ? '红' : '黑'})`
+        : '双人同屏';
 
   const sections: string[] = [];
 

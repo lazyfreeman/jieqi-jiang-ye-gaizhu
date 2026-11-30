@@ -1470,6 +1470,66 @@ export function applyMove(state: GameState, from: Coord, to: Coord): GameState {
   return next;
 }
 
+/** Mulberry32 确定性 32 位伪随机数生成器，保证联机双方开局洗牌完全一致 */
+export function createSeededRng(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 0x100000000;
+  };
+}
+
+export function generateMatchSeed(): number {
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    const buf = new Uint32Array(1);
+    crypto.getRandomValues(buf);
+    return buf[0] >>> 0;
+  }
+  return Math.floor(Math.random() * 0xffffffff) >>> 0;
+}
+
+export function createInitialStateFromSeed(seed: number): GameState {
+  return createInitialState(createSeededRng(seed));
+}
+
+export function createResignState(state: GameState, resigningSide: Side): GameState {
+  const next = cloneState(state);
+  const winner = oppositeSide(resigningSide);
+  const reason = `${sideName(resigningSide)}认输`;
+  next.winner = winner;
+  next.winReason = reason;
+  next.draw = false;
+  next.drawReason = null;
+  next.lastEvents = [
+    {
+      kind: 'win_resign',
+      title: `${sideName(winner)}胜`,
+      detail: `${reason}，${sideName(winner)}获胜。`,
+      tone: 'gold',
+    },
+  ];
+  return next;
+}
+
+export function createAgreedDrawState(state: GameState): GameState {
+  const next = cloneState(state);
+  next.winner = null;
+  next.winReason = null;
+  next.draw = true;
+  next.drawReason = '双方协议和棋';
+  next.lastEvents = [
+    {
+      kind: 'draw_agreed',
+      title: '协议和棋',
+      detail: '双方同意和棋。',
+      tone: 'info',
+    },
+  ];
+  return next;
+}
+
 /** 统计尚未亮明身份的暗子池组成（用于界面提示 & AI 公平算牌） */
 export function getRemainingHiddenPool(state: GameState): {
   total: number;
