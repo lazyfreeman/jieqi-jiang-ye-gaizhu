@@ -55,6 +55,7 @@ import {
   type RoomSignalingHandle,
 } from './net/roomSignaling';
 import { buildCapturedDisplayItems } from './ui/captureDisplay';
+import { computeMoveDurationMs, sampleMoveAnimationFrame } from './ui/moveAnimation';
 import { sound } from './ui/sound';
 
 type AppView = 'home' | 'game';
@@ -182,6 +183,25 @@ let roomSignaling: RoomSignalingHandle | null = null;
 let aiTimer: number | null = null;
 let toastTimer: number | null = null;
 let victoryModalTimer: number | null = null;
+
+interface ActiveMoveAnimation {
+  id: number;
+  from: Coord;
+  to: Coord;
+  movingPieceBefore: Piece;
+  movingPieceAfter: Piece;
+  capturedPieceBefore: Piece | null;
+  wasDark: boolean;
+  startedAt: number;
+  durationMs: number;
+  impactTriggered: boolean;
+  feedbackState: GameState;
+  feedbackPlayed: boolean;
+}
+
+let activeMoveAnim: ActiveMoveAnimation | null = null;
+let moveAnimRafId: number | null = null;
+let moveAnimSeq = 0;
 
 const VICTORY_MODAL_DELAY_MS = 1600;
 
@@ -371,6 +391,7 @@ function resetGame(): void {
   if (store.mode === 'online') return;
   clearAiTimer();
   clearVictoryModalTimer();
+  cancelActiveMoveAnimation(false);
   const freshState = createInitialState();
   store.initialState = freshState;
   store.gameStartedAt = new Date().toISOString();
@@ -389,6 +410,7 @@ function resetGame(): void {
 function startOnlineMatch(seed: number, hostSide: Side, matchId: number, startedAt: string): void {
   clearAiTimer();
   clearVictoryModalTimer();
+  cancelActiveMoveAnimation(false);
   const localSide: Side = store.online.role === 'host' ? hostSide : oppositeSide(hostSide);
   const freshState = createInitialStateFromSeed(seed);
   store.mode = 'online';
@@ -435,6 +457,7 @@ function resumeOnlineMatchFromSnapshot(
 
   clearAiTimer();
   clearVictoryModalTimer();
+  cancelActiveMoveAnimation(false);
   const localSide = oppositeSide(msg.hostSide);
   store.mode = 'online';
   store.humanSide = localSide;
@@ -488,6 +511,7 @@ function startNextOnlineRematch(): void {
 
 function rollbackToPly(targetPly: number): void {
   clearVictoryModalTimer();
+  cancelActiveMoveAnimation(false);
   while (store.state.moveCount > targetPly && store.undoStack.length > 0) {
     store.state = store.undoStack.pop()!;
   }
@@ -1171,6 +1195,7 @@ function resumeGame(): void {
 function goHome(): void {
   clearAiTimer();
   clearVictoryModalTimer();
+  cancelActiveMoveAnimation(false);
   clearToast();
   clearSelection();
   store.showMenu = false;
@@ -1224,7 +1249,171 @@ function playMoveFeedback(next: GameState): void {
   sound.playMove();
 }
 
+function prefersReducedMotion(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches)
+  );
+}
+
+function renderStaticPieceMarkup(piece: Piece, extraClass = ''): string {
+  const extra = extraClass ? ` ${extraClass}` : '';
+  if (!piece.revealed) {
+    const ariaLabel = piece.slotSide === 'red' ? '红方暗子' : '黑方暗子';
+    return `<div class="piece dark slot-${piece.slotSide}${extra}" aria-label="${ariaLabel}"></div>`;
+  }
+  return `
+    <div class="piece revealed owner-${piece.owner} type-${piece.type}${extra}">
+      <span class="piece-char">${PIECE_LABELS[piece.owner][piece.type]}</span>
+    </div>
+  `;
+}
+
+function cancelActiveMoveAnimation(flushFeedback: boolean): void {
+  if (moveAnimRafId !== null) {
+    window.cancelAnimationFrame(moveAnimRafId);
+    moveAnimRafId = null;
+  }
+  const prev = activeMoveAnim;
+  activeMoveAnim = null;
+  if (prev && flushFeedback && !prev.feedbackPlayed) {
+    prev.feedbackPlayed = true;
+    playMoveFeedback(prev.feedbackState);
+  }
+}
+
+function applyActiveMoveAnimFrame(now: number): boolean {
+  const anim = activeMoveAnim;
+  if (!anim) return false;
+  const layer = document.querySelector<HTMLElement>('.board-move-anim-layer');
+  if (!layer || layer.dataset.animId !== String(anim.id)) {
+    return false;
+  }
+
+  const fromCol = toDisplayCol(anim.from.col);
+  const fromRow = toDisplayRow(anim.from.row);
+  const toCol = toDisplayCol(anim.to.col);
+  const toRow = toDisplayRow(anim.to.row);
+  const fromX = ((50 + fromCol * 100) / 900) * 100;
+  const fromY = ((50 + fromRow * 100) / 1000) * 100;
+  const toX = ((50 + toCol * 100) / 900) * 100;
+  const toY = ((50 + toRow * 100) / 1000) * 100;
+
+  const progress = (now - anim.startedAt) / anim.durationMs;
+  const frame = sampleMoveAnimationFrame(progress, {
+    dx: toCol - fromCol,
+    dy: toRow - fromRow,
+    wasDark: anim.wasDark,
+  });
+
+  const curX = fromX + (toX - fromX) * frame.travelT;
+  const curY = fromY + (toY - fromY) * frame.travelT;
+
+  const shadowEl = layer.querySelector<HTMLElement>('.move-anim-shadow');
+  const slotEl = layer.querySelector<HTMLElement>('.move-anim-piece-slot');
+  const cardEl = layer.querySelector<HTMLElement>('.move-anim-piece-card');
+
+  if (shadowEl) {
+    shadowEl.style.left = `${curX.toFixed(4)}%`;
+    shadowEl.style.top = `${curY.toFixed(4)}%`;
+    shadowEl.style.transform = `translate(calc(-50% + ${frame.shadowOffsetXPct.toFixed(2)}%), calc(-50% + ${frame.shadowOffsetYPct.toFixed(2)}%)) scale(${frame.shadowScale.toFixed(4)})`;
+    shadowEl.style.filter = `blur(${frame.shadowBlurPx.toFixed(2)}px)`;
+    shadowEl.style.opacity = frame.shadowOpacity.toFixed(3);
+  }
+
+  if (slotEl) {
+    slotEl.style.left = `${curX.toFixed(4)}%`;
+    slotEl.style.top = `${curY.toFixed(4)}%`;
+    slotEl.style.transform = `translate(-50%, calc(-50% - ${frame.liftOffsetPct.toFixed(2)}%)) scale(${frame.scale.toFixed(4)}) rotateZ(${frame.tiltDeg.toFixed(2)}deg)`;
+  }
+
+  if (cardEl && anim.wasDark) {
+    cardEl.style.transform = `rotateY(${frame.flipDeg.toFixed(2)}deg)`;
+  }
+
+  if (frame.impactReached && !anim.impactTriggered) {
+    anim.impactTriggered = true;
+    if (!anim.feedbackPlayed) {
+      anim.feedbackPlayed = true;
+      playMoveFeedback(anim.feedbackState);
+    }
+    const boardFrame = document.querySelector<HTMLElement>('.board-frame');
+    boardFrame?.classList.remove('is-move-animating');
+    const ghostEl = document.querySelector<HTMLElement>('.piece-captured-ghost');
+    ghostEl?.classList.add('capturing-out');
+
+    const ring = document.createElement('span');
+    ring.className = 'move-impact-ring';
+    ring.style.left = `${toX.toFixed(4)}%`;
+    ring.style.top = `${toY.toFixed(4)}%`;
+    layer.appendChild(ring);
+    const removeRing = (): void => ring.remove();
+    ring.addEventListener('animationend', removeRing, { once: true });
+    window.setTimeout(removeRing, 280);
+  }
+
+  if (frame.finished) {
+    activeMoveAnim = null;
+    moveAnimRafId = null;
+    document
+      .querySelectorAll<HTMLElement>('.board-hit-layer .piece.piece-anim-hidden')
+      .forEach((el) => el.classList.remove('piece-anim-hidden'));
+    document
+      .querySelectorAll<HTMLElement>('.board-hit-layer .piece-captured-ghost')
+      .forEach((el) => el.remove());
+    shadowEl?.remove();
+    slotEl?.remove();
+    return false;
+  }
+
+  return true;
+}
+
+function tickMoveAnimation(now: number): void {
+  moveAnimRafId = null;
+  if (!activeMoveAnim || store.view !== 'game') return;
+  const keepGoing = applyActiveMoveAnimFrame(now);
+  if (keepGoing && activeMoveAnim) {
+    moveAnimRafId = window.requestAnimationFrame(tickMoveAnimation);
+  }
+}
+
+function syncActiveMoveAnimationDom(): void {
+  const anim = activeMoveAnim;
+  if (!anim || store.view !== 'game') return;
+  const layer = document.querySelector<HTMLElement>('.board-move-anim-layer');
+  if (!layer) return;
+
+  if (layer.dataset.animId !== String(anim.id)) {
+    layer.dataset.animId = String(anim.id);
+    const frontMarkup = renderStaticPieceMarkup(anim.movingPieceBefore);
+    const pieceInner = anim.wasDark
+      ? `
+        <div class="move-anim-piece-card">
+          <div class="move-anim-face face-front">${frontMarkup}</div>
+          <div class="move-anim-face face-back">${renderStaticPieceMarkup(anim.movingPieceAfter)}</div>
+        </div>
+      `
+      : `
+        <div class="move-anim-piece-card">
+          <div class="move-anim-face face-front">${frontMarkup}</div>
+        </div>
+      `;
+    layer.innerHTML = `
+      <span class="move-anim-shadow"></span>
+      <div class="move-anim-piece-slot">${pieceInner}</div>
+    `;
+  }
+
+  applyActiveMoveAnimFrame(performance.now());
+}
+
 function executeMove(from: Coord, to: Coord, source: 'local' | 'remote' = 'local'): void {
+  const movingPieceBefore = store.state.board[from.row]?.[from.col] ?? null;
+  const capturedPieceBefore = store.state.board[to.row]?.[to.col] ?? null;
+
+  cancelActiveMoveAnimation(true);
+
   store.undoStack.push(store.state);
   const next = applyMove(store.state, from, to);
   store.state = next;
@@ -1251,20 +1440,61 @@ function executeMove(from: Coord, to: Coord, source: 'local' | 'remote' = 'local
       showToast('走子同步失败：好友连接已断开');
     }
   }
-  playMoveFeedback(next);
+
+  const movingPieceAfter = next.board[to.row]?.[to.col] ?? null;
+  const shouldAnimate =
+    store.view === 'game' &&
+    !prefersReducedMotion() &&
+    Boolean(movingPieceBefore && movingPieceAfter);
+
+  const willTriggerAi =
+    store.view === 'game' &&
+    store.mode === 'pve' &&
+    !next.winner &&
+    !next.draw &&
+    next.turn !== store.humanSide;
+
+  if (willTriggerAi) {
+    store.aiThinking = true;
+  }
+
+  if (shouldAnimate && movingPieceBefore && movingPieceAfter) {
+    const durationMs = computeMoveDurationMs(from, to);
+    activeMoveAnim = {
+      id: ++moveAnimSeq,
+      from: { ...from },
+      to: { ...to },
+      movingPieceBefore: { ...movingPieceBefore },
+      movingPieceAfter: { ...movingPieceAfter },
+      capturedPieceBefore: capturedPieceBefore ? { ...capturedPieceBefore } : null,
+      wasDark: Boolean(next.lastMove?.wasDark),
+      startedAt: performance.now(),
+      durationMs,
+      impactTriggered: false,
+      feedbackState: next,
+      feedbackPlayed: false,
+    };
+    sound.playLift();
+    moveAnimRafId = window.requestAnimationFrame(tickMoveAnimation);
+  } else {
+    playMoveFeedback(next);
+  }
+
   render();
-  maybeTriggerAi();
+  maybeTriggerAi(shouldAnimate && activeMoveAnim ? activeMoveAnim.durationMs + 180 : 430);
 }
 
-function maybeTriggerAi(): void {
+function maybeTriggerAi(delayMs = 430): void {
   clearAiTimer();
   if (store.view !== 'game') return;
   if (store.mode !== 'pve') return;
   if (store.state.winner || store.state.draw) return;
   if (store.state.turn === store.humanSide) return;
 
-  store.aiThinking = true;
-  render();
+  if (!store.aiThinking) {
+    store.aiThinking = true;
+    render();
+  }
 
   aiTimer = window.setTimeout(() => {
     aiTimer = null;
@@ -1286,7 +1516,7 @@ function maybeTriggerAi(): void {
     } else {
       render();
     }
-  }, 430);
+  }, Math.max(430, delayMs));
 }
 
 function canUndo(): boolean {
@@ -1325,6 +1555,7 @@ function handleUndo(): void {
 
   clearAiTimer();
   clearVictoryModalTimer();
+  cancelActiveMoveAnimation(false);
 
   if (store.mode === 'pve') {
     // 人机模式回退到玩家上一回合
@@ -1734,15 +1965,21 @@ function renderPieceHtml(
   state: GameState,
   threatVisual: ActiveThreatVisual | null
 ): string {
+  const isAnimTarget = Boolean(
+    activeMoveAnim &&
+      activeMoveAnim.to.row === piece.row &&
+      activeMoveAnim.to.col === piece.col
+  );
   const isSel = store.selected?.row === piece.row && store.selected?.col === piece.col;
   const canPick = isHumanTurn() && !store.aiThinking && getApparentSide(piece) === state.turn;
   const justFlipped =
+    !isAnimTarget &&
     store.animateLastMove &&
     store.lastFlippedCoord?.row === piece.row &&
     store.lastFlippedCoord?.col === piece.col;
   const isLastTo =
     state.lastMove?.to.row === piece.row && state.lastMove?.to.col === piece.col;
-  const justMoved = store.animateLastMove && isLastTo && !justFlipped;
+  const justMoved = !isAnimTarget && store.animateLastMove && isLastTo && !justFlipped;
   const isThreatAttacker = Boolean(threatVisual?.attackers.some((a) => a.id === piece.id));
   const threatMode = threatVisual?.mode ?? 'check';
 
@@ -1756,6 +1993,7 @@ function renderPieceHtml(
       isLastTo ? 'last-moved-piece' : '',
       justMoved ? 'just-moved' : '',
       isThreatAttacker ? `threat-attacker mode-${threatMode}` : '',
+      isAnimTarget ? 'piece-anim-hidden' : '',
     ]
       .filter(Boolean)
       .join(' ');
@@ -1776,6 +2014,7 @@ function renderPieceHtml(
     justMoved ? 'just-moved' : '',
     inCheck ? 'in-check' : '',
     isThreatAttacker ? `threat-attacker mode-${threatMode}` : '',
+    isAnimTarget ? 'piece-anim-hidden' : '',
   ]
     .filter(Boolean)
     .join(' ');
@@ -1813,6 +2052,18 @@ function renderBoardCells(state: GameState, threatVisual: ActiveThreatVisual | n
       }
       if (isLastTo) {
         inner += `<span class="last-to-frame"></span>`;
+      }
+      if (
+        activeMoveAnim &&
+        !activeMoveAnim.impactTriggered &&
+        activeMoveAnim.capturedPieceBefore &&
+        activeMoveAnim.to.row === r &&
+        activeMoveAnim.to.col === c
+      ) {
+        inner += renderStaticPieceMarkup(
+          activeMoveAnim.capturedPieceBefore,
+          'piece-captured-ghost'
+        );
       }
       if (piece) {
         inner += renderPieceHtml(piece, state, threatVisual);
@@ -2920,7 +3171,7 @@ function renderGameView(state: GameState): string {
 
         ${renderCaptureStrip('top', state)}
 
-        <div class="board-frame">
+        <div class="board-frame ${activeMoveAnim && !activeMoveAnim.impactTriggered ? 'is-move-animating' : ''}">
           <div class="board-inner">
             ${buildBoardSvg(state)}
             <div class="board-hit-layer">
@@ -2929,6 +3180,7 @@ function renderGameView(state: GameState): string {
             ${buildLastMoveOverlaySvg(state)}
             ${buildThreatOverlaySvg(threatVisual)}
           </div>
+          <div class="board-move-anim-layer" aria-hidden="true"></div>
         </div>
 
         ${renderCaptureStrip('bottom', state)}
@@ -2962,6 +3214,7 @@ function render(): void {
 
   // 动画仅在落子当次渲染触发，避免后续点击选子重复播放
   store.animateLastMove = false;
+  syncActiveMoveAnimationDom();
 }
 
 // 同步联机输入框内容，不触发全量重绘以免丢失焦点

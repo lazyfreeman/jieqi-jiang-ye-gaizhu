@@ -672,11 +672,12 @@ body {
 
 /* 棋盘容器 */
 .board-frame {
+  --board-frame-pad: 8px;
   position: relative;
   width: 100%;
   max-width: 100%;
   aspect-ratio: 9 / 10;
-  padding: 8px;
+  padding: var(--board-frame-pad);
   border-radius: 14px;
   background: linear-gradient(145deg, #986d46, #7a5432 55%, #654325);
   box-shadow:
@@ -1071,6 +1072,105 @@ body {
     0 4px 10px rgba(48, 28, 10, 0.34),
     0 0 0 2.5px rgba(217, 119, 6, 0.9),
     0 0 12px rgba(217, 119, 6, 0.4);
+}
+
+.last-to-frame,
+.last-move-overlay-svg {
+  transition: opacity 0.16s ease;
+}
+
+.board-frame.is-move-animating .last-to-frame,
+.board-frame.is-move-animating .last-move-overlay-svg {
+  opacity: 0;
+}
+
+.board-move-anim-layer {
+  position: absolute;
+  inset: var(--board-frame-pad);
+  pointer-events: none;
+  z-index: 20;
+  overflow: visible;
+}
+
+.piece.piece-anim-hidden {
+  opacity: 0;
+  visibility: hidden;
+}
+
+.piece.piece-captured-ghost {
+  position: absolute;
+  z-index: 2;
+  pointer-events: none;
+  transition: transform 0.14s ease, opacity 0.14s ease;
+}
+
+.piece.piece-captured-ghost.capturing-out {
+  transform: scale(0.76);
+  opacity: 0;
+}
+
+.move-anim-shadow {
+  position: absolute;
+  width: 9.5556%;
+  height: 8.6%;
+  border-radius: 50%;
+  background: radial-gradient(
+    circle,
+    rgba(38, 20, 6, 0.72) 0%,
+    rgba(38, 20, 6, 0.42) 55%,
+    rgba(38, 20, 6, 0) 100%
+  );
+  will-change: transform, filter, opacity;
+  z-index: 1;
+}
+
+.move-anim-piece-slot {
+  position: absolute;
+  width: 9.5556%;
+  height: 8.6%;
+  perspective: 420px;
+  will-change: transform;
+  z-index: 2;
+}
+
+.move-anim-piece-card {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  transform-style: preserve-3d;
+  will-change: transform;
+}
+
+.move-anim-face {
+  position: absolute;
+  inset: 0;
+  backface-visibility: hidden;
+  -webkit-backface-visibility: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.move-anim-face .piece {
+  width: 100%;
+  height: 100%;
+  transition: none;
+}
+
+.move-anim-face.face-back {
+  transform: rotateY(180deg);
+}
+
+.move-impact-ring {
+  position: absolute;
+  width: 10.6%;
+  height: 9.54%;
+  border-radius: 50%;
+  border: 2px solid rgba(180, 108, 36, 0.65);
+  box-shadow: 0 0 8px rgba(217, 119, 6, 0.25);
+  transform: translate(-50%, -50%) scale(0.72);
+  animation: moveImpactRing 0.24s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  z-index: 1;
 }
 
 .piece.just-flipped {
@@ -1621,6 +1721,17 @@ body {
   }
 }
 
+@keyframes moveImpactRing {
+  0% {
+    transform: translate(-50%, -50%) scale(0.72);
+    opacity: 0.85;
+  }
+  100% {
+    transform: translate(-50%, -50%) scale(1.18);
+    opacity: 0;
+  }
+}
+
 @keyframes dotPop {
   from {
     transform: scale(0.3);
@@ -1739,7 +1850,7 @@ body {
   }
 
   .board-frame {
-    padding: 6px;
+    --board-frame-pad: 6px;
     border-radius: 12px;
   }
 }

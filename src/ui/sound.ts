@@ -47,6 +47,10 @@ class SoundManager {
     this.playWoodTap(520, 280, 0.055, 0.14);
   }
 
+  public playLift(): void {
+    this.playWoodTap(440, 310, 0.042, 0.09);
+  }
+
   public playMove(): void {
     this.playWoodTap(260, 110, 0.09, 0.28);
   }
