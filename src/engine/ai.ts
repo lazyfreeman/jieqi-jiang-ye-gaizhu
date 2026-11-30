@@ -4,8 +4,11 @@ import {
   findRevealedKing,
   getAllLegalMoves,
   getRemainingHiddenPool,
+  isSideInCheck,
   isSquareAttackedBySide,
   oppositeSide,
+  positionKey,
+  REPETITION_LIMIT,
 } from './rules';
 import type { AiDifficulty, Coord, GameState, Piece, PieceType, Side } from './types';
 
@@ -131,6 +134,82 @@ function evaluatePublicState(state: GameState, perspective: Side, pool: PoolStat
   return score;
 }
 
+interface SearchHistoryEntry {
+  moverSide: Side;
+  gaveCheck: boolean;
+}
+
+interface SearchRepetitionTracker {
+  /** 从最近一次翻子或吃子起的所有局面键（仅在无进展的明子走法序列内递增，绝不泄漏暗子身份） */
+  keys: string[];
+  /** 与 keys 对齐的走法记录：moves[i] 表示从 keys[i] 走到 keys[i + 1] 的走法 */
+  moves: SearchHistoryEntry[];
+}
+
+function createRepetitionTracker(state: GameState): SearchRepetitionTracker {
+  const keys = state.positionKeys ?? [];
+  if (keys.length === 0) {
+    return {
+      keys: [positionKey(state)],
+      moves: [],
+    };
+  }
+  const progressPly = Math.min(Math.max(0, state.lastProgressPly ?? 0), keys.length - 1);
+  return {
+    keys: keys.slice(progressPly),
+    moves: state.history.slice(progressPly).map((m) => ({
+      moverSide: m.moverSide,
+      gaveCheck: m.gaveCheck,
+    })),
+  };
+}
+
+function evaluateQuietRepetition(
+  tracker: SearchRepetitionTracker,
+  nextKey: string,
+  mover: Side,
+  gaveCheck: boolean
+): 'none' | 'lose' | 'draw' | 'warn_check_repeat' {
+  const firstIdx = tracker.keys.indexOf(nextKey);
+  if (firstIdx < 0) return 'none';
+
+  let occurrences = 0;
+  for (const k of tracker.keys) {
+    if (k === nextKey) occurrences++;
+  }
+  const newOccurrences = occurrences + 1;
+
+  const cycleMoves: SearchHistoryEntry[] = tracker.moves.slice(firstIdx);
+  cycleMoves.push({ moverSide: mover, gaveCheck });
+
+  if (newOccurrences >= REPETITION_LIMIT) {
+    const redMoves = cycleMoves.filter((m) => m.moverSide === 'red');
+    const blackMoves = cycleMoves.filter((m) => m.moverSide === 'black');
+    const redAllCheck = redMoves.length > 0 && redMoves.every((m) => m.gaveCheck);
+    const blackAllCheck = blackMoves.length > 0 && blackMoves.every((m) => m.gaveCheck);
+
+    if (redAllCheck && blackAllCheck) {
+      return 'draw';
+    }
+    if (redAllCheck) {
+      return mover === 'red' ? 'lose' : 'none';
+    }
+    if (blackAllCheck) {
+      return mover === 'black' ? 'lose' : 'none';
+    }
+    return 'draw';
+  }
+
+  if (newOccurrences === REPETITION_LIMIT - 1 && gaveCheck) {
+    const moverMoves = cycleMoves.filter((m) => m.moverSide === mover);
+    if (moverMoves.length > 0 && moverMoves.every((m) => m.gaveCheck)) {
+      return 'warn_check_repeat';
+    }
+  }
+
+  return 'none';
+}
+
 /**
  * 公开态的模拟走子（不读取暗子隐藏身份！）：
  * 用于 AI 向前推演时模拟“移动明子”或“评估翻暗子的风险收益”，确保绝对不作弊。
@@ -138,11 +217,14 @@ function evaluatePublicState(state: GameState, perspective: Side, pool: PoolStat
 function simulatePublicMove(
   state: GameState,
   from: Coord,
-  to: Coord
+  to: Coord,
+  tracker: SearchRepetitionTracker
 ): {
   nextState: GameState;
   immediateBonus: number;
   terminalWinner: Side | null;
+  terminalDraw: boolean;
+  nextTracker: SearchRepetitionTracker;
 } {
   const mover = state.turn;
   const enemy = oppositeSide(mover);
@@ -152,6 +234,7 @@ function simulatePublicMove(
 
   let immediateBonus = 0;
   let terminalWinner: Side | null = null;
+  let terminalDraw = false;
 
   // 吃明子
   if (dst && dst.revealed) {
@@ -195,7 +278,29 @@ function simulatePublicMove(
     winner: terminalWinner,
   };
 
-  return { nextState, immediateBonus, terminalWinner };
+  // 仅对“明子无吃子”的走法跟踪重复局面：翻子或吃子绝对不可能回到历史局面，同时保证零暗子信息泄漏
+  let nextTracker: SearchRepetitionTracker = { keys: [], moves: [] };
+  if (!terminalWinner && src.revealed && !dst && tracker.keys.length > 0) {
+    const nextKey = positionKey(nextState);
+    const gaveCheck = isSideInCheck(nextState, enemy);
+    const repStatus = evaluateQuietRepetition(tracker, nextKey, mover, gaveCheck);
+    if (repStatus === 'lose') {
+      terminalWinner = enemy;
+      nextState.winner = enemy;
+    } else if (repStatus === 'draw') {
+      terminalDraw = true;
+      nextState.draw = true;
+    } else if (repStatus === 'warn_check_repeat') {
+      // 抵消 evaluatePublicState 中将军加分 (+320)，避免 AI 为了刷将军分反复进入长将循环
+      immediateBonus -= 360;
+    }
+    nextTracker = {
+      keys: [...tracker.keys, nextKey],
+      moves: [...tracker.moves, { moverSide: mover, gaveCheck }],
+    };
+  }
+
+  return { nextState, immediateBonus, terminalWinner, terminalDraw, nextTracker };
 }
 
 function orderMoves(
@@ -227,7 +332,8 @@ function negamax(
   depth: number,
   alpha: number,
   beta: number,
-  rootPool: PoolStats
+  rootPool: PoolStats,
+  tracker: SearchRepetitionTracker
 ): number {
   const current = state.turn;
   if (depth === 0 || state.winner || state.draw) {
@@ -245,17 +351,16 @@ function negamax(
 
   for (let i = 0; i < limit; i++) {
     const mv = legal[i];
-    const { nextState, immediateBonus, terminalWinner } = simulatePublicMove(
-      state,
-      mv.from,
-      mv.to
-    );
+    const { nextState, immediateBonus, terminalWinner, terminalDraw, nextTracker } =
+      simulatePublicMove(state, mv.from, mv.to, tracker);
 
     let val: number;
     if (terminalWinner) {
       val = terminalWinner === current ? 25000 + depth * 100 : -25000 - depth * 100;
+    } else if (terminalDraw) {
+      val = 0;
     } else {
-      val = immediateBonus - negamax(nextState, depth - 1, -beta, -alpha, rootPool);
+      val = immediateBonus - negamax(nextState, depth - 1, -beta, -alpha, rootPool, nextTracker);
     }
 
     if (val > best) best = val;
@@ -285,6 +390,7 @@ export function chooseAiMove(
   }
 
   const pool = computeFairPoolStats(state, side);
+  const rootTracker = createRepetitionTracker(state);
   const depth = difficulty === 'easy' ? 1 : difficulty === 'medium' ? 2 : 3;
   const noiseRange = difficulty === 'easy' ? 220 : difficulty === 'medium' ? 45 : 10;
 
@@ -292,20 +398,19 @@ export function chooseAiMove(
   let bestMoves: AiMove[] = [];
 
   for (const mv of legal) {
-    const { nextState, immediateBonus, terminalWinner } = simulatePublicMove(
-      state,
-      mv.from,
-      mv.to
-    );
+    const { nextState, immediateBonus, terminalWinner, terminalDraw, nextTracker } =
+      simulatePublicMove(state, mv.from, mv.to, rootTracker);
 
     let score: number;
     if (terminalWinner) {
       score = terminalWinner === side ? 30000 : -30000;
+    } else if (terminalDraw) {
+      score = 0;
     } else if (mv.piece.revealed && getAllLegalMoves(nextState, oppositeSide(side)).length === 0) {
       // 明子走出直接绝杀 / 困毙，立即锁定胜局
       score = 29000;
     } else {
-      score = immediateBonus - negamax(nextState, depth - 1, -Infinity, Infinity, pool);
+      score = immediateBonus - negamax(nextState, depth - 1, -Infinity, Infinity, pool, nextTracker);
     }
 
     score += (rng() - 0.5) * noiseRange;

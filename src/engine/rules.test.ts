@@ -998,4 +998,100 @@ describe('揭棋，但是将也盖住 核心规则引擎', () => {
     expect(progressed.draw).toBe(false);
     expect(getRuleWarning(progressed)).toBeNull();
   });
+
+  it('长将判负时机：应将方落子凑够第 3 次重复时不直接判长将方负，须留给长将方变着机会', () => {
+    // 复现 m25 对局第 17-26 步的核心结构：
+    // 红帅在 (1,3)（九宫 rows 0..2, cols 3..5），黑将在 (3,0)，黑马在 (4,4) 来回 (2,5)<->(4,4) 长将红帅
+    const state = createEmptyState('black');
+    state.palaces.red = computeDynamicPalace(1, 4);
+    state.palaces.black = computeDynamicPalace(3, 0);
+    putPiece(state, { id: 1, row: 3, col: 0, owner: 'black', type: 'king', revealed: true });
+    putPiece(state, { id: 6, row: 1, col: 3, owner: 'red', type: 'king', revealed: true });
+    putPiece(state, { id: 14, row: 4, col: 4, owner: 'black', type: 'horse', revealed: true });
+    // 给黑方放一个无关明子，确保黑方有变着空间
+    putPiece(state, { id: 8, row: 2, col: 6, owner: 'black', type: 'soldier', revealed: true });
+
+    const moves: Array<[Coord, Coord]> = [
+      [{ row: 4, col: 4 }, { row: 2, col: 5 }], // #1 黑马将军
+      [{ row: 1, col: 3 }, { row: 2, col: 3 }], // #2 红帅应将
+      [{ row: 2, col: 5 }, { row: 4, col: 4 }], // #3 黑马将军
+      [{ row: 2, col: 3 }, { row: 1, col: 3 }], // #4 红帅应将（初始局面第2次出现）
+      [{ row: 4, col: 4 }, { row: 2, col: 5 }], // #5 黑马将军
+      [{ row: 1, col: 3 }, { row: 2, col: 3 }], // #6 红帅应将
+      [{ row: 2, col: 5 }, { row: 4, col: 4 }], // #7 黑马将军
+      [{ row: 2, col: 3 }, { row: 1, col: 3 }], // #8 红帅应将（初始局面第3次出现！）
+    ];
+
+    let s = state;
+    for (const [from, to] of moves) {
+      s = applyMove(s, from, to);
+    }
+
+    // 第 8 步是红方（应将方）走的，不能在红方回合直接判黑方负
+    expect(s.winner).toBeNull();
+    expect(s.draw).toBe(false);
+    expect(s.turn).toBe('black');
+
+    // 轮到黑方时应弹出紧急长将警告，精确标出继续重复将军的危险步 (4,4)->(2,5)
+    const warn = getRuleWarning(s);
+    expect(warn?.kind).toBe('lose_perpetual_check');
+    expect(warn?.urgency).toBe('imminent');
+    expect(warn?.losingSide).toBe('black');
+    expect(warn?.triggerMoves).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          from: { row: 4, col: 4 },
+          to: { row: 2, col: 5 },
+          kind: 'lose_perpetual_check',
+          winner: 'red',
+        }),
+      ])
+    );
+
+    // 若黑方变招（如移动黑卒），对局正常继续且预警解除
+    const deviated = applyMove(s, { row: 2, col: 6 }, { row: 3, col: 6 });
+    expect(deviated.winner).toBeNull();
+    expect(deviated.draw).toBe(false);
+    expect(getRuleWarning(deviated)).toBeNull();
+
+    // 若黑方坚持继续重复将军 (4,4)->(2,5)，此时由长将方落子触发长将判负
+    const persisted = applyMove(s, { row: 4, col: 4 }, { row: 2, col: 5 });
+    expect(persisted.winner).toBe('red');
+    expect(persisted.lastEvents.some((e) => e.kind === 'lose_perpetual_check')).toBe(true);
+  });
+
+  it('AI 应主动规避长将判负，不会在有其他合法走法时走出自杀式长将', () => {
+    // 复用上述长将临界局面：轮到黑方，若再走 (4,4)->(2,5) 将立刻长将判负
+    const state = createEmptyState('black');
+    state.palaces.red = computeDynamicPalace(1, 4);
+    state.palaces.black = computeDynamicPalace(3, 0);
+    putPiece(state, { id: 1, row: 3, col: 0, owner: 'black', type: 'king', revealed: true });
+    putPiece(state, { id: 6, row: 1, col: 3, owner: 'red', type: 'king', revealed: true });
+    putPiece(state, { id: 14, row: 4, col: 4, owner: 'black', type: 'horse', revealed: true });
+    putPiece(state, { id: 8, row: 2, col: 6, owner: 'black', type: 'soldier', revealed: true });
+
+    const setupMoves: Array<[Coord, Coord]> = [
+      [{ row: 4, col: 4 }, { row: 2, col: 5 }],
+      [{ row: 1, col: 3 }, { row: 2, col: 3 }],
+      [{ row: 2, col: 5 }, { row: 4, col: 4 }],
+      [{ row: 2, col: 3 }, { row: 1, col: 3 }],
+      [{ row: 4, col: 4 }, { row: 2, col: 5 }],
+      [{ row: 1, col: 3 }, { row: 2, col: 3 }],
+      [{ row: 2, col: 5 }, { row: 4, col: 4 }],
+      [{ row: 2, col: 3 }, { row: 1, col: 3 }],
+    ];
+
+    let s = state;
+    for (const [from, to] of setupMoves) {
+      s = applyMove(s, from, to);
+    }
+
+    // 三种难度下 AI 都必须避开 (4,4)->(2,5) 这步长将判负走法
+    for (const diff of ['easy', 'medium', 'hard'] as const) {
+      const mv = chooseAiMove(s, diff, () => 0.5);
+      expect(mv).not.toBeNull();
+      const after = applyMove(s, mv!.from, mv!.to);
+      expect(after.winner).toBeNull();
+    }
+  });
 });

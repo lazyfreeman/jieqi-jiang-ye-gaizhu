@@ -898,7 +898,7 @@ function classifyRepetitionCycle(cycleMoves: CycleMove[]): RepetitionOutcome {
 
 /**
  * 重复局面裁决：
- * - 循环内一方每步都将军 → 长将方判负；双方都长将 → 判和。
+ * - 循环内一方每步都将军 → 仅在长将方自己走出构成重复的一步时判长将方负（不在应将方回合直接判负，给长将方变着机会）；双方都长将 → 判和。
  * - 一方每步都威胁同一敌子 → 长捉判和；双方都长捉 → 判和。
  * - 其余重复（长兑/长拦/长跟/普通循环）→ 判和。
  */
@@ -925,7 +925,16 @@ function adjudicateRepetition(
   }));
   cycleMoves.push(currentMove);
 
-  return classifyRepetitionCycle(cycleMoves);
+  const outcome = classifyRepetitionCycle(cycleMoves);
+  if (
+    outcome.kind === 'lose_perpetual_check' &&
+    outcome.winner &&
+    oppositeSide(outcome.winner) !== currentMove.moverSide
+  ) {
+    return null;
+  }
+
+  return outcome;
 }
 
 function isRepetitionRuleKind(kind: GameEvent['kind'] | undefined): kind is RepetitionRuleKind {
