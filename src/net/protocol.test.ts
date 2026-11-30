@@ -7,7 +7,13 @@ import {
   getAllLegalMoves,
   positionKey,
 } from '../engine/rules';
-import { computeUndoTargetPly, parseP2PMessage, serializeP2PMessage, type P2PMessage } from './protocol';
+import {
+  computeUndoTargetPly,
+  parseP2PMessage,
+  replayMovesFromSeed,
+  serializeP2PMessage,
+  type P2PMessage,
+} from './protocol';
 
 describe('seed determinism & resign/draw helpers', () => {
   it('generates identical board layout and positionKey from the same seed', () => {
@@ -46,6 +52,18 @@ describe('P2P protocol & undo target calculation', () => {
   it('serializes and parses all valid P2P message variants', () => {
     const messages: P2PMessage[] = [
       { type: 'game_start', matchId: 1, seed: 123456, hostSide: 'red', startedAt: '2026-11-30T12:00:00.000Z' },
+      {
+        type: 'game_resume',
+        matchId: 2,
+        seed: 123456,
+        hostSide: 'black',
+        startedAt: '2026-11-30T12:00:00.000Z',
+        moves: [
+          { from: { row: 6, col: 0 }, to: { row: 5, col: 0 } },
+          { from: { row: 3, col: 0 }, to: { row: 4, col: 0 } },
+        ],
+        posKey: 'k2',
+      },
       { type: 'move', matchId: 1, ply: 1, from: { row: 6, col: 0 }, to: { row: 5, col: 0 }, posKey: 'k1' },
       { type: 'undo_request', matchId: 1, targetPly: 0 },
       { type: 'undo_response', matchId: 1, targetPly: 0, accepted: true },
@@ -86,6 +104,57 @@ describe('P2P protocol & undo target calculation', () => {
         JSON.stringify({ type: 'game_start', matchId: 1, seed: 10, hostSide: 'green', startedAt: 'x' })
       )
     ).toBeNull();
+    expect(
+      parseP2PMessage(
+        JSON.stringify({
+          type: 'game_resume',
+          matchId: 1,
+          seed: 10,
+          hostSide: 'red',
+          startedAt: 'x',
+          moves: [{ from: { row: -1, col: 0 }, to: { row: 5, col: 0 } }],
+          posKey: 'k',
+        })
+      )
+    ).toBeNull();
+    expect(
+      parseP2PMessage(
+        JSON.stringify({
+          type: 'game_resume',
+          matchId: 1,
+          seed: 10,
+          hostSide: 'red',
+          startedAt: 'x',
+          moves: 'not-array',
+          posKey: 'k',
+        })
+      )
+    ).toBeNull();
+  });
+
+  it('replays moves from seed into exact GameState and undoStack, rejecting illegal moves', () => {
+    const seed = 20261130;
+    const s0 = createInitialStateFromSeed(seed);
+    const m1 = getAllLegalMoves(s0, 'red')[0];
+    const s1 = applyMove(s0, m1.from, m1.to);
+    const m2 = getAllLegalMoves(s1, 'black')[0];
+    const s2 = applyMove(s1, m2.from, m2.to);
+
+    const replayed = replayMovesFromSeed(seed, [
+      { from: m1.from, to: m1.to },
+      { from: m2.from, to: m2.to },
+    ]);
+    expect(replayed).not.toBeNull();
+    expect(positionKey(replayed!.state)).toBe(positionKey(s2));
+    expect(replayed!.undoStack).toHaveLength(2);
+    expect(positionKey(replayed!.undoStack[0])).toBe(positionKey(s0));
+    expect(positionKey(replayed!.undoStack[1])).toBe(positionKey(s1));
+
+    // 非法走法应返回 null
+    const invalid = replayMovesFromSeed(seed, [
+      { from: { row: 0, col: 0 }, to: { row: 9, col: 8 } },
+    ]);
+    expect(invalid).toBeNull();
   });
 
   it('computes undo target ply accurately for 0, 1, and 2 plies', () => {

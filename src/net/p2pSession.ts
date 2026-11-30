@@ -11,6 +11,7 @@ export type P2PConnectionStatus =
   | 'waiting_host'
   | 'connecting'
   | 'connected'
+  | 'reconnecting'
   | 'disconnected'
   | 'failed';
 
@@ -30,6 +31,7 @@ export const DEFAULT_ICE_SERVERS: RTCIceServer[] = [
 const ICE_GATHER_HARD_TIMEOUT_MS = 3500;
 const ICE_GATHER_SRFLX_STALL_MS = 900;
 const CONNECT_TIMEOUT_MS = 20000;
+const RECONNECT_GRACE_MS = 7000;
 
 export class P2PSession {
   public readonly role: P2PRole;
@@ -39,6 +41,7 @@ export class P2PSession {
   private dc: RTCDataChannel | null = null;
   private callbacks: P2PSessionCallbacks;
   private connectTimer: number | null = null;
+  private disconnectGraceTimer: number | null = null;
   private closed = false;
 
   constructor(role: P2PRole, callbacks: P2PSessionCallbacks) {
@@ -63,6 +66,24 @@ export class P2PSession {
     }
   }
 
+  private clearDisconnectGraceTimer(): void {
+    if (this.disconnectGraceTimer !== null) {
+      window.clearTimeout(this.disconnectGraceTimer);
+      this.disconnectGraceTimer = null;
+    }
+  }
+
+  private enterReconnectingGrace(): void {
+    if (this.closed || this.status !== 'connected') return;
+    this.setStatus('reconnecting');
+    if (this.disconnectGraceTimer !== null) return;
+    this.disconnectGraceTimer = window.setTimeout(() => {
+      this.disconnectGraceTimer = null;
+      if (this.closed || this.status !== 'reconnecting') return;
+      this.setStatus('disconnected');
+    }, RECONNECT_GRACE_MS);
+  }
+
   private startConnectTimeout(reason: string): void {
     this.clearConnectTimer();
     this.connectTimer = window.setTimeout(() => {
@@ -85,18 +106,31 @@ export class P2PSession {
     pc.oniceconnectionstatechange = () => {
       if (this.closed || this.pc !== pc) return;
       const iceState = pc.iceConnectionState;
-      if (iceState === 'checking') {
+      if (iceState === 'checking' && this.status !== 'reconnecting' && this.status !== 'connected') {
         this.setStatus('connecting');
         this.startConnectTimeout('P2P 直连超时（可能是双方网络处于对称型 NAT，可尝试切换 Wi-Fi 或热点后重试）');
+      } else if (iceState === 'connected' || iceState === 'completed') {
+        if (this.status === 'reconnecting' && this.dc?.readyState === 'open') {
+          this.clearDisconnectGraceTimer();
+          this.setStatus('connected');
+        }
       } else if (iceState === 'failed') {
         this.clearConnectTimer();
-        this.setStatus('failed');
-        this.callbacks.onError('P2P 穿透失败（可能是网络防火墙或对称型 NAT 限制，可尝试更换网络）');
-      } else if (iceState === 'disconnected' && this.status === 'connected') {
+        this.clearDisconnectGraceTimer();
+        if (this.status === 'connected' || this.status === 'reconnecting') {
+          this.setStatus('disconnected');
+        } else {
+          this.setStatus('failed');
+          this.callbacks.onError('P2P 穿透失败（可能是网络防火墙或对称型 NAT 限制，可尝试更换网络）');
+        }
+      } else if (iceState === 'disconnected') {
+        if (this.status === 'connected') {
+          this.clearConnectTimer();
+          this.enterReconnectingGrace();
+        }
+      } else if (iceState === 'closed' && (this.status === 'connected' || this.status === 'reconnecting')) {
         this.clearConnectTimer();
-        this.setStatus('disconnected');
-      } else if (iceState === 'closed' && this.status === 'connected') {
-        this.clearConnectTimer();
+        this.clearDisconnectGraceTimer();
         this.setStatus('disconnected');
       }
     };
@@ -104,13 +138,23 @@ export class P2PSession {
     pc.onconnectionstatechange = () => {
       if (this.closed || this.pc !== pc) return;
       const connState = pc.connectionState;
-      if (connState === 'failed') {
+      if (connState === 'connected') {
+        if (this.status === 'reconnecting' && this.dc?.readyState === 'open') {
+          this.clearDisconnectGraceTimer();
+          this.setStatus('connected');
+        }
+      } else if (connState === 'failed') {
         this.clearConnectTimer();
-        this.setStatus('failed');
-        this.callbacks.onError('P2P 连接建立失败，请检查网络后重新交换口令');
+        this.clearDisconnectGraceTimer();
+        if (this.status === 'connected' || this.status === 'reconnecting') {
+          this.setStatus('disconnected');
+        } else {
+          this.setStatus('failed');
+          this.callbacks.onError('P2P 连接建立失败，请检查网络后重新交换口令');
+        }
       } else if (connState === 'disconnected' && this.status === 'connected') {
         this.clearConnectTimer();
-        this.setStatus('disconnected');
+        this.enterReconnectingGrace();
       }
     };
 
@@ -122,12 +166,14 @@ export class P2PSession {
     dc.onopen = () => {
       if (this.closed || this.dc !== dc) return;
       this.clearConnectTimer();
+      this.clearDisconnectGraceTimer();
       this.setStatus('connected');
     };
     dc.onclose = () => {
       if (this.closed || this.dc !== dc) return;
       this.clearConnectTimer();
-      if (this.status === 'connected' || this.status === 'connecting') {
+      this.clearDisconnectGraceTimer();
+      if (this.status === 'connected' || this.status === 'reconnecting' || this.status === 'connecting') {
         this.setStatus('disconnected');
       }
     };
@@ -306,6 +352,7 @@ export class P2PSession {
     }
     this.closed = true;
     this.clearConnectTimer();
+    this.clearDisconnectGraceTimer();
 
     if (this.dc) {
       try {

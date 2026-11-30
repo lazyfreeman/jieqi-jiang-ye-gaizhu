@@ -1712,6 +1712,12 @@ body {
   box-shadow: 0 0 0 2px rgba(44, 122, 86, 0.2);
 }
 
+.conn-dot.reconnecting {
+  background: #d97706;
+  box-shadow: 0 0 0 2px rgba(217, 119, 6, 0.24);
+  animation: checkPulse 0.8s infinite alternate;
+}
+
 .conn-dot.disconnected {
   background: var(--ink-muted);
 }
@@ -1737,6 +1743,12 @@ body {
 .online-banner.tone-request {
   background: rgba(253, 243, 220, 0.97);
   border-color: rgba(201, 145, 75, 0.65);
+  color: var(--amber-deep);
+}
+
+.online-banner.tone-reconnecting {
+  background: rgba(253, 243, 220, 0.95);
+  border-color: rgba(217, 119, 6, 0.48);
   color: var(--amber-deep);
 }
 
@@ -1842,6 +1854,17 @@ body {
   border-radius: 12px;
   background: rgba(44, 122, 86, 0.1);
   border: 1px solid rgba(44, 122, 86, 0.35);
+}
+
+.online-resume-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: rgba(253, 243, 220, 0.92);
+  border: 1px solid rgba(201, 145, 75, 0.55);
 }
 
 .online-active-info {

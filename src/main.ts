@@ -40,7 +40,11 @@ import {
   type P2PConnectionStatus,
   type P2PRole,
 } from './net/p2pSession';
-import { computeUndoTargetPly, type P2PMessage } from './net/protocol';
+import {
+  computeUndoTargetPly,
+  replayMovesFromSeed,
+  type P2PMessage,
+} from './net/protocol';
 import { sound } from './ui/sound';
 
 type AppView = 'home' | 'game';
@@ -60,6 +64,7 @@ type OnlineIncomingRequest =
 
 interface OnlineStoreState {
   tab: P2PRole;
+  modalIntent: 'new' | 'resume';
   hostSideChoice: Side;
   hostSide: Side;
   role: P2PRole;
@@ -68,6 +73,7 @@ interface OnlineStoreState {
   generatedCode: string;
   inputCode: string;
   errorMessage: string | null;
+  seed: number | null;
   matchId: number;
   pendingOutgoing: OnlinePendingRequest | null;
   pendingIncoming: OnlineIncomingRequest | null;
@@ -132,6 +138,7 @@ const store: AppStore = {
   ruleWarning: null,
   online: {
     tab: 'host',
+    modalIntent: 'new',
     hostSideChoice: 'red',
     hostSide: 'red',
     role: 'host',
@@ -140,6 +147,7 @@ const store: AppStore = {
     generatedCode: '',
     inputCode: '',
     errorMessage: null,
+    seed: null,
     matchId: 0,
     pendingOutgoing: null,
     pendingIncoming: null,
@@ -247,6 +255,30 @@ async function copyTextToClipboard(text: string): Promise<boolean> {
   }
 }
 
+function hasResumableOnlineMatch(): boolean {
+  return (
+    store.mode === 'online' &&
+    store.online.seed !== null &&
+    !store.state.winner &&
+    !store.state.draw
+  );
+}
+
+function clearOnlineHandshake(notifyPeer = true): void {
+  if (onlineSession) {
+    onlineSession.close(notifyPeer);
+    onlineSession = null;
+  }
+  store.online.status = 'idle';
+  store.online.busy = false;
+  store.online.generatedCode = '';
+  store.online.inputCode = '';
+  store.online.errorMessage = null;
+  store.online.pendingOutgoing = null;
+  store.online.pendingIncoming = null;
+  store.online.peerLeft = false;
+}
+
 function resetOnlineSession(keepTab = true, notifyPeer = true): void {
   if (onlineSession) {
     onlineSession.close(notifyPeer);
@@ -256,6 +288,7 @@ function resetOnlineSession(keepTab = true, notifyPeer = true): void {
   const prevHostSideChoice = store.online.hostSideChoice;
   store.online = {
     tab: keepTab ? prevTab : 'host',
+    modalIntent: 'new',
     hostSideChoice: keepTab ? prevHostSideChoice : 'red',
     hostSide: 'red',
     role: keepTab ? prevTab : 'host',
@@ -264,6 +297,7 @@ function resetOnlineSession(keepTab = true, notifyPeer = true): void {
     generatedCode: '',
     inputCode: '',
     errorMessage: null,
+    seed: null,
     matchId: 0,
     pendingOutgoing: null,
     pendingIncoming: null,
@@ -274,7 +308,11 @@ function resetOnlineSession(keepTab = true, notifyPeer = true): void {
 
 function hasResumableGame(): boolean {
   if (store.mode === 'online') {
-    return store.online.status === 'connected' || (store.state.moveCount > 0 && !store.state.winner && !store.state.draw);
+    return (
+      store.online.status === 'connected' ||
+      store.online.status === 'reconnecting' ||
+      (store.state.moveCount > 0 && !store.state.winner && !store.state.draw)
+    );
   }
   return store.state.moveCount > 0 && !store.state.winner && !store.state.draw;
 }
@@ -319,7 +357,9 @@ function startOnlineMatch(seed: number, hostSide: Side, matchId: number, started
   store.animateLastMove = false;
   store.ruleWarning = null;
   store.online.hostSide = hostSide;
+  store.online.seed = seed;
   store.online.matchId = matchId;
+  store.online.modalIntent = 'new';
   store.online.pendingOutgoing = null;
   store.online.pendingIncoming = null;
   store.online.peerLeft = false;
@@ -329,6 +369,52 @@ function startOnlineMatch(seed: number, hostSide: Side, matchId: number, started
   store.view = 'game';
   sound.playSelect();
   render();
+}
+
+function resumeOnlineMatchFromSnapshot(
+  msg: Extract<P2PMessage, { type: 'game_resume' }>
+): void {
+  const replayed = replayMovesFromSeed(msg.seed, msg.moves);
+  if (!replayed || positionKey(replayed.state) !== msg.posKey) {
+    store.online.desynced = true;
+    store.online.errorMessage = '残局同步校验失败，建议双方重新开局';
+    render();
+    showToast('残局同步校验失败，建议双方重新开局');
+    return;
+  }
+
+  clearAiTimer();
+  clearVictoryModalTimer();
+  const localSide = oppositeSide(msg.hostSide);
+  store.mode = 'online';
+  store.humanSide = localSide;
+  store.flippedView = localSide === 'black';
+  store.initialState = replayed.initialState;
+  store.gameStartedAt = msg.startedAt;
+  store.state = replayed.state;
+  store.undoStack = replayed.undoStack;
+  store.ruleWarning = getRuleWarning(replayed.state);
+  clearSelection();
+  store.showMenu = false;
+  store.showVictoryModal = false;
+  store.showOnlineModal = false;
+  store.lastSpawnedPalaceSide = null;
+  store.lastFlippedCoord = null;
+  store.animateLastMove = false;
+  store.online.hostSide = msg.hostSide;
+  store.online.seed = msg.seed;
+  store.online.matchId = msg.matchId;
+  store.online.modalIntent = 'new';
+  store.online.pendingOutgoing = null;
+  store.online.pendingIncoming = null;
+  store.online.peerLeft = false;
+  store.online.desynced = false;
+  store.online.busy = false;
+  store.online.errorMessage = null;
+  store.view = 'game';
+  sound.playSelect();
+  render();
+  showToast('已重连并恢复当前对局！');
 }
 
 function startNextOnlineRematch(): void {
@@ -406,6 +492,13 @@ function handleP2PMessage(msg: P2PMessage): void {
             ? `新局开始：你执${store.humanSide === 'red' ? '红' : '黑'}`
             : `已连线，你执${store.humanSide === 'red' ? '红' : '黑'}`
         );
+      }
+      break;
+    }
+
+    case 'game_resume': {
+      if (store.online.role === 'guest') {
+        resumeOnlineMatchFromSnapshot(msg);
       }
       break;
     }
@@ -568,7 +661,7 @@ function handleP2PMessage(msg: P2PMessage): void {
   }
 }
 
-function createOnlineSession(role: P2PRole): P2PSession {
+function createOnlineSession(role: P2PRole, intent: 'new' | 'resume'): P2PSession {
   if (onlineSession) {
     onlineSession.close(true);
     onlineSession = null;
@@ -578,6 +671,8 @@ function createOnlineSession(role: P2PRole): P2PSession {
   store.online.errorMessage = null;
   store.online.peerLeft = false;
 
+  let sessionMatchInitialized = false;
+
   const session = new P2PSession(role, {
     onStatusChange: (status) => {
       if (onlineSession !== session) return;
@@ -585,7 +680,44 @@ function createOnlineSession(role: P2PRole): P2PSession {
       if (status === 'connected') {
         store.online.busy = false;
         store.online.errorMessage = null;
+        if (sessionMatchInitialized) {
+          render();
+          showToast('网络已恢复，继续对局');
+          return;
+        }
+        sessionMatchInitialized = true;
         if (role === 'host') {
+          if (intent === 'resume' && hasResumableOnlineMatch() && store.online.seed !== null) {
+            const hostSide = store.humanSide;
+            const nextMatchId = store.online.matchId + 1;
+            const moves = store.state.history.map((m) => ({
+              from: { row: m.from.row, col: m.from.col },
+              to: { row: m.to.row, col: m.to.col },
+            }));
+            store.online.hostSide = hostSide;
+            store.online.matchId = nextMatchId;
+            store.online.peerLeft = false;
+            store.online.desynced = false;
+            store.online.pendingOutgoing = null;
+            store.online.pendingIncoming = null;
+            store.online.modalIntent = 'new';
+            store.showOnlineModal = false;
+            store.view = 'game';
+            session.send({
+              type: 'game_resume',
+              matchId: nextMatchId,
+              seed: store.online.seed,
+              hostSide,
+              startedAt: store.gameStartedAt,
+              moves,
+              posKey: positionKey(store.state),
+            });
+            sound.playSelect();
+            render();
+            showToast('已重连并恢复当前对局！');
+            return;
+          }
+
           const seed = generateMatchSeed();
           const nextMatchId = store.online.matchId + 1;
           const startedAt = new Date().toISOString();
@@ -600,6 +732,10 @@ function createOnlineSession(role: P2PRole): P2PSession {
           });
           showToast(`P2P 已直连，你执${hostSide === 'red' ? '红' : '黑'}`);
           return;
+        }
+      } else if (status === 'reconnecting') {
+        if (store.mode === 'online' && store.view === 'game') {
+          showToast('网络波动，正在尝试自动恢复…');
         }
       } else if (status === 'disconnected' || status === 'failed') {
         store.online.busy = false;
@@ -629,15 +765,19 @@ function createOnlineSession(role: P2PRole): P2PSession {
 
 async function handleCreateHostOffer(): Promise<void> {
   if (store.online.busy) return;
+  const intent =
+    store.online.modalIntent === 'resume' && hasResumableOnlineMatch() ? 'resume' : 'new';
+  const hostSide = intent === 'resume' ? store.humanSide : store.online.hostSideChoice;
+
   store.online.busy = true;
   store.online.errorMessage = null;
   store.online.generatedCode = '';
   store.online.inputCode = '';
   render();
 
-  const session = createOnlineSession('host');
+  const session = createOnlineSession('host', intent);
   try {
-    const token = await session.createHostOffer(store.online.hostSideChoice);
+    const token = await session.createHostOffer(hostSide);
     if (onlineSession !== session) return;
     store.online.generatedCode = token;
     store.online.busy = false;
@@ -693,12 +833,14 @@ async function handleJoinWithHostOffer(): Promise<void> {
     return;
   }
 
+  const intent =
+    store.online.modalIntent === 'resume' && hasResumableOnlineMatch() ? 'resume' : 'new';
   store.online.busy = true;
   store.online.errorMessage = null;
   store.online.generatedCode = '';
   render();
 
-  const session = createOnlineSession('guest');
+  const session = createOnlineSession('guest', intent);
   try {
     const { answerToken, hostSide } = await session.joinWithHostOffer(code);
     if (onlineSession !== session) return;
@@ -1635,7 +1777,7 @@ function renderCaptureStrip(position: 'top' | 'bottom', state: GameState): strin
 
   const peerConnDotHtml =
     store.mode === 'online' && side !== store.humanSide
-      ? `<span class="conn-dot ${store.online.status === 'connected' ? 'connected' : 'disconnected'}" title="${store.online.status === 'connected' ? 'P2P 已连接' : '连接已断开'}" aria-hidden="true"></span>`
+      ? `<span class="conn-dot ${store.online.status === 'connected' ? 'connected' : store.online.status === 'reconnecting' ? 'reconnecting' : 'disconnected'}" title="${store.online.status === 'connected' ? 'P2P 已连接' : store.online.status === 'reconnecting' ? '网络波动，正在重连' : '连接已断开'}" aria-hidden="true"></span>`
       : '';
 
   const iconsHtml = pieces
@@ -1936,6 +2078,8 @@ function renderOnlineModal(): string {
   const supported = P2PSession.isSupported();
   const o = store.online;
   const hasLiveRoom = store.mode === 'online' && o.status === 'connected';
+  const hasResumable = hasResumableOnlineMatch();
+  const isResumeMode = o.modalIntent === 'resume' && hasResumable;
 
   const activeBanner = hasLiveRoom
     ? `
@@ -1950,7 +2094,31 @@ function renderOnlineModal(): string {
         </div>
       </div>
     `
-    : '';
+    : isResumeMode
+      ? `
+        <div class="online-resume-card">
+          <div class="online-active-info">
+            <strong>恢复当前残局（第 ${store.state.moveCount} 步 · 你执${store.humanSide === 'red' ? '红' : '黑'}）</strong>
+            <span>交换 1 次口令重连后，将自动还原断线前棋盘继续对弈</span>
+          </div>
+          <div class="online-active-actions">
+            <button type="button" class="icon-btn subtle" data-action="online-switch-new">改开新局</button>
+          </div>
+        </div>
+      `
+      : hasResumable
+        ? `
+          <div class="online-resume-card">
+            <div class="online-active-info">
+              <strong>检测到未完成的联机残局（第 ${store.state.moveCount} 步）</strong>
+              <span>可直接续盘重连，保留原本执棋方与步数</span>
+            </div>
+            <div class="online-active-actions">
+              <button type="button" class="icon-btn primary" data-action="online-reconnect">续盘重连</button>
+            </div>
+          </div>
+        `
+        : '';
 
   const statusText = (() => {
     if (o.busy && o.status === 'gathering') return '正在收集网络地址信息（约 1-4 秒）…';
@@ -1963,12 +2131,18 @@ function renderOnlineModal(): string {
         return '正在建立 P2P 直连…';
       case 'connected':
         return store.mode === 'online' ? 'P2P 已直连，正在对局' : 'P2P 已直连，正在同步开局…';
+      case 'reconnecting':
+        return '当前网络正在尝试自动恢复中；若久未恢复可直接重新交换口令';
       case 'disconnected':
-        return '连接已断开，可重新生成口令建立房间';
+        return isResumeMode
+          ? '原连接已断开：重新交换 1 次口令即可恢复刚才的残局'
+          : '连接已断开，可重新生成口令建立房间';
       case 'failed':
         return '直连未成功，请重试或切换 Wi-Fi / 热点';
       default:
-        return '无需服务器：双方通过微信/QQ 互发 1 次口令即可直连开打';
+        return isResumeMode
+          ? '请由一方点击「生成邀请口令」发给对方，另一方切换到「加入房间」应答即可续盘'
+          : '无需服务器：双方通过微信/QQ 互发 1 次口令即可直连开打';
     }
   })();
 
@@ -1980,21 +2154,32 @@ function renderOnlineModal(): string {
       </div>
     `;
   } else if (o.tab === 'host') {
-    const canEditSide = !o.busy && o.status !== 'waiting_answer' && o.status !== 'connecting' && o.status !== 'connected';
+    const canEditSide =
+      !isResumeMode &&
+      !o.busy &&
+      o.status !== 'waiting_answer' &&
+      o.status !== 'connecting' &&
+      o.status !== 'connected';
     const hasOffer = Boolean(o.generatedCode) && (o.status === 'waiting_answer' || o.status === 'connecting');
     bodyHtml = `
       <div class="online-step-card">
         <div class="online-step-head">
           <span class="online-step-num">1</span>
-          <span class="online-step-title">选择房主执棋并生成邀请口令</span>
+          <span class="online-step-title">${isResumeMode ? '生成续盘邀请口令' : '选择房主执棋并生成邀请口令'}</span>
         </div>
-        <div class="online-side-row">
-          <span class="online-field-label">房主执棋</span>
-          <div class="seg-group" role="group" aria-label="选择房主执棋方">
-            <button type="button" class="seg-btn ${o.hostSideChoice === 'red' ? 'active side-red' : ''}" data-action="online-host-side-red" ${canEditSide ? '' : 'disabled'}>执红先手</button>
-            <button type="button" class="seg-btn ${o.hostSideChoice === 'black' ? 'active side-black' : ''}" data-action="online-host-side-black" ${canEditSide ? '' : 'disabled'}>执黑后手</button>
+        ${
+          isResumeMode
+            ? `<p class="online-hint">续盘将保留你继续执<strong>${store.humanSide === 'red' ? '红方' : '黑方'}</strong>（第 ${store.state.moveCount} 步）。</p>`
+            : `
+          <div class="online-side-row">
+            <span class="online-field-label">房主执棋</span>
+            <div class="seg-group" role="group" aria-label="选择房主执棋方">
+              <button type="button" class="seg-btn ${o.hostSideChoice === 'red' ? 'active side-red' : ''}" data-action="online-host-side-red" ${canEditSide ? '' : 'disabled'}>执红先手</button>
+              <button type="button" class="seg-btn ${o.hostSideChoice === 'black' ? 'active side-black' : ''}" data-action="online-host-side-black" ${canEditSide ? '' : 'disabled'}>执黑后手</button>
+            </div>
           </div>
-        </div>
+        `
+        }
         <div class="online-btn-row">
           <button type="button" class="icon-btn primary" data-action="online-create-offer" ${o.busy ? 'disabled' : ''}>
             ${o.busy && o.status === 'gathering' ? '正在生成口令…' : hasOffer ? '重新生成邀请口令' : '生成邀请口令'}
@@ -2035,7 +2220,7 @@ function renderOnlineModal(): string {
           >${escapeHtml(o.inputCode)}</textarea>
           <div class="online-btn-row">
             <button type="button" class="icon-btn primary" data-action="online-accept-answer" ${o.busy || o.status === 'connecting' ? 'disabled' : ''}>
-              ${o.status === 'connecting' || o.busy ? '正在建立连接…' : '确认连接并开局'}
+              ${o.status === 'connecting' || o.busy ? '正在建立连接…' : isResumeMode ? '确认连接并恢复对局' : '确认连接并开局'}
             </button>
           </div>
         </div>
@@ -2050,13 +2235,13 @@ function renderOnlineModal(): string {
       <div class="online-step-card">
         <div class="online-step-head">
           <span class="online-step-num">1</span>
-          <span class="online-step-title">粘贴房主的邀请口令（JQO1-...）</span>
+          <span class="online-step-title">粘贴${isResumeMode ? '对方的续盘邀请口令' : '房主的邀请口令'}（JQO1-...）</span>
         </div>
         <textarea
           class="signal-textarea"
           data-online-input="true"
           rows="3"
-          placeholder="在此粘贴房主发来的邀请口令（支持直接粘贴整条聊天消息）"
+          placeholder="在此粘贴对方发来的邀请口令（支持直接粘贴整条聊天消息）"
           aria-label="粘贴房主邀请口令"
         >${escapeHtml(o.inputCode)}</textarea>
         <div class="online-btn-row">
@@ -2073,9 +2258,9 @@ function renderOnlineModal(): string {
         <div class="online-step-card">
           <div class="online-step-head">
             <span class="online-step-num">2</span>
-            <span class="online-step-title">把应答口令发回给房主</span>
+            <span class="online-step-title">把应答口令发回给对方</span>
           </div>
-          <p class="online-hint">房主执${o.hostSide === 'red' ? '红' : '黑'}，你将执<strong>${guestSideText}</strong>。发回口令后保持本页开启，房主点击确认即自动进入棋盘。</p>
+          <p class="online-hint">对方执${o.hostSide === 'red' ? '红' : '黑'}，你将执<strong>${guestSideText}</strong>。发回口令后保持本页开启，对方点击确认即自动${isResumeMode ? '恢复对局' : '进入棋盘'}。</p>
           <textarea
             class="signal-textarea signal-readonly"
             readonly
@@ -2083,7 +2268,7 @@ function renderOnlineModal(): string {
             aria-label="应答口令"
           >${escapeHtml(o.generatedCode)}</textarea>
           <div class="online-btn-row">
-            <button type="button" class="icon-btn primary" data-action="online-copy-code">复制应答口令发给房主</button>
+            <button type="button" class="icon-btn primary" data-action="online-copy-code">复制应答口令发给对方</button>
           </div>
         </div>
       `
@@ -2096,13 +2281,13 @@ function renderOnlineModal(): string {
     <div class="modal-backdrop">
       <div class="modal-box online-modal" data-stop-prop="true">
         <div class="online-modal-header">
-          <h2>好友联机 · P2P 口令直连</h2>
+          <h2>${isResumeMode ? '断线重连 · 恢复当前对局' : '好友联机 · P2P 口令直连'}</h2>
           <button type="button" class="icon-btn subtle online-close-btn" data-action="close-online">关闭</button>
         </div>
         ${activeBanner}
         <div class="seg-group online-tabs" role="tablist" aria-label="联机身份">
-          <button type="button" class="seg-btn ${o.tab === 'host' ? 'active' : ''}" role="tab" aria-selected="${o.tab === 'host'}" data-action="online-tab-host">创建房间（房主）</button>
-          <button type="button" class="seg-btn ${o.tab === 'guest' ? 'active' : ''}" role="tab" aria-selected="${o.tab === 'guest'}" data-action="online-tab-guest">加入房间（好友）</button>
+          <button type="button" class="seg-btn ${o.tab === 'host' ? 'active' : ''}" role="tab" aria-selected="${o.tab === 'host'}" data-action="online-tab-host">${isResumeMode ? '发起重连（生成口令）' : '创建房间（房主）'}</button>
+          <button type="button" class="seg-btn ${o.tab === 'guest' ? 'active' : ''}" role="tab" aria-selected="${o.tab === 'guest'}" data-action="online-tab-guest">${isResumeMode ? '响应重连（粘贴口令）' : '加入房间（好友）'}</button>
         </div>
         <div class="online-status-line">${statusText}</div>
         ${o.errorMessage ? `<div class="online-error-box">${escapeHtml(o.errorMessage)}</div>` : ''}
@@ -2345,13 +2530,29 @@ function renderOnlineBanner(): string {
     `;
   }
 
+  if (o.status === 'reconnecting') {
+    return `
+      <div class="online-banner tone-reconnecting" role="status" aria-live="polite">
+        <span class="online-banner-text">网络波动，正在尝试自动恢复连接…</span>
+        <div class="online-banner-actions">
+          <button type="button" class="online-banner-btn" data-action="online-reconnect">手动重连</button>
+        </div>
+      </div>
+    `;
+  }
+
   if (o.status === 'disconnected' || o.status === 'failed') {
     const text = o.peerLeft ? '对方已离开房间' : '好友连接已断开';
+    const canResume = hasResumableOnlineMatch();
     return `
       <div class="online-banner tone-warn" role="status" aria-live="polite">
         <span class="online-banner-text">${text}</span>
         <div class="online-banner-actions">
-          <button type="button" class="online-banner-btn" data-action="enter-online">重新联机</button>
+          ${
+            canResume
+              ? `<button type="button" class="online-banner-btn accept" data-action="online-reconnect">续盘重连</button>`
+              : `<button type="button" class="online-banner-btn" data-action="enter-online">重新联机</button>`
+          }
         </div>
       </div>
     `;
@@ -2383,15 +2584,17 @@ function renderGameView(state: GameState): string {
             ? 'AI 被将'
             : 'AI 回合'
         : store.mode === 'online'
-          ? store.online.status !== 'connected'
-            ? '连接已断开'
-            : state.turn === store.humanSide
-              ? isCheck
-                ? '你被将军'
-                : '轮到你走'
-              : isCheck
-                ? '对方被将'
-                : '等待对方'
+          ? store.online.status === 'reconnecting'
+            ? '网络波动…'
+            : store.online.status !== 'connected'
+              ? '连接已断开'
+              : state.turn === store.humanSide
+                ? isCheck
+                  ? '你被将军'
+                  : '轮到你走'
+                : isCheck
+                  ? '对方被将'
+                  : '等待对方'
           : isCheck
             ? `${sideName(state.turn)}被将`
             : `${sideName(state.turn)}行棋`;
@@ -2540,7 +2743,26 @@ document.addEventListener('click', (ev) => {
       sound.playSelect();
       store.showMenu = false;
       store.showVictoryModal = false;
+      store.online.modalIntent = 'new';
       store.showOnlineModal = true;
+      render();
+      break;
+    case 'online-reconnect':
+      sound.playSelect();
+      store.showMenu = false;
+      store.showVictoryModal = false;
+      store.online.modalIntent = hasResumableOnlineMatch() ? 'resume' : 'new';
+      store.online.errorMessage = null;
+      if (store.online.status !== 'connected' && onlineSession) {
+        clearOnlineHandshake(false);
+      }
+      store.showOnlineModal = true;
+      render();
+      break;
+    case 'online-switch-new':
+      store.online.modalIntent = 'new';
+      clearOnlineHandshake(true);
+      sound.playSelect();
       render();
       break;
     case 'close-online':
@@ -2551,7 +2773,7 @@ document.addEventListener('click', (ev) => {
     case 'online-tab-host':
       if (store.online.tab !== 'host') {
         if (store.online.status !== 'connected' && onlineSession) {
-          resetOnlineSession(false, false);
+          clearOnlineHandshake(false);
         }
         store.online.tab = 'host';
         store.online.errorMessage = null;
@@ -2562,7 +2784,7 @@ document.addEventListener('click', (ev) => {
     case 'online-tab-guest':
       if (store.online.tab !== 'guest') {
         if (store.online.status !== 'connected' && onlineSession) {
-          resetOnlineSession(false, false);
+          clearOnlineHandshake(false);
         }
         store.online.tab = 'guest';
         store.online.errorMessage = null;
@@ -2598,7 +2820,12 @@ document.addEventListener('click', (ev) => {
       }
       break;
     case 'online-reset-modal':
-      resetOnlineSession(true, true);
+      if (hasResumableOnlineMatch()) {
+        clearOnlineHandshake(true);
+        store.online.modalIntent = 'resume';
+      } else {
+        resetOnlineSession(true, true);
+      }
       sound.playSelect();
       render();
       break;

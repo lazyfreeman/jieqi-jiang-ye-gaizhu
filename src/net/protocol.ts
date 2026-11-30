@@ -1,8 +1,24 @@
-import { BOARD_COLS, BOARD_ROWS } from '../engine/rules';
+import {
+  applyMove,
+  BOARD_COLS,
+  BOARD_ROWS,
+  createInitialStateFromSeed,
+  getApparentSide,
+  getLegalMovesForPiece,
+} from '../engine/rules';
 import type { Coord, GameState, Side } from '../engine/types';
 
 export type P2PMessage =
   | { type: 'game_start'; matchId: number; seed: number; hostSide: Side; startedAt: string }
+  | {
+      type: 'game_resume';
+      matchId: number;
+      seed: number;
+      hostSide: Side;
+      startedAt: string;
+      moves: Array<{ from: Coord; to: Coord }>;
+      posKey: string;
+    }
   | { type: 'move'; matchId: number; ply: number; from: Coord; to: Coord; posKey: string }
   | { type: 'undo_request'; matchId: number; targetPly: number }
   | { type: 'undo_response'; matchId: number; targetPly: number; accepted: boolean }
@@ -73,6 +89,41 @@ export function parseP2PMessage(raw: string): P2PMessage | null {
         };
       }
       return null;
+
+    case 'game_resume': {
+      if (
+        !isPositiveInt(obj.matchId) ||
+        !isNonNegativeInt(obj.seed) ||
+        obj.seed > 0xffffffff ||
+        !isSide(obj.hostSide) ||
+        typeof obj.startedAt !== 'string' ||
+        obj.startedAt.length === 0 ||
+        !Array.isArray(obj.moves) ||
+        typeof obj.posKey !== 'string' ||
+        obj.posKey.length === 0
+      ) {
+        return null;
+      }
+      const moves: Array<{ from: Coord; to: Coord }> = [];
+      for (const item of obj.moves) {
+        if (!item || typeof item !== 'object') return null;
+        const m = item as Record<string, unknown>;
+        if (!isValidCoord(m.from) || !isValidCoord(m.to)) return null;
+        moves.push({
+          from: { row: m.from.row, col: m.from.col },
+          to: { row: m.to.row, col: m.to.col },
+        });
+      }
+      return {
+        type: 'game_resume',
+        matchId: obj.matchId,
+        seed: obj.seed,
+        hostSide: obj.hostSide,
+        startedAt: obj.startedAt,
+        moves,
+        posKey: obj.posKey,
+      };
+    }
 
     case 'move':
       if (
@@ -180,4 +231,31 @@ export function computeUndoTargetPly(
   const stepsBack = state.turn !== requesterSide ? 1 : state.moveCount >= 2 ? 2 : 0;
   if (stepsBack <= 0 || undoStackLength < stepsBack) return null;
   return state.moveCount - stepsBack;
+}
+
+/**
+ * 基于种子和历史走法列表完整重放对局，同时构造 undoStack。
+ * 若任一步不合法或终局后仍有多余走法，返回 null。
+ */
+export function replayMovesFromSeed(
+  seed: number,
+  moves: Array<{ from: Coord; to: Coord }>
+): { initialState: GameState; state: GameState; undoStack: GameState[] } | null {
+  const initialState = createInitialStateFromSeed(seed);
+  let state = initialState;
+  const undoStack: GameState[] = [];
+
+  for (const move of moves) {
+    if (state.winner || state.draw) return null;
+    const piece = state.board[move.from.row]?.[move.from.col];
+    if (!piece || getApparentSide(piece) !== state.turn) return null;
+    const legal = getLegalMovesForPiece(state, piece);
+    if (!legal.some((m) => m.row === move.to.row && m.col === move.to.col)) {
+      return null;
+    }
+    undoStack.push(state);
+    state = applyMove(state, move.from, move.to);
+  }
+
+  return { initialState, state, undoStack };
 }
