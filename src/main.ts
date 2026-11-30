@@ -31,7 +31,6 @@ import type {
   GameState,
   Palace,
   Piece,
-  PieceType,
   RuleWarning,
   Side,
 } from './engine/types';
@@ -55,6 +54,7 @@ import {
   startHostRoom,
   type RoomSignalingHandle,
 } from './net/roomSignaling';
+import { buildCapturedDisplayItems } from './ui/captureDisplay';
 import { sound } from './ui/sound';
 
 type AppView = 'home' | 'game';
@@ -1866,16 +1866,6 @@ function renderBoardCells(state: GameState, threatVisual: ActiveThreatVisual | n
   return items.join('');
 }
 
-const CAPTURED_PIECE_ORDER: Record<PieceType, number> = {
-  king: 0,
-  chariot: 1,
-  horse: 2,
-  cannon: 3,
-  elephant: 4,
-  advisor: 5,
-  soldier: 6,
-};
-
 function renderCaptureStrip(position: 'top' | 'bottom', state: GameState): string {
   const side: Side =
     position === 'top'
@@ -1885,33 +1875,12 @@ function renderCaptureStrip(position: 'top' | 'bottom', state: GameState): strin
       : store.flippedView
         ? 'black'
         : 'red';
-  const justCapturedId = store.animateLastMove ? state.lastMove?.captured?.id ?? null : null;
-  const groupedPieces = new Map<
-    string,
-    { owner: Side; type: PieceType; count: number; isJustCaptured: boolean }
-  >();
-  for (const m of state.history) {
-    if (m.moverSide !== side || !m.captured) continue;
-    const { id, owner, type } = m.captured;
-    const key = `${owner}:${type}`;
-    const existing = groupedPieces.get(key);
-    if (existing) {
-      existing.count += 1;
-      if (justCapturedId === id) existing.isJustCaptured = true;
-    } else {
-      groupedPieces.set(key, {
-        owner,
-        type,
-        count: 1,
-        isJustCaptured: justCapturedId === id,
-      });
-    }
-  }
-  const pieces = Array.from(groupedPieces.values()).sort(
-    (a, b) =>
-      CAPTURED_PIECE_ORDER[a.type] - CAPTURED_PIECE_ORDER[b.type] ||
-      (a.owner === b.owner ? 0 : a.owner === 'red' ? -1 : 1)
-  );
+  const pieces = buildCapturedDisplayItems(state, {
+    capturerSide: side,
+    mode: store.mode,
+    viewerSide: store.humanSide,
+    animateLastMove: store.animateLastMove,
+  });
 
   const isOver = Boolean(state.winner || state.draw);
   const isActive = !isOver && state.turn === side;
@@ -1935,14 +1904,30 @@ function renderCaptureStrip(position: 'top' | 'bottom', state: GameState): strin
 
   const iconsHtml = pieces
     .map((p) => {
-      const sideText = p.owner === 'red' ? '红' : '黑';
-      const label = PIECE_LABELS[p.owner][p.type];
-      const titleText = p.count > 1 ? `${sideText}${label} ×${p.count}` : `${sideText}${label}`;
       const countBadgeHtml =
         p.count > 1 ? `<span class="captured-piece-count" aria-hidden="true">${p.count}</span>` : '';
+      if (p.kind === 'hidden_dark') {
+        const titleText = p.count > 1 ? `暗子 ×${p.count}` : '暗子';
+        return `
+          <span
+            class="captured-piece is-dark slot-${p.darkSlotSide} ${p.isJustCaptured ? 'just-captured' : ''}"
+            title="${titleText}"
+            aria-label="${titleText}"
+          >
+            <span class="captured-piece-char is-dark-char" aria-hidden="true">?</span>
+            ${countBadgeHtml}
+          </span>
+        `;
+      }
+
+      const owner = p.owner!;
+      const type = p.type!;
+      const sideText = owner === 'red' ? '红' : '黑';
+      const label = PIECE_LABELS[owner][type];
+      const titleText = p.count > 1 ? `${sideText}${label} ×${p.count}` : `${sideText}${label}`;
       return `
         <span
-          class="captured-piece owner-${p.owner} ${p.type === 'king' ? 'type-king' : ''} ${p.isJustCaptured ? 'just-captured' : ''}"
+          class="captured-piece owner-${owner} ${type === 'king' ? 'type-king' : ''} ${p.isJustCaptured ? 'just-captured' : ''}"
           title="${titleText}"
           aria-label="${titleText}"
         >
