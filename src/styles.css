@@ -1970,3 +1970,86 @@ body {
   background: rgba(244, 236, 222, 0.72);
   color: var(--ink-secondary);
 }
+
+.online-method-tabs {
+  width: 100%;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+}
+
+.online-method-tabs .seg-btn {
+  padding: 6px 8px;
+  font-size: 12px;
+}
+
+.room-code-display {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 14px 12px;
+  border-radius: 12px;
+  background: #fffdf8;
+  border: 1.5px dashed var(--amber-border);
+  text-align: center;
+}
+
+.room-code-value {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 28px;
+  font-weight: 800;
+  letter-spacing: 3px;
+  color: var(--amber-deep);
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.room-code-meta {
+  font-size: 11.5px;
+  color: var(--ink-secondary);
+}
+
+.room-code-input {
+  width: 100%;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border-warm-strong);
+  background: #fffdf8;
+  color: var(--ink-main);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 15px;
+  font-weight: 700;
+  letter-spacing: 1px;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.room-code-input::placeholder {
+  font-family: var(--font-sans);
+  font-size: 12.5px;
+  font-weight: 400;
+  letter-spacing: normal;
+  color: var(--ink-muted);
+}
+
+.room-code-input:focus {
+  outline: 2px solid rgba(164, 101, 36, 0.38);
+  border-color: var(--amber-border);
+}
+
+.online-error-fallback-btn {
+  margin-top: 8px;
+  padding: 4px 10px;
+  border-radius: 7px;
+  border: 1px solid rgba(153, 27, 27, 0.35);
+  background: rgba(255, 255, 255, 0.78);
+  color: #991b1b;
+  font-size: 11.5px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.online-error-fallback-btn:hover {
+  background: #ffffff;
+}

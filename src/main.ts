@@ -36,6 +36,11 @@ import type {
   Side,
 } from './engine/types';
 import {
+  extractRoomCode,
+  formatRoomCodeDisplay,
+  generateRoomCode,
+} from './net/mqttClient';
+import {
   P2PSession,
   type P2PConnectionStatus,
   type P2PRole,
@@ -45,6 +50,11 @@ import {
   replayMovesFromSeed,
   type P2PMessage,
 } from './net/protocol';
+import {
+  startGuestRoom,
+  startHostRoom,
+  type RoomSignalingHandle,
+} from './net/roomSignaling';
 import { sound } from './ui/sound';
 
 type AppView = 'home' | 'game';
@@ -55,6 +65,8 @@ interface InspectedThreat {
   attackers: Piece[];
 }
 
+type OnlineConnectMethod = 'room' | 'manual';
+
 type OnlinePendingRequest = 'undo' | 'draw' | 'rematch';
 
 type OnlineIncomingRequest =
@@ -63,6 +75,7 @@ type OnlineIncomingRequest =
   | { kind: 'rematch' };
 
 interface OnlineStoreState {
+  method: OnlineConnectMethod;
   tab: P2PRole;
   modalIntent: 'new' | 'resume';
   hostSideChoice: Side;
@@ -70,6 +83,9 @@ interface OnlineStoreState {
   role: P2PRole;
   status: P2PConnectionStatus;
   busy: boolean;
+  roomCode: string;
+  roomInput: string;
+  readyBrokers: number;
   generatedCode: string;
   inputCode: string;
   errorMessage: string | null;
@@ -137,6 +153,7 @@ const store: AppStore = {
   animateLastMove: false,
   ruleWarning: null,
   online: {
+    method: 'room',
     tab: 'host',
     modalIntent: 'new',
     hostSideChoice: 'red',
@@ -144,6 +161,9 @@ const store: AppStore = {
     role: 'host',
     status: 'idle',
     busy: false,
+    roomCode: '',
+    roomInput: '',
+    readyBrokers: 0,
     generatedCode: '',
     inputCode: '',
     errorMessage: null,
@@ -157,6 +177,7 @@ const store: AppStore = {
 };
 
 let onlineSession: P2PSession | null = null;
+let roomSignaling: RoomSignalingHandle | null = null;
 
 let aiTimer: number | null = null;
 let toastTimer: number | null = null;
@@ -264,13 +285,36 @@ function hasResumableOnlineMatch(): boolean {
   );
 }
 
+function closeRoomSignaling(): void {
+  if (roomSignaling) {
+    roomSignaling.close();
+    roomSignaling = null;
+  }
+}
+
+function buildInviteUrl(roomCode: string): string | null {
+  if (typeof window === 'undefined') return null;
+  const proto = window.location.protocol;
+  if (proto !== 'http:' && proto !== 'https:') return null;
+  try {
+    const url = new URL(window.location.href);
+    url.searchParams.set('room', roomCode);
+    return url.toString();
+  } catch {
+    return null;
+  }
+}
+
 function clearOnlineHandshake(notifyPeer = true): void {
+  closeRoomSignaling();
   if (onlineSession) {
     onlineSession.close(notifyPeer);
     onlineSession = null;
   }
   store.online.status = 'idle';
   store.online.busy = false;
+  store.online.roomCode = '';
+  store.online.readyBrokers = 0;
   store.online.generatedCode = '';
   store.online.inputCode = '';
   store.online.errorMessage = null;
@@ -280,13 +324,16 @@ function clearOnlineHandshake(notifyPeer = true): void {
 }
 
 function resetOnlineSession(keepTab = true, notifyPeer = true): void {
+  closeRoomSignaling();
   if (onlineSession) {
     onlineSession.close(notifyPeer);
     onlineSession = null;
   }
+  const prevMethod = store.online.method;
   const prevTab = store.online.tab;
   const prevHostSideChoice = store.online.hostSideChoice;
   store.online = {
+    method: keepTab ? prevMethod : 'room',
     tab: keepTab ? prevTab : 'host',
     modalIntent: 'new',
     hostSideChoice: keepTab ? prevHostSideChoice : 'red',
@@ -294,6 +341,9 @@ function resetOnlineSession(keepTab = true, notifyPeer = true): void {
     role: keepTab ? prevTab : 'host',
     status: 'idle',
     busy: false,
+    roomCode: '',
+    roomInput: '',
+    readyBrokers: 0,
     generatedCode: '',
     inputCode: '',
     errorMessage: null,
@@ -678,6 +728,7 @@ function createOnlineSession(role: P2PRole, intent: 'new' | 'resume'): P2PSessio
       if (onlineSession !== session) return;
       store.online.status = status;
       if (status === 'connected') {
+        closeRoomSignaling();
         store.online.busy = false;
         store.online.errorMessage = null;
         if (sessionMatchInitialized) {
@@ -738,6 +789,9 @@ function createOnlineSession(role: P2PRole, intent: 'new' | 'resume'): P2PSessio
           showToast('网络波动，正在尝试自动恢复…');
         }
       } else if (status === 'disconnected' || status === 'failed') {
+        if (status === 'failed') {
+          closeRoomSignaling();
+        }
         store.online.busy = false;
         store.online.pendingOutgoing = null;
         store.online.pendingIncoming = null;
@@ -765,6 +819,7 @@ function createOnlineSession(role: P2PRole, intent: 'new' | 'resume'): P2PSessio
 
 async function handleCreateHostOffer(): Promise<void> {
   if (store.online.busy) return;
+  closeRoomSignaling();
   const intent =
     store.online.modalIntent === 'resume' && hasResumableOnlineMatch() ? 'resume' : 'new';
   const hostSide = intent === 'resume' ? store.humanSide : store.online.hostSideChoice;
@@ -826,6 +881,7 @@ async function handleAcceptGuestAnswer(): Promise<void> {
 
 async function handleJoinWithHostOffer(): Promise<void> {
   if (store.online.busy) return;
+  closeRoomSignaling();
   const code = store.online.inputCode.trim();
   if (!code) {
     store.online.errorMessage = '请先粘贴房主发来的邀请口令';
@@ -859,6 +915,103 @@ async function handleJoinWithHostOffer(): Promise<void> {
     store.online.errorMessage = err instanceof Error ? err.message : '解析邀请口令失败';
     render();
   }
+}
+
+function handleCreateHostRoom(): void {
+  if (!P2PSession.isSupported() || store.online.busy) return;
+  const intent =
+    store.online.modalIntent === 'resume' && hasResumableOnlineMatch() ? 'resume' : 'new';
+  const hostSide = intent === 'resume' ? store.humanSide : store.online.hostSideChoice;
+
+  clearOnlineHandshake(false);
+  const code = generateRoomCode();
+  store.online.role = 'host';
+  store.online.roomCode = code;
+  store.online.status = 'signaling';
+  store.online.busy = true;
+  store.online.readyBrokers = 0;
+  store.online.errorMessage = null;
+  sound.playSelect();
+  render();
+
+  const handle = startHostRoom({
+    roomCode: code,
+    hostSide,
+    createPeer: () => createOnlineSession('host', intent),
+    onBrokerReady: (count) => {
+      if (roomSignaling !== handle) return;
+      store.online.readyBrokers = count;
+      if (store.online.status === 'signaling') {
+        store.online.status = 'room_waiting';
+        store.online.busy = false;
+      }
+      render();
+    },
+    onPeerJoining: () => {
+      if (roomSignaling !== handle) return;
+      store.online.status = 'connecting';
+      store.online.busy = true;
+      render();
+    },
+    onError: (msg) => {
+      if (roomSignaling !== handle) return;
+      closeRoomSignaling();
+      store.online.status = 'failed';
+      store.online.busy = false;
+      store.online.errorMessage = msg;
+      render();
+    },
+  });
+  roomSignaling = handle;
+}
+
+function handleJoinRoomByCode(): void {
+  if (!P2PSession.isSupported() || store.online.busy) return;
+  const code = extractRoomCode(store.online.roomInput);
+  if (!code) {
+    store.online.errorMessage = '请输入有效的 6 位房间号（也支持直接粘贴邀请链接）';
+    render();
+    return;
+  }
+
+  const intent =
+    store.online.modalIntent === 'resume' && hasResumableOnlineMatch() ? 'resume' : 'new';
+
+  clearOnlineHandshake(false);
+  store.online.role = 'guest';
+  store.online.roomCode = code;
+  store.online.roomInput = code;
+  store.online.status = 'signaling';
+  store.online.busy = true;
+  store.online.readyBrokers = 0;
+  store.online.errorMessage = null;
+  sound.playSelect();
+  render();
+
+  const handle = startGuestRoom({
+    roomCode: code,
+    createPeer: () => createOnlineSession('guest', intent),
+    onBrokerReady: (count) => {
+      if (roomSignaling !== handle) return;
+      store.online.readyBrokers = count;
+      render();
+    },
+    onOfferReceived: (hostSide) => {
+      if (roomSignaling !== handle) return;
+      store.online.hostSide = hostSide;
+      store.online.status = 'connecting';
+      render();
+    },
+    onError: (msg) => {
+      if (roomSignaling !== handle) return;
+      closeRoomSignaling();
+      store.online.status = 'failed';
+      store.online.busy = false;
+      store.online.errorMessage = msg;
+      render();
+    },
+  });
+  roomSignaling = handle;
 }
 
 function handleOnlineDrawRequest(): void {
@@ -1858,6 +2011,10 @@ function renderActionMenu(state: GameState): string {
     const isConnected = store.online.status === 'connected';
     const isOver = Boolean(state.winner || state.draw);
     const connText = isConnected ? 'P2P 已连接' : '连接已断开';
+    const roomMeta =
+      store.online.method === 'room' && store.online.roomCode
+        ? ` · 房间 ${store.online.roomCode}`
+        : '';
     const canOfferDraw =
       isConnected && !isOver && !store.online.pendingOutgoing && !store.online.pendingIncoming;
     const canResign = isConnected && !isOver;
@@ -1865,7 +2022,7 @@ function renderActionMenu(state: GameState): string {
     return `
       <div class="menu-backdrop" data-action="close-menu"></div>
       <div class="action-menu" role="menu">
-        <div class="action-menu-meta">联机 · ${connText} · 第 ${state.moveCount} 步 · 余暗子 ${pool.total}</div>
+        <div class="action-menu-meta">联机${roomMeta} · ${connText} · 第 ${state.moveCount} 步 · 余暗子 ${pool.total}</div>
         <button type="button" class="action-menu-item" role="menuitem" data-action="flip-view">翻转棋盘</button>
         ${
           !isOver
@@ -2099,7 +2256,7 @@ function renderOnlineModal(): string {
         <div class="online-resume-card">
           <div class="online-active-info">
             <strong>恢复当前残局（第 ${store.state.moveCount} 步 · 你执${store.humanSide === 'red' ? '红' : '黑'}）</strong>
-            <span>交换 1 次口令重连后，将自动还原断线前棋盘继续对弈</span>
+            <span>${o.method === 'room' ? '通过房间号重新配对后，将自动还原断线前棋盘继续对弈' : '交换 1 次口令重连后，将自动还原断线前棋盘继续对弈'}</span>
           </div>
           <div class="online-active-actions">
             <button type="button" class="icon-btn subtle" data-action="online-switch-new">改开新局</button>
@@ -2121,6 +2278,33 @@ function renderOnlineModal(): string {
         : '';
 
   const statusText = (() => {
+    if (o.method === 'room') {
+      switch (o.status) {
+        case 'signaling':
+          return o.tab === 'host'
+            ? '正在连接公共信令节点（约 1-3 秒）…'
+            : '正在连接公共信令节点并查找房间…';
+        case 'room_waiting':
+          return `已接入 ${o.readyBrokers} 个公共节点，等待好友输入房间号加入…`;
+        case 'connecting':
+          return '好友已响应，正在建立 P2P 直连…';
+        case 'connected':
+          return store.mode === 'online' ? 'P2P 已直连，正在对局' : 'P2P 已直连，正在同步开局…';
+        case 'reconnecting':
+          return '当前网络正在尝试自动恢复中；若久未恢复可重新开房续盘';
+        case 'disconnected':
+          return isResumeMode
+            ? '原连接已断开：重新创建或加入房间即可恢复刚才的残局'
+            : '连接已断开，可重新创建或加入房间';
+        case 'failed':
+          return '连接未成功，可重试或改用「手动口令直连」';
+        default:
+          return isResumeMode
+            ? '创建房间号发给对方，或输入对方房间号即可续盘重连'
+            : '无需自建服务器：通过公共信令交换握手，输入 6 位房间号即可直连';
+      }
+    }
+
     if (o.busy && o.status === 'gathering') return '正在收集网络地址信息（约 1-4 秒）…';
     switch (o.status) {
       case 'waiting_answer':
@@ -2142,7 +2326,7 @@ function renderOnlineModal(): string {
       default:
         return isResumeMode
           ? '请由一方点击「生成邀请口令」发给对方，另一方切换到「加入房间」应答即可续盘'
-          : '无需服务器：双方通过微信/QQ 互发 1 次口令即可直连开打';
+          : '零外部依赖：双方通过微信/QQ 互发 1 次口令即可直连开打';
     }
   })();
 
@@ -2153,6 +2337,92 @@ function renderOnlineModal(): string {
         当前浏览器或内置窗口禁用了 WebRTC（<code>RTCPeerConnection</code>），无法建立 P2P 直连。请在系统默认浏览器中打开本页面。
       </div>
     `;
+  } else if (o.method === 'room') {
+    if (o.tab === 'host') {
+      const canEditSide =
+        !isResumeMode &&
+        !o.busy &&
+        o.status !== 'signaling' &&
+        o.status !== 'room_waiting' &&
+        o.status !== 'connecting' &&
+        o.status !== 'connected';
+      const hasActiveRoom =
+        Boolean(o.roomCode) &&
+        (o.status === 'signaling' || o.status === 'room_waiting' || o.status === 'connecting');
+      const inviteUrl = o.roomCode ? buildInviteUrl(o.roomCode) : null;
+      const roomMetaText =
+        o.status === 'signaling'
+          ? '正在连接公共信令节点…'
+          : o.status === 'connecting'
+            ? '好友已加入，正在建立 P2P 直连…'
+            : `已接入 ${o.readyBrokers} 个公共节点 · 等待好友输入房间号`;
+
+      bodyHtml = `
+        <div class="online-step-card">
+          ${
+            isResumeMode
+              ? `<p class="online-hint">续盘将保留你继续执<strong>${store.humanSide === 'red' ? '红方' : '黑方'}</strong>（第 ${store.state.moveCount} 步）。</p>`
+              : `
+            <div class="online-side-row">
+              <span class="online-field-label">房主执棋</span>
+              <div class="seg-group" role="group" aria-label="选择房主执棋方">
+                <button type="button" class="seg-btn ${o.hostSideChoice === 'red' ? 'active side-red' : ''}" data-action="online-host-side-red" ${canEditSide ? '' : 'disabled'}>执红先手</button>
+                <button type="button" class="seg-btn ${o.hostSideChoice === 'black' ? 'active side-black' : ''}" data-action="online-host-side-black" ${canEditSide ? '' : 'disabled'}>执黑后手</button>
+              </div>
+            </div>
+          `
+          }
+          ${
+            hasActiveRoom
+              ? `
+            <div class="room-code-display">
+              <span class="room-code-value">${escapeHtml(formatRoomCodeDisplay(o.roomCode))}</span>
+              <span class="room-code-meta">${roomMetaText}</span>
+            </div>
+            <div class="online-btn-row">
+              <button type="button" class="icon-btn primary" data-action="online-copy-room">复制房间号</button>
+              ${inviteUrl ? `<button type="button" class="icon-btn" data-action="online-copy-invite-link">复制邀请链接</button>` : ''}
+              <button type="button" class="icon-btn subtle" data-action="online-create-room" ${o.busy || o.status === 'connecting' ? 'disabled' : ''}>更换房间号</button>
+              <button type="button" class="icon-btn subtle" data-action="online-reset-modal">取消</button>
+            </div>
+          `
+              : `
+            <div class="online-btn-row">
+              <button type="button" class="icon-btn primary" data-action="online-create-room" ${o.busy ? 'disabled' : ''}>
+                ${isResumeMode ? '创建续盘房间号' : '创建房间号'}
+              </button>
+            </div>
+            <p class="online-hint">点击后将生成一个 6 位数字房间号，发给好友输入即可自动直连。</p>
+          `
+          }
+        </div>
+      `;
+    } else {
+      const isJoining = o.status === 'signaling' || o.status === 'connecting';
+      bodyHtml = `
+        <div class="online-step-card">
+          <div class="online-step-head">
+            <span class="online-step-num">1</span>
+            <span class="online-step-title">输入${isResumeMode ? '对方的续盘房间号' : '房主的 6 位房间号'}</span>
+          </div>
+          <input
+            type="text"
+            class="room-code-input"
+            data-online-room-input="true"
+            value="${escapeHtml(o.roomInput)}"
+            placeholder="输入 6 位房间号，或粘贴邀请链接"
+            autocomplete="off"
+          />
+          <div class="online-btn-row">
+            <button type="button" class="icon-btn primary" data-action="online-join-room" ${o.busy || o.status === 'connecting' ? 'disabled' : ''}>
+              ${o.status === 'connecting' ? '正在建立连接…' : o.busy ? '正在查找房间…' : isResumeMode ? '加入并恢复对局' : '加入房间'}
+            </button>
+            ${isJoining ? `<button type="button" class="icon-btn subtle" data-action="online-reset-modal">取消</button>` : ''}
+          </div>
+          <p class="online-hint">支持直接粘贴含房间号的微信/QQ 聊天消息或邀请链接。连接成功后即转为纯 P2P 直连。</p>
+        </div>
+      `;
+    }
   } else if (o.tab === 'host') {
     const canEditSide =
       !isResumeMode &&
@@ -2277,20 +2547,43 @@ function renderOnlineModal(): string {
     `;
   }
 
+  const errorBoxHtml = o.errorMessage
+    ? `
+      <div class="online-error-box">
+        <div>${escapeHtml(o.errorMessage)}</div>
+        ${
+          o.method === 'room'
+            ? `<button type="button" class="online-error-fallback-btn" data-action="online-method-manual">改用手动口令直连</button>`
+            : ''
+        }
+      </div>
+    `
+    : '';
+
+  const modalTitle = isResumeMode
+    ? '断线重连 · 恢复当前对局'
+    : o.method === 'room'
+      ? '好友联机 · 房间号直连'
+      : '好友联机 · P2P 口令直连';
+
   return `
     <div class="modal-backdrop">
       <div class="modal-box online-modal" data-stop-prop="true">
         <div class="online-modal-header">
-          <h2>${isResumeMode ? '断线重连 · 恢复当前对局' : '好友联机 · P2P 口令直连'}</h2>
+          <h2>${modalTitle}</h2>
           <button type="button" class="icon-btn subtle online-close-btn" data-action="close-online">关闭</button>
         </div>
         ${activeBanner}
+        <div class="seg-group online-method-tabs" role="tablist" aria-label="联机方式">
+          <button type="button" class="seg-btn ${o.method === 'room' ? 'active' : ''}" role="tab" aria-selected="${o.method === 'room'}" data-action="online-method-room">房间号联机（推荐）</button>
+          <button type="button" class="seg-btn ${o.method === 'manual' ? 'active' : ''}" role="tab" aria-selected="${o.method === 'manual'}" data-action="online-method-manual">手动口令直连（0 依赖）</button>
+        </div>
         <div class="seg-group online-tabs" role="tablist" aria-label="联机身份">
-          <button type="button" class="seg-btn ${o.tab === 'host' ? 'active' : ''}" role="tab" aria-selected="${o.tab === 'host'}" data-action="online-tab-host">${isResumeMode ? '发起重连（生成口令）' : '创建房间（房主）'}</button>
-          <button type="button" class="seg-btn ${o.tab === 'guest' ? 'active' : ''}" role="tab" aria-selected="${o.tab === 'guest'}" data-action="online-tab-guest">${isResumeMode ? '响应重连（粘贴口令）' : '加入房间（好友）'}</button>
+          <button type="button" class="seg-btn ${o.tab === 'host' ? 'active' : ''}" role="tab" aria-selected="${o.tab === 'host'}" data-action="online-tab-host">${isResumeMode ? (o.method === 'room' ? '创建续盘房间' : '发起重连（生成口令）') : '创建房间（房主）'}</button>
+          <button type="button" class="seg-btn ${o.tab === 'guest' ? 'active' : ''}" role="tab" aria-selected="${o.tab === 'guest'}" data-action="online-tab-guest">${isResumeMode ? (o.method === 'room' ? '加入续盘房间' : '响应重连（粘贴口令）') : '加入房间（好友）'}</button>
         </div>
         <div class="online-status-line">${statusText}</div>
-        ${o.errorMessage ? `<div class="online-error-box">${escapeHtml(o.errorMessage)}</div>` : ''}
+        ${errorBoxHtml}
         ${bodyHtml}
       </div>
     </div>
@@ -2372,7 +2665,7 @@ function renderHomeView(): string {
             <span class="mode-seal online">联</span>
             <div class="mode-card-titles">
               <h2>好友联机</h2>
-              <p class="mode-desc">无需服务器 · P2P 口令直连</p>
+              <p class="mode-desc">房间号快速联机 · 支持离线口令直连</p>
             </div>
           </div>
           <div class="mode-cta">创建 / 加入房间</div>
@@ -2682,14 +2975,22 @@ function render(): void {
   store.animateLastMove = false;
 }
 
-// 同步联机口令输入框内容，不触发全量重绘以免丢失焦点
+// 同步联机输入框内容，不触发全量重绘以免丢失焦点
 document.addEventListener('input', (ev) => {
   const target = ev.target as HTMLElement | null;
-  if (!target || target.tagName !== 'TEXTAREA') return;
-  const ta = target as HTMLTextAreaElement;
-  if (ta.dataset.onlineInput === 'true') {
-    store.online.inputCode = ta.value;
-    store.online.errorMessage = null;
+  if (!target) return;
+  if (target.tagName === 'TEXTAREA') {
+    const ta = target as HTMLTextAreaElement;
+    if (ta.dataset.onlineInput === 'true') {
+      store.online.inputCode = ta.value;
+      store.online.errorMessage = null;
+    }
+  } else if (target.tagName === 'INPUT') {
+    const input = target as HTMLInputElement;
+    if (input.dataset.onlineRoomInput === 'true') {
+      store.online.roomInput = input.value;
+      store.online.errorMessage = null;
+    }
   }
 });
 
@@ -2753,7 +3054,7 @@ document.addEventListener('click', (ev) => {
       store.showVictoryModal = false;
       store.online.modalIntent = hasResumableOnlineMatch() ? 'resume' : 'new';
       store.online.errorMessage = null;
-      if (store.online.status !== 'connected' && onlineSession) {
+      if (store.online.status !== 'connected' && (onlineSession || roomSignaling)) {
         clearOnlineHandshake(false);
       }
       store.showOnlineModal = true;
@@ -2770,9 +3071,31 @@ document.addEventListener('click', (ev) => {
       sound.playSelect();
       render();
       break;
+    case 'online-method-room':
+      if (store.online.method !== 'room') {
+        if (store.online.status !== 'connected' && (onlineSession || roomSignaling)) {
+          clearOnlineHandshake(false);
+        }
+        store.online.method = 'room';
+        store.online.errorMessage = null;
+        sound.playSelect();
+        render();
+      }
+      break;
+    case 'online-method-manual':
+      if (store.online.method !== 'manual') {
+        if (store.online.status !== 'connected' && (onlineSession || roomSignaling)) {
+          clearOnlineHandshake(false);
+        }
+        store.online.method = 'manual';
+        store.online.errorMessage = null;
+        sound.playSelect();
+        render();
+      }
+      break;
     case 'online-tab-host':
       if (store.online.tab !== 'host') {
-        if (store.online.status !== 'connected' && onlineSession) {
+        if (store.online.status !== 'connected' && (onlineSession || roomSignaling)) {
           clearOnlineHandshake(false);
         }
         store.online.tab = 'host';
@@ -2783,7 +3106,7 @@ document.addEventListener('click', (ev) => {
       break;
     case 'online-tab-guest':
       if (store.online.tab !== 'guest') {
-        if (store.online.status !== 'connected' && onlineSession) {
+        if (store.online.status !== 'connected' && (onlineSession || roomSignaling)) {
           clearOnlineHandshake(false);
         }
         store.online.tab = 'guest';
@@ -2801,6 +3124,32 @@ document.addEventListener('click', (ev) => {
       store.online.hostSideChoice = 'black';
       sound.playSelect();
       render();
+      break;
+    case 'online-create-room':
+      handleCreateHostRoom();
+      break;
+    case 'online-join-room':
+      handleJoinRoomByCode();
+      break;
+    case 'online-copy-room':
+      if (store.online.roomCode) {
+        void copyTextToClipboard(store.online.roomCode).then((ok) => {
+          sound.playSelect();
+          showToast(ok ? `房间号 ${store.online.roomCode} 已复制` : '自动复制失败，请手动抄录房间号');
+        });
+      }
+      break;
+    case 'online-copy-invite-link':
+      if (store.online.roomCode) {
+        const url = buildInviteUrl(store.online.roomCode);
+        if (url) {
+          const inviteText = `来下「揭棋，但是将也盖住」！房间号：${store.online.roomCode}\n点击直接加入：${url}`;
+          void copyTextToClipboard(inviteText).then((ok) => {
+            sound.playSelect();
+            showToast(ok ? '邀请链接已复制，快发给好友吧' : '自动复制失败，请手动复制房间号');
+          });
+        }
+      }
       break;
     case 'online-create-offer':
       void handleCreateHostOffer();
@@ -3005,6 +3354,17 @@ document.addEventListener('keydown', (ev) => {
     return;
   }
 
+  if (
+    ev.key === 'Enter' &&
+    target &&
+    target.tagName === 'INPUT' &&
+    (target as HTMLInputElement).dataset.onlineRoomInput === 'true'
+  ) {
+    ev.preventDefault();
+    handleJoinRoomByCode();
+    return;
+  }
+
   if (isEditingField) return;
 
   if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'z') {
@@ -3033,6 +3393,7 @@ document.addEventListener('keydown', (ev) => {
 });
 
 window.addEventListener('beforeunload', () => {
+  closeRoomSignaling();
   if (onlineSession) {
     onlineSession.close(true);
     onlineSession = null;
@@ -3040,3 +3401,29 @@ window.addEventListener('beforeunload', () => {
 });
 
 render();
+
+if (typeof window !== 'undefined' && window.location.search) {
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const rawRoom = params.get('room');
+    const parsedRoom = rawRoom ? extractRoomCode(rawRoom) : null;
+    if (parsedRoom) {
+      params.delete('room');
+      const nextSearch = params.toString();
+      const nextUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}${window.location.hash}`;
+      try {
+        window.history.replaceState(null, '', nextUrl);
+      } catch {
+        // 忽略沙箱环境下 replaceState 限制
+      }
+      store.online.method = 'room';
+      store.online.tab = 'guest';
+      store.online.modalIntent = 'new';
+      store.online.roomInput = parsedRoom;
+      store.showOnlineModal = true;
+      handleJoinRoomByCode();
+    }
+  } catch {
+    // ignore URL parse error
+  }
+}

@@ -6,6 +6,8 @@ export type P2PRole = 'host' | 'guest';
 
 export type P2PConnectionStatus =
   | 'idle'
+  | 'signaling'
+  | 'room_waiting'
   | 'gathering'
   | 'waiting_answer'
   | 'waiting_host'
@@ -42,6 +44,8 @@ export class P2PSession {
   private callbacks: P2PSessionCallbacks;
   private connectTimer: number | null = null;
   private disconnectGraceTimer: number | null = null;
+  private pendingRemoteCandidates: RTCIceCandidateInit[] = [];
+  private remoteDescSet = false;
   private closed = false;
 
   constructor(role: P2PRole, callbacks: P2PSessionCallbacks) {
@@ -150,7 +154,7 @@ export class P2PSession {
           this.setStatus('disconnected');
         } else {
           this.setStatus('failed');
-          this.callbacks.onError('P2P 连接建立失败，请检查网络后重新交换口令');
+          this.callbacks.onError('P2P 连接建立失败，请检查网络后重试');
         }
       } else if (connState === 'disconnected' && this.status === 'connected') {
         this.clearConnectTimer();
@@ -333,6 +337,127 @@ export class P2PSession {
     return { answerToken, hostSide: decoded.hostSide };
   }
 
+  private async flushPendingRemoteCandidates(): Promise<void> {
+    const pc = this.pc;
+    if (!pc || !this.remoteDescSet || this.closed) return;
+    const queued = this.pendingRemoteCandidates.splice(0, this.pendingRemoteCandidates.length);
+    for (const candidate of queued) {
+      if (this.closed || this.pc !== pc) return;
+      try {
+        await pc.addIceCandidate(candidate);
+      } catch {
+        // 忽略单个失效候选，继续尝试其余候选
+      }
+    }
+  }
+
+  async createOfferForSignaling(onIceCandidate: (candidate: RTCIceCandidateInit) => void): Promise<string> {
+    this.ensureSupported();
+    if (this.role !== 'host') {
+      throw new Error('仅房主可发起房间 Offer');
+    }
+
+    const pc = this.createPeerConnection();
+    this.pc = pc;
+    this.remoteDescSet = false;
+    this.pendingRemoteCandidates = [];
+
+    const dc = pc.createDataChannel('jieqi-p2p', { ordered: true });
+    this.attachDataChannel(dc);
+
+    pc.onicecandidate = (ev) => {
+      if (this.closed || this.pc !== pc || !ev.candidate) return;
+      onIceCandidate(ev.candidate.toJSON());
+    };
+
+    this.setStatus('connecting');
+    this.startConnectTimeout('P2P 直连超时（可能是双方网络处于对称型 NAT，可切换 Wi-Fi / 热点重试）');
+
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+
+    if (this.closed || this.pc !== pc) {
+      throw new Error('联机连接已取消');
+    }
+
+    const sdp = pc.localDescription?.sdp ?? offer.sdp;
+    if (!sdp) {
+      throw new Error('未能生成有效的房间 Offer');
+    }
+    return sdp;
+  }
+
+  async acceptOfferForSignaling(
+    offerSdp: string,
+    onIceCandidate: (candidate: RTCIceCandidateInit) => void
+  ): Promise<string> {
+    this.ensureSupported();
+    if (this.role !== 'guest') {
+      throw new Error('仅加入方可响应房间 Offer');
+    }
+
+    const pc = this.createPeerConnection();
+    this.pc = pc;
+    this.remoteDescSet = false;
+    this.pendingRemoteCandidates = [];
+
+    pc.ondatachannel = (ev) => {
+      if (this.closed || this.pc !== pc) return;
+      this.attachDataChannel(ev.channel);
+    };
+
+    pc.onicecandidate = (ev) => {
+      if (this.closed || this.pc !== pc || !ev.candidate) return;
+      onIceCandidate(ev.candidate.toJSON());
+    };
+
+    this.setStatus('connecting');
+    this.startConnectTimeout('P2P 直连超时（可能是双方网络处于对称型 NAT，可切换 Wi-Fi / 热点重试）');
+
+    await pc.setRemoteDescription({ type: 'offer', sdp: offerSdp });
+    if (this.closed || this.pc !== pc) {
+      throw new Error('联机连接已取消');
+    }
+    this.remoteDescSet = true;
+    await this.flushPendingRemoteCandidates();
+
+    const answer = await pc.createAnswer();
+    await pc.setLocalDescription(answer);
+
+    if (this.closed || this.pc !== pc) {
+      throw new Error('联机连接已取消');
+    }
+
+    const sdp = pc.localDescription?.sdp ?? answer.sdp;
+    if (!sdp) {
+      throw new Error('未能生成有效的房间 Answer');
+    }
+    return sdp;
+  }
+
+  async acceptAnswerForSignaling(answerSdp: string): Promise<void> {
+    this.ensureSupported();
+    if (this.role !== 'host' || !this.pc || this.closed) return;
+
+    await this.pc.setRemoteDescription({ type: 'answer', sdp: answerSdp });
+    if (this.closed) return;
+    this.remoteDescSet = true;
+    await this.flushPendingRemoteCandidates();
+  }
+
+  async addRemoteIceCandidate(candidate: RTCIceCandidateInit): Promise<void> {
+    if (this.closed || !this.pc) return;
+    if (!this.remoteDescSet) {
+      this.pendingRemoteCandidates.push(candidate);
+      return;
+    }
+    try {
+      await this.pc.addIceCandidate(candidate);
+    } catch {
+      // 忽略单个失效候选
+    }
+  }
+
   send(msg: P2PMessage): boolean {
     if (this.closed || !this.dc || this.dc.readyState !== 'open') {
       return false;
@@ -353,6 +478,8 @@ export class P2PSession {
     this.closed = true;
     this.clearConnectTimer();
     this.clearDisconnectGraceTimer();
+    this.pendingRemoteCandidates = [];
+    this.remoteDescSet = false;
 
     if (this.dc) {
       try {
@@ -372,6 +499,7 @@ export class P2PSession {
         this.pc.oniceconnectionstatechange = null;
         this.pc.onconnectionstatechange = null;
         this.pc.ondatachannel = null;
+        this.pc.onicecandidate = null;
         this.pc.close();
       } catch {
         // ignore close errors
