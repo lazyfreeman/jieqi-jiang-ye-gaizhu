@@ -21,6 +21,8 @@ export interface CapturedDisplayItem {
   darkSlotSide: Side | null;
   count: number;
   isJustCaptured: boolean;
+  /** 是否包含上一步刚刚被吃的棋子（持续高亮直到下一步落子） */
+  isLastCaptured: boolean;
 }
 
 export interface BuildCapturedDisplayOptions {
@@ -37,20 +39,22 @@ export function buildCapturedDisplayItems(
   const isOver = Boolean(state.winner || state.draw);
   const hideDarkIdentity =
     options.mode === 'online' && !isOver && options.capturerSide !== options.viewerSide;
-  const justCapturedId = options.animateLastMove ? state.lastMove?.captured?.id ?? null : null;
+  const lastCapturedId = state.lastMove?.captured?.id ?? null;
 
   const groupedPieces = new Map<string, CapturedDisplayItem>();
 
   for (const move of state.history) {
     if (move.moverSide !== options.capturerSide || !move.captured) continue;
     const { id, owner, type, wasDark } = move.captured;
-    const isJustCaptured = justCapturedId === id;
+    const isLastCaptured = lastCapturedId === id;
+    const isJustCaptured = options.animateLastMove && isLastCaptured;
 
     if (hideDarkIdentity && wasDark) {
       const key = 'hidden_dark';
       const existing = groupedPieces.get(key);
       if (existing) {
         existing.count += 1;
+        if (isLastCaptured) existing.isLastCaptured = true;
         if (isJustCaptured) existing.isJustCaptured = true;
       } else {
         groupedPieces.set(key, {
@@ -60,6 +64,7 @@ export function buildCapturedDisplayItems(
           darkSlotSide: oppositeSide(options.capturerSide),
           count: 1,
           isJustCaptured,
+          isLastCaptured,
         });
       }
       continue;
@@ -69,6 +74,7 @@ export function buildCapturedDisplayItems(
     const existing = groupedPieces.get(key);
     if (existing) {
       existing.count += 1;
+      if (isLastCaptured) existing.isLastCaptured = true;
       if (isJustCaptured) existing.isJustCaptured = true;
     } else {
       groupedPieces.set(key, {
@@ -78,6 +84,7 @@ export function buildCapturedDisplayItems(
         darkSlotSide: null,
         count: 1,
         isJustCaptured,
+        isLastCaptured,
       });
     }
   }

@@ -64,6 +64,7 @@ describe('buildCapturedDisplayItems', () => {
         darkSlotSide: null,
         count: 1,
         isJustCaptured: true,
+        isLastCaptured: true,
       },
     ]);
   });
@@ -89,6 +90,7 @@ describe('buildCapturedDisplayItems', () => {
         darkSlotSide: 'red',
         count: 2,
         isJustCaptured: true,
+        isLastCaptured: true,
       },
     ]);
   });
@@ -115,6 +117,7 @@ describe('buildCapturedDisplayItems', () => {
         darkSlotSide: null,
         count: 1,
         isJustCaptured: false,
+        isLastCaptured: true,
       },
       {
         kind: 'revealed',
@@ -123,6 +126,7 @@ describe('buildCapturedDisplayItems', () => {
         darkSlotSide: null,
         count: 1,
         isJustCaptured: false,
+        isLastCaptured: false,
       },
       {
         kind: 'hidden_dark',
@@ -131,6 +135,7 @@ describe('buildCapturedDisplayItems', () => {
         darkSlotSide: 'red',
         count: 1,
         isJustCaptured: false,
+        isLastCaptured: false,
       },
     ]);
   });
@@ -181,8 +186,131 @@ describe('buildCapturedDisplayItems', () => {
           darkSlotSide: null,
           count: 1,
           isJustCaptured: false,
+          isLastCaptured: true,
         },
       ]);
     }
+  });
+
+  it('keeps isLastCaptured highlighted when animateLastMove is false and clears it on a non-capture move', () => {
+    const captureState = makeStateWithCaptures([
+      makeMoveRecord(1, 'red', { id: 61, owner: 'black', type: 'horse', wasDark: false }),
+    ]);
+
+    const duringReRender = buildCapturedDisplayItems(captureState, {
+      capturerSide: 'red',
+      mode: 'pve',
+      viewerSide: 'red',
+      animateLastMove: false,
+    });
+    expect(duringReRender[0].isLastCaptured).toBe(true);
+    expect(duringReRender[0].isJustCaptured).toBe(false);
+
+    const onCaptureMove = buildCapturedDisplayItems(captureState, {
+      capturerSide: 'red',
+      mode: 'pve',
+      viewerSide: 'red',
+      animateLastMove: true,
+    });
+    expect(onCaptureMove[0].isLastCaptured).toBe(true);
+    expect(onCaptureMove[0].isJustCaptured).toBe(true);
+
+    const quietNextMoveState = makeStateWithCaptures([
+      makeMoveRecord(1, 'red', { id: 61, owner: 'black', type: 'horse', wasDark: false }),
+      makeMoveRecord(2, 'black', null),
+    ]);
+    const afterQuietMove = buildCapturedDisplayItems(quietNextMoveState, {
+      capturerSide: 'red',
+      mode: 'pve',
+      viewerSide: 'red',
+      animateLastMove: true,
+    });
+    expect(afterQuietMove[0].isLastCaptured).toBe(false);
+    expect(afterQuietMove[0].isJustCaptured).toBe(false);
+  });
+
+  it('moves isLastCaptured highlight exclusively to the newest captured piece', () => {
+    const state = makeStateWithCaptures([
+      makeMoveRecord(1, 'red', { id: 71, owner: 'black', type: 'chariot', wasDark: false }),
+      makeMoveRecord(2, 'black', { id: 72, owner: 'red', type: 'cannon', wasDark: false }),
+    ]);
+
+    const redItems = buildCapturedDisplayItems(state, {
+      capturerSide: 'red',
+      mode: 'pvp',
+      viewerSide: 'red',
+      animateLastMove: false,
+    });
+    const blackItems = buildCapturedDisplayItems(state, {
+      capturerSide: 'black',
+      mode: 'pvp',
+      viewerSide: 'red',
+      animateLastMove: false,
+    });
+
+    expect(redItems[0].isLastCaptured).toBe(false);
+    expect(blackItems[0].isLastCaptured).toBe(true);
+  });
+
+  it('highlights opponent hidden_dark item without leaking identity when opponent last move captured a dark piece', () => {
+    const state = makeStateWithCaptures([
+      makeMoveRecord(1, 'black', { id: 81, owner: 'red', type: 'soldier', wasDark: false }),
+      makeMoveRecord(2, 'black', { id: 82, owner: 'red', type: 'chariot', wasDark: true }),
+    ]);
+
+    const items = buildCapturedDisplayItems(state, {
+      capturerSide: 'black',
+      mode: 'online',
+      viewerSide: 'red',
+      animateLastMove: false,
+    });
+
+    expect(items).toEqual([
+      {
+        kind: 'revealed',
+        owner: 'red',
+        type: 'soldier',
+        darkSlotSide: null,
+        count: 1,
+        isJustCaptured: false,
+        isLastCaptured: false,
+      },
+      {
+        kind: 'hidden_dark',
+        owner: null,
+        type: null,
+        darkSlotSide: 'red',
+        count: 1,
+        isJustCaptured: false,
+        isLastCaptured: true,
+      },
+    ]);
+  });
+
+  it('highlights grouped item when the latest capture joins an existing piece group', () => {
+    const state = makeStateWithCaptures([
+      makeMoveRecord(1, 'red', { id: 91, owner: 'black', type: 'soldier', wasDark: false }),
+      makeMoveRecord(2, 'black', null),
+      makeMoveRecord(3, 'red', { id: 92, owner: 'black', type: 'soldier', wasDark: false }),
+    ]);
+
+    const items = buildCapturedDisplayItems(state, {
+      capturerSide: 'red',
+      mode: 'pve',
+      viewerSide: 'red',
+      animateLastMove: false,
+    });
+
+    expect(items).toEqual([
+      {
+        kind: 'revealed',
+        owner: 'black',
+        type: 'soldier',
+        darkSlotSide: null,
+        count: 2,
+        isJustCaptured: false,
+        isLastCaptured: true,
+      },
+    ]);
   });
 });

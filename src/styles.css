@@ -552,6 +552,31 @@ body {
   animation: capturedPop 0.34s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
+.captured-piece.last-captured {
+  border-color: #d97706;
+  box-shadow:
+    0 0 0 2.5px rgba(245, 158, 11, 0.94),
+    0 0 10px rgba(217, 119, 6, 0.52),
+    0 2px 5px rgba(56, 36, 16, 0.22);
+  transform: scale(1.08);
+  z-index: 2;
+}
+
+.captured-piece.is-dark.slot-red.last-captured,
+.captured-piece.is-dark.slot-black.last-captured,
+.captured-piece.is-dark.last-captured {
+  border-color: #f59e0b;
+  box-shadow:
+    0 0 0 2.5px rgba(245, 158, 11, 0.96),
+    0 0 10px rgba(217, 119, 6, 0.56),
+    inset 0 1px 1.5px rgba(255, 234, 198, 0.35),
+    inset 0 -2px 3px rgba(45, 22, 6, 0.4);
+}
+
+.captured-piece.last-captured .captured-piece-count {
+  background: #b45309;
+}
+
 /* 折叠操作菜单 */
 .menu-anchor {
   position: relative;
@@ -1540,11 +1565,11 @@ body {
     opacity: 0;
   }
   70% {
-    transform: scale(1.16);
+    transform: scale(1.18);
     opacity: 1;
   }
   100% {
-    transform: scale(1);
+    transform: scale(1.08);
     opacity: 1;
   }
 }

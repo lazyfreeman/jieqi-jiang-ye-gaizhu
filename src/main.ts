@@ -1906,11 +1906,14 @@ function renderCaptureStrip(position: 'top' | 'bottom', state: GameState): strin
     .map((p) => {
       const countBadgeHtml =
         p.count > 1 ? `<span class="captured-piece-count" aria-hidden="true">${p.count}</span>` : '';
+      const lastCapturedCls = p.isLastCaptured ? 'last-captured' : '';
+      const lastCapturedSuffix = p.isLastCaptured ? '（上一步被吃）' : '';
       if (p.kind === 'hidden_dark') {
-        const titleText = p.count > 1 ? `暗子 ×${p.count}` : '暗子';
+        const baseTitle = p.count > 1 ? `暗子 ×${p.count}` : '暗子';
+        const titleText = `${baseTitle}${lastCapturedSuffix}`;
         return `
           <span
-            class="captured-piece is-dark slot-${p.darkSlotSide} ${p.isJustCaptured ? 'just-captured' : ''}"
+            class="captured-piece is-dark slot-${p.darkSlotSide} ${lastCapturedCls} ${p.isJustCaptured ? 'just-captured' : ''}"
             title="${titleText}"
             aria-label="${titleText}"
           >
@@ -1924,10 +1927,11 @@ function renderCaptureStrip(position: 'top' | 'bottom', state: GameState): strin
       const type = p.type!;
       const sideText = owner === 'red' ? '红' : '黑';
       const label = PIECE_LABELS[owner][type];
-      const titleText = p.count > 1 ? `${sideText}${label} ×${p.count}` : `${sideText}${label}`;
+      const baseTitle = p.count > 1 ? `${sideText}${label} ×${p.count}` : `${sideText}${label}`;
+      const titleText = `${baseTitle}${lastCapturedSuffix}`;
       return `
         <span
-          class="captured-piece owner-${owner} ${type === 'king' ? 'type-king' : ''} ${p.isJustCaptured ? 'just-captured' : ''}"
+          class="captured-piece owner-${owner} ${type === 'king' ? 'type-king' : ''} ${lastCapturedCls} ${p.isJustCaptured ? 'just-captured' : ''}"
           title="${titleText}"
           aria-label="${titleText}"
         >
