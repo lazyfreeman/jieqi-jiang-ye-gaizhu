@@ -127,7 +127,7 @@ describe('room code helpers & RoomSignalMessage validation', () => {
     expect(extractRoomCode('482 916')).toBe('482916');
     expect(extractRoomCode('482-916')).toBe('482916');
     expect(extractRoomCode('https://example.com/jieqi/?foo=1&room=ab89cd#top')).toBe('AB89CD');
-    expect(extractRoomCode('来下「揭棋，但是将也盖住」！房间号：739204\n点击加入')).toBe('739204');
+    expect(extractRoomCode('来下「动态九宫揭棋」！房间号：739204\n点击加入')).toBe('739204');
     expect(extractRoomCode('我建好房了 915382 快进来')).toBe('915382');
     expect(extractRoomCode('   ')).toBeNull();
     expect(extractRoomCode('123')).toBeNull();

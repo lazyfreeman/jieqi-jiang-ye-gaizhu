@@ -40,7 +40,7 @@ describe('gameLog', () => {
       exportedAt: '2026-11-30T10:05:00.000Z',
     });
 
-    expect(logText).toContain('揭棋，但是将也盖住 · 对局调试日志');
+    expect(logText).toContain('动态九宫揭棋 · 对局调试日志');
     expect(logText).toContain('人机对战 (玩家执红, AI难度: 高手)');
     expect(logText).toContain('1. 胜负判定与盘面诊断');
     expect(logText).toContain('2. 当前盘面快照');

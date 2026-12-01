@@ -2339,7 +2339,7 @@ function renderRulesModal(): string {
   return `
     <div class="modal-backdrop" data-action="close-rules">
       <div class="modal-box rules-modal" data-stop-prop="true">
-        <h2>揭棋，但是将也盖住 · 玩法规则</h2>
+        <h2>动态九宫揭棋 · 玩法规则</h2>
         <ul class="rules-core-list">
           <li><strong>全盘混洗</strong>：32 枚棋子（含红帅与黑将）全盘随机暗置。</li>
           <li><strong>走位翻子</strong>：暗子按初始位置走法走一步后翻开，若为敌子则立即归对方所有。</li>
@@ -2863,7 +2863,7 @@ function renderHomeView(): string {
           <span class="emblem-piece dark"></span>
           <span class="emblem-piece black">将</span>
         </div>
-        <h1 class="home-title">揭棋，但是将也盖住</h1>
+        <h1 class="home-title">动态九宫揭棋</h1>
       </header>
 
       ${resumeHtml}
@@ -3391,7 +3391,7 @@ document.addEventListener('click', (ev) => {
       if (store.online.roomCode) {
         const url = buildInviteUrl(store.online.roomCode);
         if (url) {
-          const inviteText = `来下「揭棋，但是将也盖住」！房间号：${store.online.roomCode}\n点击直接加入：${url}`;
+          const inviteText = `来下「动态九宫揭棋」！房间号：${store.online.roomCode}\n点击直接加入：${url}`;
           void copyTextToClipboard(inviteText).then((ok) => {
             sound.playSelect();
             showToast(ok ? '邀请链接已复制，快发给好友吧' : '自动复制失败，请手动复制房间号');

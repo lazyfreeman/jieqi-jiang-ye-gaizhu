@@ -68,7 +68,7 @@ function putPiece(
   return piece;
 }
 
-describe('揭棋，但是将也盖住 核心规则引擎', () => {
+describe('动态九宫揭棋 核心规则引擎', () => {
   it('开局应正确混洗 32 枚棋子（包含红帅与黑将）并全部背面朝上', () => {
     const state = createInitialState(() => 0.37);
     const pieces: Piece[] = [];

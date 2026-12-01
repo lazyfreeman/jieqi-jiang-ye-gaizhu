@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "揭棋，但是将也盖住 - 揭棋变体小游戏（哔哩哔哩 Toy 版）",
+  "description": "动态九宫揭棋 - 揭棋变体小游戏（哔哩哔哩 Toy 版）",
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
