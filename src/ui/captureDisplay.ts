@@ -12,6 +12,7 @@ export const CAPTURED_PIECE_ORDER: Record<PieceType, number> = {
 };
 
 export interface CapturedDisplayItem {
+  /** 联机或人机进行中隐藏对手/AI所吃暗子真实身份，双人同屏及终局后全部显示 */
   kind: 'revealed' | 'hidden_dark';
   /** revealed 时为真实阵营；hidden_dark 时为 null（不泄漏信息） */
   owner: Side | null;
@@ -38,7 +39,9 @@ export function buildCapturedDisplayItems(
 ): CapturedDisplayItem[] {
   const isOver = Boolean(state.winner || state.draw);
   const hideDarkIdentity =
-    options.mode === 'online' && !isOver && options.capturerSide !== options.viewerSide;
+    (options.mode === 'online' || options.mode === 'pve') &&
+    !isOver &&
+    options.capturerSide !== options.viewerSide;
   const lastCapturedId = state.lastMove?.captured?.id ?? null;
 
   const groupedPieces = new Map<string, CapturedDisplayItem>();

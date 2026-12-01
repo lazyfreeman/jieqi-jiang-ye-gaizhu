@@ -166,19 +166,59 @@ describe('buildCapturedDisplayItems', () => {
     }
   });
 
-  it('shows dark capture identities for both sides in pve and pvp modes', () => {
-    const state = makeStateWithCaptures([
-      makeMoveRecord(1, 'black', { id: 51, owner: 'red', type: 'advisor', wasDark: true }),
+  it('hides AI dark captures in pve mode while showing player dark captures, and reveals AI dark captures after game end', () => {
+    const ongoingState = makeStateWithCaptures([
+      makeMoveRecord(1, 'red', { id: 50, owner: 'black', type: 'cannon', wasDark: true }),
+      makeMoveRecord(2, 'black', { id: 51, owner: 'red', type: 'advisor', wasDark: true }),
     ]);
 
-    for (const mode of ['pve', 'pvp'] as const) {
-      const items = buildCapturedDisplayItems(state, {
+    const playerItems = buildCapturedDisplayItems(ongoingState, {
+      capturerSide: 'red',
+      mode: 'pve',
+      viewerSide: 'red',
+      animateLastMove: false,
+    });
+    expect(playerItems).toEqual([
+      {
+        kind: 'revealed',
+        owner: 'black',
+        type: 'cannon',
+        darkSlotSide: null,
+        count: 1,
+        isJustCaptured: false,
+        isLastCaptured: false,
+      },
+    ]);
+
+    const aiItems = buildCapturedDisplayItems(ongoingState, {
+      capturerSide: 'black',
+      mode: 'pve',
+      viewerSide: 'red',
+      animateLastMove: false,
+    });
+    expect(aiItems).toEqual([
+      {
+        kind: 'hidden_dark',
+        owner: null,
+        type: null,
+        darkSlotSide: 'red',
+        count: 1,
+        isJustCaptured: false,
+        isLastCaptured: true,
+      },
+    ]);
+
+    for (const endState of [
+      makeStateWithCaptures(ongoingState.history, { winner: 'black' }),
+      makeStateWithCaptures(ongoingState.history, { draw: true }),
+    ]) {
+      const endAiItems = buildCapturedDisplayItems(endState, {
         capturerSide: 'black',
-        mode,
+        mode: 'pve',
         viewerSide: 'red',
         animateLastMove: false,
       });
-      expect(items).toEqual([
+      expect(endAiItems).toEqual([
         {
           kind: 'revealed',
           owner: 'red',
@@ -190,6 +230,30 @@ describe('buildCapturedDisplayItems', () => {
         },
       ]);
     }
+  });
+
+  it('shows dark capture identities for both sides in pvp mode', () => {
+    const state = makeStateWithCaptures([
+      makeMoveRecord(1, 'black', { id: 52, owner: 'red', type: 'advisor', wasDark: true }),
+    ]);
+
+    const items = buildCapturedDisplayItems(state, {
+      capturerSide: 'black',
+      mode: 'pvp',
+      viewerSide: 'red',
+      animateLastMove: false,
+    });
+    expect(items).toEqual([
+      {
+        kind: 'revealed',
+        owner: 'red',
+        type: 'advisor',
+        darkSlotSide: null,
+        count: 1,
+        isJustCaptured: false,
+        isLastCaptured: true,
+      },
+    ]);
   });
 
   it('keeps isLastCaptured highlighted when animateLastMove is false and clears it on a non-capture move', () => {
