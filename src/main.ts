@@ -1870,11 +1870,11 @@ function buildBoardSvg(state: GameState): string {
   const bp = state.palaces.black;
   const overlap = Boolean(
     rp &&
-      bp &&
-      rp.minRow <= bp.maxRow &&
-      rp.maxRow >= bp.minRow &&
-      rp.minCol <= bp.maxCol &&
-      rp.maxCol >= bp.minCol
+    bp &&
+    rp.minRow <= bp.maxRow &&
+    rp.maxRow >= bp.minRow &&
+    rp.minCol <= bp.maxCol &&
+    rp.maxCol >= bp.minCol
   );
 
   if (rp) {
@@ -1967,8 +1967,8 @@ function renderPieceHtml(
 ): string {
   const isAnimTarget = Boolean(
     activeMoveAnim &&
-      activeMoveAnim.to.row === piece.row &&
-      activeMoveAnim.to.col === piece.col
+    activeMoveAnim.to.row === piece.row &&
+    activeMoveAnim.to.col === piece.col
   );
   const isSel = store.selected?.row === piece.row && store.selected?.col === piece.col;
   const canPick = isHumanTurn() && !store.aiThinking && getApparentSide(piece) === state.turn;
@@ -2072,12 +2072,12 @@ function renderBoardCells(state: GameState, threatVisual: ActiveThreatVisual | n
         const triggerMove =
           !piece && store.selected && store.ruleWarning
             ? store.ruleWarning.triggerMoves.find(
-                (m) =>
-                  m.from.row === store.selected!.row &&
-                  m.from.col === store.selected!.col &&
-                  m.to.row === r &&
-                  m.to.col === c
-              )
+              (m) =>
+                m.from.row === store.selected!.row &&
+                m.from.col === store.selected!.col &&
+                m.to.row === r &&
+                m.to.col === c
+            )
             : undefined;
         if (triggerMove) {
           const badgeClass =
@@ -2269,16 +2269,15 @@ function renderActionMenu(state: GameState): string {
       <div class="action-menu" role="menu">
         <div class="action-menu-meta">联机${roomMeta} · ${connText} · 第 ${state.moveCount} 步 · 余暗子 ${pool.total}</div>
         <button type="button" class="action-menu-item" role="menuitem" data-action="flip-view">翻转棋盘</button>
-        ${
-          !isOver
-            ? `
+        ${!isOver
+        ? `
           <button type="button" class="action-menu-item" role="menuitem" data-action="online-draw" ${canOfferDraw ? '' : 'disabled'}>请求求和</button>
           <button type="button" class="action-menu-item" role="menuitem" data-action="online-resign" ${canResign ? '' : 'disabled'}>认输</button>
         `
-            : `
+        : `
           <button type="button" class="action-menu-item primary" role="menuitem" data-action="online-rematch" ${isConnected ? '' : 'disabled'}>再来一局</button>
         `
-        }
+      }
         <div class="action-menu-divider"></div>
         <button type="button" class="action-menu-item" role="menuitem" data-action="toggle-sound">${sound.enabled ? '音效：开' : '音效：关'}</button>
         <button type="button" class="action-menu-item" role="menuitem" data-action="export-log">导出对局日志</button>
@@ -2304,9 +2303,8 @@ function renderActionMenu(state: GameState): string {
           <button type="button" class="seg-btn ${store.mode === 'pvp' ? 'active' : ''}" data-action="mode-pvp">双人</button>
         </div>
       </div>
-      ${
-        store.mode === 'pve'
-          ? `
+      ${store.mode === 'pve'
+      ? `
         <div class="action-menu-row">
           <span class="action-menu-label">执棋</span>
           <div class="seg-group" role="group" aria-label="选择执红或执黑">
@@ -2323,8 +2321,8 @@ function renderActionMenu(state: GameState): string {
           </div>
         </div>
       `
-          : ''
-      }
+      : ''
+    }
       <button type="button" class="action-menu-item" role="menuitem" data-action="toggle-sound">${sound.enabled ? '音效：开' : '音效：关'}</button>
       <button type="button" class="action-menu-item" role="menuitem" data-action="export-log">导出对局日志</button>
       <div class="action-menu-divider"></div>
@@ -2417,17 +2415,17 @@ function getResultPresentation(state: GameState): {
     const humanWon = state.winner === store.humanSide;
     return humanWon
       ? {
-          headline: '你赢了',
-          sealChar: '胜',
-          sealClass: 'win',
-          badgeClass: 'over win',
-        }
+        headline: '你赢了',
+        sealChar: '胜',
+        sealClass: 'win',
+        badgeClass: 'over win',
+      }
       : {
-          headline: '你输了',
-          sealChar: '败',
-          sealClass: 'lose',
-          badgeClass: 'over lose',
-        };
+        headline: '你输了',
+        sealChar: '败',
+        sealClass: 'lose',
+        badgeClass: 'over lose',
+      };
   }
   return {
     headline: `${sideName(state.winner!)}胜`,
@@ -2547,7 +2545,7 @@ function renderOnlineModal(): string {
         default:
           return isResumeMode
             ? '创建房间号发给对方，或输入对方房间号即可续盘重连'
-            : '无需自建服务器：通过公共信令交换握手，输入 6 位房间号即可直连';
+            : '';
       }
     }
 
@@ -2572,7 +2570,7 @@ function renderOnlineModal(): string {
       default:
         return isResumeMode
           ? '请由一方点击「生成邀请口令」发给对方，另一方切换到「加入房间」应答即可续盘'
-          : '零外部依赖：双方通过微信/QQ 互发 1 次口令即可直连开打';
+          : '';
     }
   })();
 
@@ -2605,10 +2603,9 @@ function renderOnlineModal(): string {
 
       bodyHtml = `
         <div class="online-step-card">
-          ${
-            isResumeMode
-              ? `<p class="online-hint">续盘将保留你继续执<strong>${store.humanSide === 'red' ? '红方' : '黑方'}</strong>（第 ${store.state.moveCount} 步）。</p>`
-              : `
+          ${isResumeMode
+          ? `<p class="online-hint">续盘将保留你继续执<strong>${store.humanSide === 'red' ? '红方' : '黑方'}</strong>（第 ${store.state.moveCount} 步）。</p>`
+          : `
             <div class="online-side-row">
               <span class="online-field-label">房主执棋</span>
               <div class="seg-group" role="group" aria-label="选择房主执棋方">
@@ -2617,10 +2614,9 @@ function renderOnlineModal(): string {
               </div>
             </div>
           `
-          }
-          ${
-            hasActiveRoom
-              ? `
+        }
+          ${hasActiveRoom
+          ? `
             <div class="room-code-display">
               <span class="room-code-value">${escapeHtml(formatRoomCodeDisplay(o.roomCode))}</span>
               <span class="room-code-meta">${roomMetaText}</span>
@@ -2632,7 +2628,7 @@ function renderOnlineModal(): string {
               <button type="button" class="icon-btn subtle" data-action="online-reset-modal">取消</button>
             </div>
           `
-              : `
+          : `
             <div class="online-btn-row">
               <button type="button" class="icon-btn primary" data-action="online-create-room" ${o.busy ? 'disabled' : ''}>
                 ${isResumeMode ? '创建续盘房间号' : '创建房间号'}
@@ -2640,7 +2636,7 @@ function renderOnlineModal(): string {
             </div>
             <p class="online-hint">点击后将生成一个 6 位数字房间号，发给好友输入即可自动直连。</p>
           `
-          }
+        }
         </div>
       `;
     } else {
@@ -2683,10 +2679,9 @@ function renderOnlineModal(): string {
           <span class="online-step-num">1</span>
           <span class="online-step-title">${isResumeMode ? '生成续盘邀请口令' : '选择房主执棋并生成邀请口令'}</span>
         </div>
-        ${
-          isResumeMode
-            ? `<p class="online-hint">续盘将保留你继续执<strong>${store.humanSide === 'red' ? '红方' : '黑方'}</strong>（第 ${store.state.moveCount} 步）。</p>`
-            : `
+        ${isResumeMode
+        ? `<p class="online-hint">续盘将保留你继续执<strong>${store.humanSide === 'red' ? '红方' : '黑方'}</strong>（第 ${store.state.moveCount} 步）。</p>`
+        : `
           <div class="online-side-row">
             <span class="online-field-label">房主执棋</span>
             <div class="seg-group" role="group" aria-label="选择房主执棋方">
@@ -2695,16 +2690,15 @@ function renderOnlineModal(): string {
             </div>
           </div>
         `
-        }
+      }
         <div class="online-btn-row">
           <button type="button" class="icon-btn primary" data-action="online-create-offer" ${o.busy ? 'disabled' : ''}>
             ${o.busy && o.status === 'gathering' ? '正在生成口令…' : hasOffer ? '重新生成邀请口令' : '生成邀请口令'}
           </button>
           ${hasOffer ? `<button type="button" class="icon-btn subtle" data-action="online-reset-modal" ${o.busy ? 'disabled' : ''}>重置</button>` : ''}
         </div>
-        ${
-          o.generatedCode
-            ? `
+        ${o.generatedCode
+        ? `
           <textarea
             class="signal-textarea signal-readonly"
             readonly
@@ -2715,13 +2709,12 @@ function renderOnlineModal(): string {
             <button type="button" class="icon-btn" data-action="online-copy-code">复制邀请口令发给好友</button>
           </div>
         `
-            : ''
-        }
+        : ''
+      }
       </div>
 
-      ${
-        hasOffer
-          ? `
+      ${hasOffer
+        ? `
         <div class="online-step-card">
           <div class="online-step-head">
             <span class="online-step-num">2</span>
@@ -2741,7 +2734,7 @@ function renderOnlineModal(): string {
           </div>
         </div>
       `
-          : ''
+        : ''
       }
     `;
   } else {
@@ -2768,9 +2761,8 @@ function renderOnlineModal(): string {
         </div>
       </div>
 
-      ${
-        hasAnswer
-          ? `
+      ${hasAnswer
+        ? `
         <div class="online-step-card">
           <div class="online-step-head">
             <span class="online-step-num">2</span>
@@ -2788,7 +2780,7 @@ function renderOnlineModal(): string {
           </div>
         </div>
       `
-          : ''
+        : ''
       }
     `;
   }
@@ -2797,11 +2789,10 @@ function renderOnlineModal(): string {
     ? `
       <div class="online-error-box">
         <div>${escapeHtml(o.errorMessage)}</div>
-        ${
-          o.method === 'room'
-            ? `<button type="button" class="online-error-fallback-btn" data-action="online-method-manual">改用手动口令直连</button>`
-            : ''
-        }
+        ${o.method === 'room'
+      ? `<button type="button" class="online-error-fallback-btn" data-action="online-method-manual">改用手动口令直连</button>`
+      : ''
+    }
       </div>
     `
     : '';
@@ -2822,13 +2813,13 @@ function renderOnlineModal(): string {
         ${activeBanner}
         <div class="seg-group online-method-tabs" role="tablist" aria-label="联机方式">
           <button type="button" class="seg-btn ${o.method === 'room' ? 'active' : ''}" role="tab" aria-selected="${o.method === 'room'}" data-action="online-method-room">房间号联机（推荐）</button>
-          <button type="button" class="seg-btn ${o.method === 'manual' ? 'active' : ''}" role="tab" aria-selected="${o.method === 'manual'}" data-action="online-method-manual">手动口令直连（0 依赖）</button>
+          <button type="button" class="seg-btn ${o.method === 'manual' ? 'active' : ''}" role="tab" aria-selected="${o.method === 'manual'}" data-action="online-method-manual">手动口令直连</button>
         </div>
         <div class="seg-group online-tabs" role="tablist" aria-label="联机身份">
-          <button type="button" class="seg-btn ${o.tab === 'host' ? 'active' : ''}" role="tab" aria-selected="${o.tab === 'host'}" data-action="online-tab-host">${isResumeMode ? (o.method === 'room' ? '创建续盘房间' : '发起重连（生成口令）') : '创建房间（房主）'}</button>
-          <button type="button" class="seg-btn ${o.tab === 'guest' ? 'active' : ''}" role="tab" aria-selected="${o.tab === 'guest'}" data-action="online-tab-guest">${isResumeMode ? (o.method === 'room' ? '加入续盘房间' : '响应重连（粘贴口令）') : '加入房间（好友）'}</button>
+          <button type="button" class="seg-btn ${o.tab === 'host' ? 'active' : ''}" role="tab" aria-selected="${o.tab === 'host'}" data-action="online-tab-host">${isResumeMode ? (o.method === 'room' ? '创建续盘房间' : '发起重连（生成口令）') : '创建房间'}</button>
+          <button type="button" class="seg-btn ${o.tab === 'guest' ? 'active' : ''}" role="tab" aria-selected="${o.tab === 'guest'}" data-action="online-tab-guest">${isResumeMode ? (o.method === 'room' ? '加入续盘房间' : '响应重连（粘贴口令）') : '加入房间'}</button>
         </div>
-        <div class="online-status-line">${statusText}</div>
+        ${statusText ? `<div class="online-status-line">${statusText}</div>` : ''}
         ${errorBoxHtml}
         ${bodyHtml}
       </div>
@@ -3087,11 +3078,10 @@ function renderOnlineBanner(): string {
       <div class="online-banner tone-warn" role="status" aria-live="polite">
         <span class="online-banner-text">${text}</span>
         <div class="online-banner-actions">
-          ${
-            canResume
-              ? `<button type="button" class="online-banner-btn accept" data-action="online-reconnect">续盘重连</button>`
-              : `<button type="button" class="online-banner-btn" data-action="enter-online">重新联机</button>`
-          }
+          ${canResume
+        ? `<button type="button" class="online-banner-btn accept" data-action="online-reconnect">续盘重连</button>`
+        : `<button type="button" class="online-banner-btn" data-action="enter-online">重新联机</button>`
+      }
         </div>
       </div>
     `;
