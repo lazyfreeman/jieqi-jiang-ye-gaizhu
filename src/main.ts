@@ -66,6 +66,30 @@ interface InspectedThreat {
   attackers: Piece[];
 }
 
+type ConfirmDialogState =
+  | {
+      kind: 'resign';
+      resigningSide: Side;
+      title: string;
+      message: string;
+      confirmLabel: string;
+      confirmTone: 'danger';
+    }
+  | {
+      kind: 'online_draw';
+      title: string;
+      message: string;
+      confirmLabel: string;
+      confirmTone: 'primary';
+    }
+  | {
+      kind: 'online_undo';
+      title: string;
+      message: string;
+      confirmLabel: string;
+      confirmTone: 'primary';
+    };
+
 type OnlineConnectMethod = 'room' | 'manual';
 
 type OnlinePendingRequest = 'undo' | 'draw' | 'rematch';
@@ -123,6 +147,8 @@ interface AppStore {
   lastFlippedCoord: Coord | null;
   animateLastMove: boolean;
   ruleWarning: RuleWarning | null;
+  pvpDrawOfferBy: Side | null;
+  confirmDialog: ConfirmDialogState | null;
   online: OnlineStoreState;
 }
 
@@ -153,6 +179,8 @@ const store: AppStore = {
   lastFlippedCoord: null,
   animateLastMove: false,
   ruleWarning: null,
+  pvpDrawOfferBy: null,
+  confirmDialog: null,
   online: {
     method: 'room',
     tab: 'host',
@@ -212,7 +240,7 @@ function clearVictoryModalTimer(): void {
   }
 }
 
-function scheduleVictoryModal(): void {
+function scheduleVictoryModal(delayMs = VICTORY_MODAL_DELAY_MS): void {
   clearVictoryModalTimer();
   victoryModalTimer = window.setTimeout(() => {
     victoryModalTimer = null;
@@ -224,7 +252,7 @@ function scheduleVictoryModal(): void {
       store.showVictoryModal = true;
       render();
     }
-  }, VICTORY_MODAL_DELAY_MS);
+  }, delayMs);
 }
 
 function clearToast(): void {
@@ -403,6 +431,8 @@ function resetGame(): void {
   store.lastSpawnedPalaceSide = null;
   store.lastFlippedCoord = null;
   store.ruleWarning = null;
+  store.pvpDrawOfferBy = null;
+  store.confirmDialog = null;
   render();
   maybeTriggerAi();
 }
@@ -428,6 +458,8 @@ function startOnlineMatch(seed: number, hostSide: Side, matchId: number, started
   store.lastFlippedCoord = null;
   store.animateLastMove = false;
   store.ruleWarning = null;
+  store.pvpDrawOfferBy = null;
+  store.confirmDialog = null;
   store.online.hostSide = hostSide;
   store.online.seed = seed;
   store.online.matchId = matchId;
@@ -474,6 +506,8 @@ function resumeOnlineMatchFromSnapshot(
   store.lastSpawnedPalaceSide = null;
   store.lastFlippedCoord = null;
   store.animateLastMove = false;
+  store.pvpDrawOfferBy = null;
+  store.confirmDialog = null;
   store.online.hostSide = msg.hostSide;
   store.online.seed = msg.seed;
   store.online.matchId = msg.matchId;
@@ -518,9 +552,13 @@ function rollbackToPly(targetPly: number): void {
   clearSelection();
   store.ruleWarning = getRuleWarning(store.state);
   store.showVictoryModal = false;
+  store.pvpDrawOfferBy = null;
+  store.confirmDialog = null;
   store.lastSpawnedPalaceSide = null;
   store.lastFlippedCoord = null;
   store.animateLastMove = false;
+  store.pvpDrawOfferBy = null;
+  store.confirmDialog = null;
   store.online.pendingOutgoing = null;
   store.online.pendingIncoming = null;
   sound.playSelect();
@@ -528,29 +566,37 @@ function rollbackToPly(targetPly: number): void {
 }
 
 function applyResignState(resigningSide: Side): void {
+  clearAiTimer();
   clearVictoryModalTimer();
+  cancelActiveMoveAnimation(false);
   const next = createResignState(store.state, resigningSide);
   store.state = next;
   store.ruleWarning = null;
   clearSelection();
   store.showMenu = false;
+  store.confirmDialog = null;
+  store.pvpDrawOfferBy = null;
   store.online.pendingOutgoing = null;
   store.online.pendingIncoming = null;
-  scheduleVictoryModal();
+  scheduleVictoryModal(450);
   playMoveFeedback(next);
   render();
 }
 
 function applyAgreedDrawState(): void {
+  clearAiTimer();
   clearVictoryModalTimer();
+  cancelActiveMoveAnimation(false);
   const next = createAgreedDrawState(store.state);
   store.state = next;
   store.ruleWarning = null;
   clearSelection();
   store.showMenu = false;
+  store.confirmDialog = null;
+  store.pvpDrawOfferBy = null;
   store.online.pendingOutgoing = null;
   store.online.pendingIncoming = null;
-  scheduleVictoryModal();
+  scheduleVictoryModal(450);
   playMoveFeedback(next);
   render();
 }
@@ -1057,12 +1103,155 @@ function handleOnlineDrawRequest(): void {
   showToast('已向对方发出求和请求');
 }
 
-function handleOnlineResign(): void {
-  if (store.mode !== 'online' || !onlineSession || store.online.status !== 'connected') return;
-  if (store.state.winner || store.state.draw) return;
-  if (!window.confirm('确定向对方认输吗？')) return;
-  onlineSession.send({ type: 'resign', matchId: store.online.matchId });
-  applyResignState(store.humanSide);
+function canOfferDraw(): boolean {
+  if (store.state.winner || store.state.draw) return false;
+  if (store.mode === 'online') {
+    return (
+      store.online.status === 'connected' &&
+      !store.online.pendingOutgoing &&
+      !store.online.pendingIncoming
+    );
+  }
+  if (store.mode === 'pvp') {
+    return store.pvpDrawOfferBy === null;
+  }
+  return false;
+}
+
+function canResign(): boolean {
+  if (store.state.winner || store.state.draw) return false;
+  if (store.mode === 'online') {
+    return store.online.status === 'connected';
+  }
+  return store.mode === 'pvp';
+}
+
+function handleOfferDraw(): void {
+  if (!canOfferDraw()) return;
+  store.showMenu = false;
+
+  if (store.mode === 'online') {
+    store.confirmDialog = {
+      kind: 'online_draw',
+      title: '确认提和',
+      message: '确定向对方发送和棋请求吗？',
+      confirmLabel: '确认提和',
+      confirmTone: 'primary',
+    };
+    sound.playSelect();
+    render();
+    return;
+  }
+
+  if (store.mode === 'pvp') {
+    store.pvpDrawOfferBy = store.state.turn;
+    sound.playSelect();
+    render();
+    showToast(`${sideName(store.state.turn)}提议和棋，请${sideName(oppositeSide(store.state.turn))}确认`);
+  }
+}
+
+function handlePvpDrawRespond(accepted: boolean): void {
+  if (store.mode !== 'pvp' || !store.pvpDrawOfferBy) return;
+  const proposer = store.pvpDrawOfferBy;
+  store.pvpDrawOfferBy = null;
+  if (accepted) {
+    applyAgreedDrawState();
+    showToast('双方同意和棋');
+    return;
+  }
+  sound.playSelect();
+  render();
+  showToast(`${sideName(oppositeSide(proposer))}拒绝了和棋`);
+}
+
+function handleRequestResign(): void {
+  if (!canResign()) return;
+  store.showMenu = false;
+  const resigningSide = store.mode === 'pvp' ? store.state.turn : store.humanSide;
+  const message =
+    store.mode === 'online'
+      ? '确定向对方认输并结束本局吗？'
+      : `确定由当前行棋方（${sideName(resigningSide)}）认输并结束本局吗？`;
+
+  store.confirmDialog = {
+    kind: 'resign',
+    resigningSide,
+    title: '确认认输',
+    message,
+    confirmLabel: '确认认输',
+    confirmTone: 'danger',
+  };
+  sound.playSelect();
+  render();
+}
+
+function sendOnlineUndoRequest(): void {
+  if (store.mode !== 'online' || !onlineSession || store.online.status !== 'connected') {
+    render();
+    showToast('连接已断开，无法发送悔棋请求');
+    return;
+  }
+  const targetPly = computeUndoTargetPly(store.state, store.humanSide, store.undoStack.length);
+  if (targetPly === null || !canUndo()) {
+    render();
+    showToast('当前无法发起悔棋');
+    return;
+  }
+  const sent = onlineSession.send({
+    type: 'undo_request',
+    matchId: store.online.matchId,
+    targetPly,
+  });
+  if (!sent) {
+    render();
+    showToast('发送悔棋请求失败，连接可能已断开');
+    return;
+  }
+  store.online.pendingOutgoing = 'undo';
+  sound.playSelect();
+  render();
+  showToast('已发送悔棋请求，等待对方同意');
+}
+
+function handleConfirmDialogAccept(): void {
+  const dialog = store.confirmDialog;
+  if (!dialog) return;
+  store.confirmDialog = null;
+
+  if (store.state.winner || store.state.draw) {
+    render();
+    return;
+  }
+
+  if (dialog.kind === 'online_draw') {
+    if (store.mode !== 'online' || !onlineSession || store.online.status !== 'connected') {
+      render();
+      showToast('连接已断开，无法发送求和请求');
+      return;
+    }
+    handleOnlineDrawRequest();
+    return;
+  }
+
+  if (dialog.kind === 'online_undo') {
+    sendOnlineUndoRequest();
+    return;
+  }
+
+  if (dialog.kind === 'resign') {
+    if (store.mode === 'online') {
+      if (!onlineSession || store.online.status !== 'connected') {
+        render();
+        showToast('连接已断开，无法发送认输');
+        return;
+      }
+      onlineSession.send({ type: 'resign', matchId: store.online.matchId });
+      applyResignState(store.humanSide);
+      return;
+    }
+    applyResignState(dialog.resigningSide);
+  }
 }
 
 function handleOnlineRematchRequest(): void {
@@ -1178,6 +1367,8 @@ function startMode(mode: GameMode): void {
     store.flippedView = false;
   }
   store.showMenu = false;
+  store.pvpDrawOfferBy = null;
+  store.confirmDialog = null;
   sound.playSelect();
   resetGame();
 }
@@ -1200,6 +1391,8 @@ function goHome(): void {
   clearSelection();
   store.showMenu = false;
   store.showVictoryModal = false;
+  store.pvpDrawOfferBy = null;
+  store.confirmDialog = null;
   store.view = 'home';
   sound.playSelect();
   render();
@@ -1419,6 +1612,8 @@ function executeMove(from: Coord, to: Coord, source: 'local' | 'remote' = 'local
   store.state = next;
   store.ruleWarning = getRuleWarning(next);
   clearSelection();
+  store.pvpDrawOfferBy = null;
+  store.confirmDialog = null;
   store.lastSpawnedPalaceSide = next.lastMove?.spawnedPalaceFor ?? null;
   store.lastFlippedCoord = next.lastMove?.wasDark ? { ...to } : null;
   store.animateLastMove = true;
@@ -1535,21 +1730,15 @@ function canUndo(): boolean {
 function handleUndo(): void {
   if (!canUndo()) return;
   if (store.mode === 'online') {
-    const targetPly = computeUndoTargetPly(store.state, store.humanSide, store.undoStack.length);
-    if (targetPly === null || !onlineSession) return;
-    const sent = onlineSession.send({
-      type: 'undo_request',
-      matchId: store.online.matchId,
-      targetPly,
-    });
-    if (!sent) {
-      showToast('发送悔棋请求失败，连接可能已断开');
-      return;
-    }
-    store.online.pendingOutgoing = 'undo';
+    store.confirmDialog = {
+      kind: 'online_undo',
+      title: '确认悔棋',
+      message: '确定向对方发送悔棋请求吗？',
+      confirmLabel: '确认悔棋',
+      confirmTone: 'primary',
+    };
     sound.playSelect();
     render();
-    showToast('已发送悔棋请求，等待对方同意');
     return;
   }
 
@@ -1571,6 +1760,8 @@ function handleUndo(): void {
   clearSelection();
   store.ruleWarning = getRuleWarning(store.state);
   store.showVictoryModal = false;
+  store.pvpDrawOfferBy = null;
+  store.confirmDialog = null;
   store.lastSpawnedPalaceSide = null;
   store.lastFlippedCoord = null;
   sound.playSelect();
@@ -2198,17 +2389,40 @@ function renderCaptureStrip(position: 'top' | 'bottom', state: GameState): strin
     })
     .join('');
 
-  const undoBtnHtml =
+  const stripActionsHtml =
     position === 'bottom'
       ? `
-      <button
-        type="button"
-        class="undo-btn"
-        data-action="undo"
-        ${!canUndo() ? 'disabled' : ''}
-        aria-label="悔棋"
-        title="悔棋 (Ctrl+Z)"
-      >悔棋</button>
+      <div class="strip-actions">
+        <button
+          type="button"
+          class="undo-btn strip-action-btn"
+          data-action="undo"
+          ${!canUndo() ? 'disabled' : ''}
+          aria-label="悔棋"
+          title="悔棋 (Ctrl+Z)"
+        >悔棋</button>
+        ${store.mode !== 'pve'
+          ? `
+          <button
+            type="button"
+            class="undo-btn strip-action-btn"
+            data-action="offer-draw"
+            ${!canOfferDraw() ? 'disabled' : ''}
+            aria-label="提和"
+            title="提议和棋"
+          >提和</button>
+          <button
+            type="button"
+            class="undo-btn strip-action-btn danger"
+            data-action="request-resign"
+            ${!canResign() ? 'disabled' : ''}
+            aria-label="认输"
+            title="认输"
+          >认输</button>
+        `
+          : ''
+        }
+      </div>
     `
       : '';
 
@@ -2220,7 +2434,7 @@ function renderCaptureStrip(position: 'top' | 'bottom', state: GameState): strin
         ${peerConnDotHtml}
       </span>
       <div class="capture-pieces" aria-label="${sideName(side)}已吃棋子">${iconsHtml}</div>
-      ${undoBtnHtml}
+      ${stripActionsHtml}
     </div>
   `;
 }
@@ -2260,23 +2474,15 @@ function renderActionMenu(state: GameState): string {
       store.online.method === 'room' && store.online.roomCode
         ? ` · 房间 ${store.online.roomCode}`
         : '';
-    const canOfferDraw =
-      isConnected && !isOver && !store.online.pendingOutgoing && !store.online.pendingIncoming;
-    const canResign = isConnected && !isOver;
 
     return `
       <div class="menu-backdrop" data-action="close-menu"></div>
       <div class="action-menu" role="menu">
         <div class="action-menu-meta">联机${roomMeta} · ${connText} · 第 ${state.moveCount} 步 · 余暗子 ${pool.total}</div>
         <button type="button" class="action-menu-item" role="menuitem" data-action="flip-view">翻转棋盘</button>
-        ${!isOver
-        ? `
-          <button type="button" class="action-menu-item" role="menuitem" data-action="online-draw" ${canOfferDraw ? '' : 'disabled'}>请求求和</button>
-          <button type="button" class="action-menu-item" role="menuitem" data-action="online-resign" ${canResign ? '' : 'disabled'}>认输</button>
-        `
-        : `
-          <button type="button" class="action-menu-item primary" role="menuitem" data-action="online-rematch" ${isConnected ? '' : 'disabled'}>再来一局</button>
-        `
+        ${isOver
+        ? `<button type="button" class="action-menu-item primary" role="menuitem" data-action="online-rematch" ${isConnected ? '' : 'disabled'}>再来一局</button>`
+        : ''
       }
         <div class="action-menu-divider"></div>
         <button type="button" class="action-menu-item" role="menuitem" data-action="toggle-sound">${sound.enabled ? '音效：开' : '音效：关'}</button>
@@ -3018,6 +3224,40 @@ function renderRuleWarningBanner(state: GameState, warning: RuleWarning | null):
   `;
 }
 
+function renderPvpDrawBanner(): string {
+  if (store.mode !== 'pvp' || !store.pvpDrawOfferBy || store.state.winner || store.state.draw) {
+    return '';
+  }
+  const proposer = store.pvpDrawOfferBy;
+  const responder = oppositeSide(proposer);
+  return `
+    <div class="online-banner tone-request" role="status" aria-live="polite">
+      <span class="online-banner-text">${sideName(proposer)}提议和棋，请${sideName(responder)}确认</span>
+      <div class="online-banner-actions">
+        <button type="button" class="online-banner-btn accept" data-action="pvp-draw-accept">同意和棋</button>
+        <button type="button" class="online-banner-btn reject" data-action="pvp-draw-reject">拒绝</button>
+      </div>
+    </div>
+  `;
+}
+
+function renderConfirmModal(): string {
+  const dialog = store.confirmDialog;
+  if (!dialog) return '';
+  return `
+    <div class="modal-backdrop" data-action="confirm-cancel">
+      <div class="modal-box confirm-modal" data-stop-prop="true" role="dialog" aria-modal="true" aria-labelledby="confirm-modal-title">
+        <h2 id="confirm-modal-title">${escapeHtml(dialog.title)}</h2>
+        <p class="confirm-modal-desc">${escapeHtml(dialog.message)}</p>
+        <div class="modal-actions">
+          <button type="button" class="icon-btn" data-action="confirm-cancel">取消</button>
+          <button type="button" class="icon-btn ${dialog.confirmTone}" data-action="confirm-accept">${escapeHtml(dialog.confirmLabel)}</button>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
 function renderOnlineBanner(): string {
   if (store.mode !== 'online') return '';
   const o = store.online;
@@ -3099,8 +3339,9 @@ function renderGameView(state: GameState): string {
   const result = isOver ? getResultPresentation(state) : null;
   const activeWarning = isOver ? null : store.ruleWarning;
   const onlineBannerHtml = renderOnlineBanner();
+  const pvpDrawBannerHtml = renderPvpDrawBanner();
   const warningBannerHtml = renderRuleWarningBanner(state, activeWarning);
-  const hasTopBanner = Boolean(onlineBannerHtml || warningBannerHtml);
+  const hasTopBanner = Boolean(onlineBannerHtml || pvpDrawBannerHtml || warningBannerHtml);
 
   const turnText = result
     ? `${result.headline} · 结算`
@@ -3165,6 +3406,7 @@ function renderGameView(state: GameState): string {
         </header>
 
         ${onlineBannerHtml}
+        ${pvpDrawBannerHtml}
         ${warningBannerHtml}
 
         ${renderCaptureStrip('top', state)}
@@ -3207,6 +3449,7 @@ function render(): void {
     ${renderOnlineModal()}
     ${renderRulesModal()}
     ${renderVictoryModal(state)}
+    ${renderConfirmModal()}
     ${toastHtml}
   `;
 
@@ -3263,7 +3506,7 @@ document.addEventListener('click', (ev) => {
   // 点击弹窗内部不关闭遮罩
   const action = actionEl.dataset.action;
   if (
-    (action === 'close-rules' || action === 'close-victory') &&
+    (action === 'close-rules' || action === 'close-victory' || action === 'confirm-cancel') &&
     target.closest('[data-stop-prop="true"]') &&
     actionEl.classList.contains('modal-backdrop')
   ) {
@@ -3418,11 +3661,25 @@ document.addEventListener('click', (ev) => {
       sound.playSelect();
       render();
       break;
-    case 'online-draw':
-      handleOnlineDrawRequest();
+    case 'offer-draw':
+      handleOfferDraw();
       break;
-    case 'online-resign':
-      handleOnlineResign();
+    case 'request-resign':
+      handleRequestResign();
+      break;
+    case 'confirm-accept':
+      handleConfirmDialogAccept();
+      break;
+    case 'confirm-cancel':
+      store.confirmDialog = null;
+      sound.playSelect();
+      render();
+      break;
+    case 'pvp-draw-accept':
+      handlePvpDrawRespond(true);
+      break;
+    case 'pvp-draw-reject':
+      handlePvpDrawRespond(false);
       break;
     case 'online-rematch':
       handleOnlineRematchRequest();
@@ -3575,7 +3832,10 @@ document.addEventListener('keydown', (ev) => {
   );
 
   if (ev.key === 'Escape') {
-    if (store.showOnlineModal) {
+    if (store.confirmDialog) {
+      store.confirmDialog = null;
+      render();
+    } else if (store.showOnlineModal) {
       store.showOnlineModal = false;
       render();
     } else if (store.showRulesModal) {
@@ -3610,6 +3870,7 @@ document.addEventListener('keydown', (ev) => {
   if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'z') {
     if (
       store.view === 'game' &&
+      !store.confirmDialog &&
       !store.showOnlineModal &&
       !store.showRulesModal &&
       !store.showVictoryModal &&

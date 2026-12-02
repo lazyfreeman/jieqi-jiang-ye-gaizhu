@@ -157,6 +157,17 @@ body {
   color: var(--ink-main);
 }
 
+.icon-btn.danger {
+  background: linear-gradient(135deg, #c6362c, var(--red-ink));
+  border-color: var(--red-soft-border);
+  color: #fffaf8;
+  box-shadow: 0 3px 10px rgba(181, 43, 34, 0.24);
+}
+
+.icon-btn.danger:hover:not(:disabled) {
+  background: linear-gradient(135deg, #d13d32, #9f221a);
+}
+
 .icon-btn:disabled {
   opacity: 0.42;
   cursor: not-allowed;
@@ -286,6 +297,26 @@ body {
   opacity: 0.36;
   cursor: not-allowed;
   box-shadow: none;
+}
+
+.strip-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: clamp(4px, 0.9cqi, 8px);
+  flex-shrink: 0;
+}
+
+.strip-action-btn {
+  padding: 0 clamp(7px, 1.5cqi, 14px);
+}
+
+.strip-action-btn.danger {
+  color: var(--red-ink);
+}
+
+.strip-action-btn.danger:hover:not(:disabled) {
+  background: var(--red-soft-bg);
+  border-color: var(--red-soft-border);
 }
 
 .turn-badge {
@@ -1677,6 +1708,17 @@ body {
   justify-content: flex-end;
   gap: 8px;
   margin-top: 18px;
+}
+
+.confirm-modal {
+  max-width: 360px;
+}
+
+.confirm-modal-desc {
+  margin: 0;
+  font-size: 14px;
+  line-height: 1.6;
+  color: var(--ink-secondary);
 }
 
 /* 动画 */
