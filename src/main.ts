@@ -3017,6 +3017,9 @@ function renderOnlineModal(): string {
           <button type="button" class="icon-btn subtle online-close-btn" data-action="close-online">关闭</button>
         </div>
         ${activeBanner}
+        <div class="online-network-tip" role="note">
+          <strong>提示：</strong>如果您不了解WebRTC联机的原理，请您和好友都使用流量
+        </div>
         <div class="seg-group online-method-tabs" role="tablist" aria-label="联机方式">
           <button type="button" class="seg-btn ${o.method === 'room' ? 'active' : ''}" role="tab" aria-selected="${o.method === 'room'}" data-action="online-method-room">房间号联机（推荐）</button>
           <button type="button" class="seg-btn ${o.method === 'manual' ? 'active' : ''}" role="tab" aria-selected="${o.method === 'manual'}" data-action="online-method-manual">手动口令直连</button>

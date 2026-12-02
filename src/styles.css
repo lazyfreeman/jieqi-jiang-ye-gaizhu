@@ -2018,6 +2018,16 @@ body {
   border: 1px solid var(--border-warm);
 }
 
+.online-network-tip {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--amber-deep);
+  background: rgba(253, 243, 220, 0.9);
+  border: 1px solid rgba(201, 145, 75, 0.45);
+  border-radius: 10px;
+  padding: 8px 10px;
+}
+
 .online-error-box {
   font-size: 12px;
   line-height: 1.5;
