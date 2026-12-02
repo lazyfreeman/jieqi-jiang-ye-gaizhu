@@ -3092,7 +3092,7 @@ function renderHomeView(): string {
               <button type="button" class="seg-btn ${store.difficulty === 'hard' ? 'active' : ''}" data-action="diff-hard">高手</button>
             </div>
           </div>
-          <div class="mode-cta primary">开始对局</div>
+          <div class="mode-cta">开始对局</div>
         </div>
 
         <div class="mode-card mode-pvp" role="button" tabindex="0" data-action="enter-pvp">

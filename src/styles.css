@@ -1522,17 +1522,15 @@ body {
   text-align: center;
   font-size: 13px;
   font-weight: 700;
-  background: var(--surface-soft);
-  border: 1px solid var(--border-warm-strong);
-  color: var(--ink-main);
-  transition: background 0.15s ease;
-}
-
-.mode-cta.primary {
   background: linear-gradient(135deg, var(--amber-mid), var(--amber-deep));
-  border-color: var(--amber-border);
+  border: 1px solid var(--amber-border);
   color: #fffaf2;
   box-shadow: 0 3px 10px rgba(138, 80, 25, 0.22);
+  transition: background 0.15s ease, box-shadow 0.15s ease;
+}
+
+.mode-card:hover .mode-cta {
+  background: linear-gradient(135deg, #b3712c, #95571c);
 }
 
 .home-footer {
