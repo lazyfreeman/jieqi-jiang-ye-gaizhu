@@ -186,7 +186,7 @@ describe('buildCapturedDisplayItems', () => {
         darkSlotSide: null,
         count: 1,
         isJustCaptured: false,
-        isLastCaptured: false,
+        isLastCaptured: true,
       },
     ]);
 
@@ -256,7 +256,7 @@ describe('buildCapturedDisplayItems', () => {
     ]);
   });
 
-  it('keeps isLastCaptured highlighted when animateLastMove is false and clears it on a non-capture move', () => {
+  it('keeps isLastCaptured highlighted across quiet moves while only animating the actual capture move', () => {
     const captureState = makeStateWithCaptures([
       makeMoveRecord(1, 'red', { id: 61, owner: 'black', type: 'horse', wasDark: false }),
     ]);
@@ -282,6 +282,7 @@ describe('buildCapturedDisplayItems', () => {
     const quietNextMoveState = makeStateWithCaptures([
       makeMoveRecord(1, 'red', { id: 61, owner: 'black', type: 'horse', wasDark: false }),
       makeMoveRecord(2, 'black', null),
+      makeMoveRecord(3, 'red', null),
     ]);
     const afterQuietMove = buildCapturedDisplayItems(quietNextMoveState, {
       capturerSide: 'red',
@@ -289,11 +290,11 @@ describe('buildCapturedDisplayItems', () => {
       viewerSide: 'red',
       animateLastMove: true,
     });
-    expect(afterQuietMove[0].isLastCaptured).toBe(false);
+    expect(afterQuietMove[0].isLastCaptured).toBe(true);
     expect(afterQuietMove[0].isJustCaptured).toBe(false);
   });
 
-  it('moves isLastCaptured highlight exclusively to the newest captured piece', () => {
+  it('highlights each side own last captured piece independently and updates only that side on a new capture', () => {
     const state = makeStateWithCaptures([
       makeMoveRecord(1, 'red', { id: 71, owner: 'black', type: 'chariot', wasDark: false }),
       makeMoveRecord(2, 'black', { id: 72, owner: 'red', type: 'cannon', wasDark: false }),
@@ -303,17 +304,44 @@ describe('buildCapturedDisplayItems', () => {
       capturerSide: 'red',
       mode: 'pvp',
       viewerSide: 'red',
-      animateLastMove: false,
+      animateLastMove: true,
     });
     const blackItems = buildCapturedDisplayItems(state, {
       capturerSide: 'black',
       mode: 'pvp',
       viewerSide: 'red',
-      animateLastMove: false,
+      animateLastMove: true,
     });
 
-    expect(redItems[0].isLastCaptured).toBe(false);
+    expect(redItems[0].isLastCaptured).toBe(true);
+    expect(redItems[0].isJustCaptured).toBe(false);
     expect(blackItems[0].isLastCaptured).toBe(true);
+    expect(blackItems[0].isJustCaptured).toBe(true);
+
+    const nextCaptureState = makeStateWithCaptures([
+      ...state.history,
+      makeMoveRecord(3, 'red', { id: 73, owner: 'black', type: 'horse', wasDark: false }),
+    ]);
+
+    const updatedRedItems = buildCapturedDisplayItems(nextCaptureState, {
+      capturerSide: 'red',
+      mode: 'pvp',
+      viewerSide: 'red',
+      animateLastMove: true,
+    });
+    const updatedBlackItems = buildCapturedDisplayItems(nextCaptureState, {
+      capturerSide: 'black',
+      mode: 'pvp',
+      viewerSide: 'red',
+      animateLastMove: true,
+    });
+
+    expect(updatedRedItems.find((item) => item.type === 'chariot')?.isLastCaptured).toBe(false);
+    expect(updatedRedItems.find((item) => item.type === 'chariot')?.isJustCaptured).toBe(false);
+    expect(updatedRedItems.find((item) => item.type === 'horse')?.isLastCaptured).toBe(true);
+    expect(updatedRedItems.find((item) => item.type === 'horse')?.isJustCaptured).toBe(true);
+    expect(updatedBlackItems[0].isLastCaptured).toBe(true);
+    expect(updatedBlackItems[0].isJustCaptured).toBe(false);
   });
 
   it('highlights opponent hidden_dark item without leaking identity when opponent last move captured a dark piece', () => {

@@ -1,5 +1,12 @@
 import './styles.css';
 import { chooseAiMove } from './engine/ai';
+import {
+  coordKey,
+  evaluatePieceMoveRisks,
+  getThreatenedOwnPieces,
+  type MoveCaptureRisk,
+  type ThreatenedPieceInfo,
+} from './engine/captureHint';
 import { buildGameLogFilename, buildGameLogText } from './engine/gameLog';
 import {
   applyMove,
@@ -136,7 +143,9 @@ interface AppStore {
   selected: Coord | null;
   legalTargets: Coord[];
   blockedTargets: Coord[];
+  targetRisks: Map<string, MoveCaptureRisk>;
   inspectedThreat: InspectedThreat | null;
+  captureHintEnabled: boolean;
   aiThinking: boolean;
   showMenu: boolean;
   showRulesModal: boolean;
@@ -150,6 +159,26 @@ interface AppStore {
   pvpDrawOfferBy: Side | null;
   confirmDialog: ConfirmDialogState | null;
   online: OnlineStoreState;
+}
+
+const CAPTURE_HINT_STORAGE_KEY = 'jieqi_capture_hint';
+
+function loadCaptureHintEnabled(): boolean {
+  try {
+    const raw = window.localStorage.getItem(CAPTURE_HINT_STORAGE_KEY);
+    if (raw === '0' || raw === 'false') return false;
+    return true;
+  } catch {
+    return true;
+  }
+}
+
+function saveCaptureHintEnabled(enabled: boolean): void {
+  try {
+    window.localStorage.setItem(CAPTURE_HINT_STORAGE_KEY, enabled ? '1' : '0');
+  } catch {
+    // 忽略隐私模式等存储异常
+  }
 }
 
 const initialGameState = createInitialState();
@@ -168,7 +197,9 @@ const store: AppStore = {
   selected: null,
   legalTargets: [],
   blockedTargets: [],
+  targetRisks: new Map(),
   inspectedThreat: null,
+  captureHintEnabled: loadCaptureHintEnabled(),
   aiThinking: false,
   showMenu: false,
   showRulesModal: false,
@@ -286,7 +317,21 @@ function clearSelection(): void {
   store.selected = null;
   store.legalTargets = [];
   store.blockedTargets = [];
+  store.targetRisks = new Map();
   store.inspectedThreat = null;
+}
+
+function refreshSelectionTargetRisks(): void {
+  if (!store.captureHintEnabled || !store.selected) {
+    store.targetRisks = new Map();
+    return;
+  }
+  const piece = store.state.board[store.selected.row][store.selected.col];
+  if (!piece) {
+    store.targetRisks = new Map();
+    return;
+  }
+  store.targetRisks = evaluatePieceMoveRisks(store.state, piece, store.legalTargets);
 }
 
 function escapeHtml(text: string): string {
@@ -1810,6 +1855,7 @@ function handleCellClick(row: number, col: number): void {
       store.legalTargets = legal;
       store.blockedTargets = blocked;
       store.inspectedThreat = null;
+      refreshSelectionTargetRisks();
       sound.playSelect();
     }
     render();
@@ -1929,10 +1975,13 @@ function renderCornerMark(row: number, col: number): string {
 interface ActiveThreatVisual {
   kingPos: Coord;
   attackers: Piece[];
-  mode: 'inspect' | 'check';
+  mode: 'inspect' | 'check' | 'capture';
 }
 
-function getActiveThreatVisual(state: GameState): ActiveThreatVisual | null {
+function getActiveThreatVisual(
+  state: GameState,
+  threatenedPieces: ThreatenedPieceInfo[]
+): ActiveThreatVisual | null {
   if (state.winner || state.draw) return null;
   if (store.inspectedThreat) {
     return {
@@ -1953,14 +2002,36 @@ function getActiveThreatVisual(state: GameState): ActiveThreatVisual | null {
       };
     }
   }
+  if (store.captureHintEnabled && store.selected && isHumanTurn() && !store.aiThinking) {
+    const hit = threatenedPieces.find(
+      (t) => t.coord.row === store.selected!.row && t.coord.col === store.selected!.col
+    );
+    if (hit && hit.attackers.length > 0) {
+      return {
+        kingPos: hit.coord,
+        attackers: hit.attackers,
+        mode: 'capture',
+      };
+    }
+  }
   return null;
 }
 
 function renderThreatArrowsSvg(visual: ActiveThreatVisual): string {
   const tx = 50 + toDisplayCol(visual.kingPos.col) * 100;
   const ty = 50 + toDisplayRow(visual.kingPos.row) * 100;
-  const color = visual.mode === 'inspect' ? '#c2410c' : '#c62828';
-  const markerId = visual.mode === 'inspect' ? 'threat-arrow-inspect' : 'threat-arrow-check';
+  const color =
+    visual.mode === 'inspect'
+      ? '#c2410c'
+      : visual.mode === 'capture'
+        ? '#d97706'
+        : '#c62828';
+  const markerId =
+    visual.mode === 'inspect'
+      ? 'threat-arrow-inspect'
+      : visual.mode === 'capture'
+        ? 'threat-arrow-capture'
+        : 'threat-arrow-check';
 
   const defs = `
     <defs>
@@ -2154,7 +2225,8 @@ function buildThreatOverlaySvg(threatVisual: ActiveThreatVisual | null): string 
 function renderPieceHtml(
   piece: Piece,
   state: GameState,
-  threatVisual: ActiveThreatVisual | null
+  threatVisual: ActiveThreatVisual | null,
+  isAtRisk: boolean
 ): string {
   const isAnimTarget = Boolean(
     activeMoveAnim &&
@@ -2204,6 +2276,7 @@ function renderPieceHtml(
     justFlipped ? 'just-flipped' : '',
     justMoved ? 'just-moved' : '',
     inCheck ? 'in-check' : '',
+    isAtRisk ? 'piece-at-risk' : '',
     isThreatAttacker ? `threat-attacker mode-${threatMode}` : '',
     isAnimTarget ? 'piece-anim-hidden' : '',
   ]
@@ -2217,10 +2290,18 @@ function renderPieceHtml(
   `;
 }
 
-function renderBoardCells(state: GameState, threatVisual: ActiveThreatVisual | null): string {
+function renderBoardCells(
+  state: GameState,
+  threatVisual: ActiveThreatVisual | null,
+  threatenedPieces: ThreatenedPieceInfo[]
+): string {
   const items: string[] = [];
   const lastFrom = state.lastMove?.from;
   const lastTo = state.lastMove?.to;
+  const threatMap = new Map<string, ThreatenedPieceInfo>();
+  for (const t of threatenedPieces) {
+    threatMap.set(coordKey(t.coord), t);
+  }
 
   for (let r = 0; r < BOARD_ROWS; r++) {
     for (let c = 0; c < BOARD_COLS; c++) {
@@ -2230,6 +2311,7 @@ function renderBoardCells(state: GameState, threatVisual: ActiveThreatVisual | n
       const topPct = ((50 + dr * 100) / 1000) * 100;
 
       const piece = state.board[r][c];
+      const cellThreat = piece ? threatMap.get(coordKey({ row: r, col: c })) : undefined;
       const isTarget = store.legalTargets.some((t) => t.row === r && t.col === c);
       const isBlocked = store.blockedTargets.some((t) => t.row === r && t.col === c);
       const isInspectedTarget =
@@ -2257,7 +2339,10 @@ function renderBoardCells(state: GameState, threatVisual: ActiveThreatVisual | n
         );
       }
       if (piece) {
-        inner += renderPieceHtml(piece, state, threatVisual);
+        inner += renderPieceHtml(piece, state, threatVisual, Boolean(cellThreat));
+        if (cellThreat && !isTarget && !isBlocked) {
+          inner += `<span class="piece-risk-badge" title="${escapeHtml(cellThreat.reason)}">危</span>`;
+        }
       }
       if (isTarget) {
         const triggerMove =
@@ -2289,9 +2374,20 @@ function renderBoardCells(state: GameState, threatVisual: ActiveThreatVisual | n
               : `提示：走此步将触发${triggerMove.reason}`;
           inner += `<span class="rep-target-dot ${badgeClass}" title="${badgeTitle}">${badgeChar}</span>`;
         } else {
+          const risk = store.captureHintEnabled
+            ? store.targetRisks.get(coordKey({ row: r, col: c }))
+            : undefined;
           if (piece) {
             const isOwnDarkTarget = !piece.revealed && piece.slotSide === state.turn;
             inner += `<span class="capture-ring${isOwnDarkTarget ? ' own-dark' : ''}"></span>`;
+            if (risk && risk.level !== 'safe') {
+              const badgeChar = risk.level === 'danger' ? '危' : '兑';
+              inner += `<span class="capture-risk-badge risk-${risk.level}" title="${escapeHtml(risk.reason)}">${badgeChar}</span>`;
+            }
+          } else if (risk && risk.level === 'danger') {
+            inner += `<span class="move-dot risk-danger" title="${escapeHtml(risk.reason)}">危</span>`;
+          } else if (risk && risk.level === 'caution') {
+            inner += `<span class="move-dot risk-caution" title="${escapeHtml(risk.reason)}">兑</span>`;
           } else {
             inner += `<span class="move-dot"></span>`;
           }
@@ -2354,7 +2450,7 @@ function renderCaptureStrip(position: 'top' | 'bottom', state: GameState): strin
       const countBadgeHtml =
         p.count > 1 ? `<span class="captured-piece-count" aria-hidden="true">${p.count}</span>` : '';
       const lastCapturedCls = p.isLastCaptured ? 'last-captured' : '';
-      const lastCapturedSuffix = p.isLastCaptured ? '（上一步被吃）' : '';
+      const lastCapturedSuffix = p.isLastCaptured ? '（上次所吃）' : '';
       if (p.kind === 'hidden_dark') {
         const baseTitle = p.count > 1 ? `暗子 ×${p.count}` : '暗子';
         const titleText = `${baseTitle}${lastCapturedSuffix}`;
@@ -2485,7 +2581,9 @@ function renderActionMenu(state: GameState): string {
         : ''
       }
         <div class="action-menu-divider"></div>
-        <button type="button" class="action-menu-item" role="menuitem" data-action="toggle-sound">${sound.enabled ? '音效：开' : '音效：关'}</button>
+        <button type="button" class="action-menu-item" role="menuitem" data-action="toggle-capture-hint">${store.captureHintEnabled ? '吃子提示：开' : '吃子提示：关'}</button>
+        <button type="button" class="action-menu-item" role="menuitem" data-action="toggle-capture-hint">${store.captureHintEnabled ? '吃子提示：开' : '吃子提示：关'}</button>
+      <button type="button" class="action-menu-item" role="menuitem" data-action="toggle-sound">${sound.enabled ? '音效：开' : '音效：关'}</button>
         <button type="button" class="action-menu-item" role="menuitem" data-action="export-log">导出对局日志</button>
         <button type="button" class="action-menu-item" role="menuitem" data-action="open-rules">玩法规则</button>
         <div class="action-menu-divider"></div>
@@ -2529,6 +2627,7 @@ function renderActionMenu(state: GameState): string {
       `
       : ''
     }
+      <button type="button" class="action-menu-item" role="menuitem" data-action="toggle-capture-hint">${store.captureHintEnabled ? '吃子提示：开' : '吃子提示：关'}</button>
       <button type="button" class="action-menu-item" role="menuitem" data-action="toggle-sound">${sound.enabled ? '音效：开' : '音效：关'}</button>
       <button type="button" class="action-menu-item" role="menuitem" data-action="export-log">导出对局日志</button>
       <div class="action-menu-divider"></div>
@@ -3336,8 +3435,12 @@ function renderOnlineBanner(): string {
 }
 
 function renderGameView(state: GameState): string {
-  const threatVisual = getActiveThreatVisual(state);
   const isOver = Boolean(state.winner || state.draw);
+  const threatenedPieces =
+    store.captureHintEnabled && !isOver && isHumanTurn() && !store.aiThinking
+      ? getThreatenedOwnPieces(state, state.turn)
+      : [];
+  const threatVisual = getActiveThreatVisual(state, threatenedPieces);
   const isCheck = !isOver && state.inCheck[state.turn];
   const result = isOver ? getResultPresentation(state) : null;
   const activeWarning = isOver ? null : store.ruleWarning;
@@ -3418,7 +3521,7 @@ function renderGameView(state: GameState): string {
           <div class="board-inner">
             ${buildBoardSvg(state)}
             <div class="board-hit-layer">
-              ${renderBoardCells(state, threatVisual)}
+              ${renderBoardCells(state, threatVisual, threatenedPieces)}
             </div>
             ${buildLastMoveOverlaySvg(state)}
             ${buildThreatOverlaySvg(threatVisual)}
@@ -3786,6 +3889,13 @@ document.addEventListener('click', (ev) => {
       break;
     case 'diff-hard':
       store.difficulty = 'hard';
+      sound.playSelect();
+      render();
+      break;
+    case 'toggle-capture-hint':
+      store.captureHintEnabled = !store.captureHintEnabled;
+      saveCaptureHintEnabled(store.captureHintEnabled);
+      refreshSelectionTargetRisks();
       sound.playSelect();
       render();
       break;

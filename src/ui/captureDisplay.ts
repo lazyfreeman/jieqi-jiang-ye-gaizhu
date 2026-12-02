@@ -22,7 +22,7 @@ export interface CapturedDisplayItem {
   darkSlotSide: Side | null;
   count: number;
   isJustCaptured: boolean;
-  /** 是否包含上一步刚刚被吃的棋子（持续高亮直到下一步落子） */
+  /** 是否包含该方上一次吃掉的棋子（双侧各自持续高亮，直到该方再次吃子） */
   isLastCaptured: boolean;
 }
 
@@ -42,15 +42,23 @@ export function buildCapturedDisplayItems(
     (options.mode === 'online' || options.mode === 'pve') &&
     !isOver &&
     options.capturerSide !== options.viewerSide;
-  const lastCapturedId = state.lastMove?.captured?.id ?? null;
+  const lastMoveCapturedId = state.lastMove?.captured?.id ?? null;
+  let lastSideCapturedId: number | null = null;
+  for (let i = state.history.length - 1; i >= 0; i -= 1) {
+    const move = state.history[i];
+    if (move.moverSide === options.capturerSide && move.captured) {
+      lastSideCapturedId = move.captured.id;
+      break;
+    }
+  }
 
   const groupedPieces = new Map<string, CapturedDisplayItem>();
 
   for (const move of state.history) {
     if (move.moverSide !== options.capturerSide || !move.captured) continue;
     const { id, owner, type, wasDark } = move.captured;
-    const isLastCaptured = lastCapturedId === id;
-    const isJustCaptured = options.animateLastMove && isLastCaptured;
+    const isLastCaptured = lastSideCapturedId === id;
+    const isJustCaptured = options.animateLastMove && lastMoveCapturedId === id;
 
     if (hideDarkIdentity && wasDark) {
       const darkSlotSide = move.captured.slotSide ?? oppositeSide(options.capturerSide);

@@ -857,6 +857,41 @@ body {
   animation: dotPop 0.16s ease-out;
 }
 
+/* 吃子提示：落点白送/兑子风险标记 */
+.move-dot.risk-danger,
+.move-dot.risk-caution {
+  width: 42%;
+  height: 42%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-family: var(--font-serif);
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1;
+  color: #fffaf5;
+  z-index: 5;
+}
+
+.move-dot.risk-danger {
+  background: rgba(198, 40, 40, 0.88);
+  border: 1.5px solid rgba(254, 242, 242, 0.92);
+  box-shadow:
+    0 0 0 2.5px rgba(198, 40, 40, 0.22),
+    0 2px 6px rgba(127, 29, 29, 0.32);
+  animation: dotPop 0.16s ease-out, capturePulse 0.9s infinite alternate;
+}
+
+.move-dot.risk-caution {
+  width: 40%;
+  height: 40%;
+  background: rgba(217, 119, 6, 0.88);
+  border: 1.5px solid rgba(254, 243, 199, 0.92);
+  box-shadow:
+    0 0 0 2.5px rgba(217, 119, 6, 0.2),
+    0 2px 6px rgba(138, 80, 25, 0.28);
+}
+
 /* 下一步即会触发重复局面规则的合法落点预警标记 */
 .rep-target-dot {
   width: 44%;
@@ -915,6 +950,39 @@ body {
 .capture-ring.own-dark {
   border: 2.5px dashed rgba(217, 119, 6, 0.92);
   box-shadow: 0 0 10px rgba(217, 119, 6, 0.38);
+}
+
+/* 吃子提示：吃子后反吃风险角标 */
+.capture-risk-badge {
+  position: absolute;
+  top: 2%;
+  right: 2%;
+  width: 34%;
+  height: 34%;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-family: var(--font-serif);
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+  color: #fffaf5;
+  pointer-events: none;
+  z-index: 6;
+  animation: dotPop 0.16s ease-out;
+}
+
+.capture-risk-badge.risk-danger {
+  background: rgba(198, 40, 40, 0.92);
+  border: 1.5px solid rgba(254, 242, 242, 0.94);
+  box-shadow: 0 2px 5px rgba(127, 29, 29, 0.36);
+}
+
+.capture-risk-badge.risk-caution {
+  background: rgba(217, 119, 6, 0.92);
+  border: 1.5px solid rgba(254, 243, 199, 0.94);
+  box-shadow: 0 2px 5px rgba(138, 80, 25, 0.32);
 }
 
 /* 因送将/未应将被禁止的落点标记（点击可查看威胁来源） */
@@ -1257,6 +1325,44 @@ body {
     0 0 0 3px rgba(194, 65, 12, 0.95),
     0 0 14px rgba(194, 65, 12, 0.56);
   animation: checkPulse 0.65s infinite alternate;
+  z-index: 6;
+}
+
+.piece.threat-attacker.mode-capture {
+  box-shadow:
+    0 0 0 3px rgba(217, 119, 6, 0.92),
+    0 0 14px rgba(217, 119, 6, 0.52);
+  animation: checkPulse 0.72s infinite alternate;
+  z-index: 6;
+}
+
+/* 己方明子受白吃/亏吃威胁提示 */
+.piece.piece-at-risk:not(.selected):not(.in-check) {
+  box-shadow:
+    0 0 0 2.5px rgba(198, 40, 40, 0.8),
+    0 0 12px rgba(198, 40, 40, 0.34);
+  animation: capturePulse 0.95s infinite alternate;
+}
+
+.piece-risk-badge {
+  position: absolute;
+  top: 2%;
+  right: 2%;
+  width: 31%;
+  height: 31%;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-family: var(--font-serif);
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+  color: #fff5f5;
+  background: rgba(198, 40, 40, 0.9);
+  border: 1.5px solid rgba(254, 242, 242, 0.92);
+  box-shadow: 0 1px 4px rgba(127, 29, 29, 0.35);
+  pointer-events: none;
   z-index: 6;
 }
 
