@@ -864,7 +864,7 @@ function classifyRepetitionCycle(cycleMoves: CycleMove[]): RepetitionOutcome {
       winner: 'black',
       draw: false,
       kind: 'lose_perpetual_check',
-      reason: '红方长将不变，判负！',
+      reason: '红方长将不变，判红方负！',
     };
   }
   if (blackAllCheck) {
@@ -872,7 +872,7 @@ function classifyRepetitionCycle(cycleMoves: CycleMove[]): RepetitionOutcome {
       winner: 'red',
       draw: false,
       kind: 'lose_perpetual_check',
-      reason: '黑方长将不变，判负！',
+      reason: '黑方长将不变，判黑方负！',
     };
   }
 
@@ -1413,7 +1413,9 @@ export function applyMove(state: GameState, from: Coord, to: Coord): GameState {
       }
       events.unshift({
         kind: repetitionOutcome.kind,
-        title: repetitionOutcome.winner ? '长将判负！' : '和棋',
+        title: repetitionOutcome.winner
+          ? `${sideName(oppositeSide(repetitionOutcome.winner))}长将判负！`
+          : '和棋',
         detail: repetitionOutcome.reason,
         tone: repetitionOutcome.winner ? 'danger' : 'info',
       });

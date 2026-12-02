@@ -2379,7 +2379,7 @@ function getShortResultReason(state: GameState): string {
     case 'win_no_moves':
       return '困毙';
     case 'lose_perpetual_check':
-      return '长将判负';
+      return state.winner ? `${sideName(oppositeSide(state.winner))}长将判负` : '长将判负';
     case 'draw_perpetual_check':
       return '双方长将';
     case 'draw_perpetual_chase':
@@ -2935,15 +2935,16 @@ function getRuleWarningCopy(
     switch (warning.kind) {
       case 'lose_perpetual_check': {
         const loser = warning.losingSide ?? state.turn;
+        const loserLabel = actorLabel(loser);
         if (loser === state.turn) {
           return {
             tag: '长将警告',
-            text: `本步若继续重复将军，${actorLabel(loser)}将立即判负`,
+            text: `本步若继续重复将军，将立即判${loserLabel}负`,
           };
         }
         return {
           tag: '长将警告',
-          text: `${actorLabel(loser)}长将已达上限，本步重复将判其负`,
+          text: `${loserLabel}长将已达上限，本步重复将判${loserLabel}负`,
         };
       }
       case 'draw_perpetual_check':
@@ -2973,9 +2974,10 @@ function getRuleWarningCopy(
   switch (warning.kind) {
     case 'lose_perpetual_check': {
       const loser = warning.losingSide ?? state.turn;
+      const loserLabel = actorLabel(loser);
       return {
         tag: '长将预警',
-        text: `${actorLabel(loser)}已重复将军 ${count}/${REPETITION_LIMIT} 次，继续重复将判负`,
+        text: `${loserLabel}已重复将军 ${count}/${REPETITION_LIMIT} 次，继续重复将判${loserLabel}负`,
       };
     }
     case 'draw_perpetual_check':
