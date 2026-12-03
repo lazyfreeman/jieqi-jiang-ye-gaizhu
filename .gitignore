@@ -2,3 +2,6 @@ node_modules/
 dist/
 bilibili-toy-bundle.zip
 jieqi-log-*.txt
+training/*.so
+training/checkpoints/
+training/__pycache__/

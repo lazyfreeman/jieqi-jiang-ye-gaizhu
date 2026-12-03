@@ -1318,13 +1318,14 @@ describe('动态九宫揭棋 核心规则引擎', () => {
       expect(mv!.to).not.toEqual({ row: 6, col: 0 });
     }
 
-    // 4. 双将已现身（错列避免飞将与一步绝杀），且剩余暗子全为敌方高价值子时，medium / hard 会主动自吃己方暗子清理卧底
+    // 4. 双将已现身且双方明子势均力敌，剩余唯一暗子为敌方高价值卧底时，medium / hard / master 会主动自吃己方暗子清理卧底
     const clearSpy = createEmptyState('red');
-    clearSpy.palaces.red = computeDynamicPalace(9, 3);
-    clearSpy.palaces.black = computeDynamicPalace(0, 4);
-    putPiece(clearSpy, { id: 1, row: 9, col: 3, owner: 'red', type: 'king', revealed: true });
-    putPiece(clearSpy, { id: 2, row: 0, col: 5, owner: 'black', type: 'king', revealed: true });
+    clearSpy.palaces.red = computeDynamicPalace(9, 1);
+    clearSpy.palaces.black = computeDynamicPalace(0, 7);
+    putPiece(clearSpy, { id: 1, row: 9, col: 1, owner: 'red', type: 'king', revealed: true });
+    putPiece(clearSpy, { id: 2, row: 0, col: 7, owner: 'black', type: 'king', revealed: true });
     putPiece(clearSpy, { id: 3, row: 8, col: 0, owner: 'red', type: 'chariot', revealed: true });
+    putPiece(clearSpy, { id: 5, row: 1, col: 7, owner: 'black', type: 'chariot', revealed: true });
     putPiece(clearSpy, {
       id: 4,
       row: 6,
@@ -1335,7 +1336,7 @@ describe('动态九宫揭棋 核心规则引擎', () => {
       slotType: 'soldier',
       revealed: false,
     });
-    for (const diff of ['medium', 'hard'] as const) {
+    for (const diff of ['medium', 'hard', 'master'] as const) {
       const mv = chooseAiMove(clearSpy, diff, () => 0.5);
       expect(mv).toEqual({ from: { row: 8, col: 0 }, to: { row: 6, col: 0 } });
     }

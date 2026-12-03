@@ -716,8 +716,9 @@ body {
 }
 
 .action-menu-row .seg-btn {
-  padding: 4px 8px;
+  padding: 4px 7px;
   font-size: 11px;
+  white-space: nowrap;
 }
 
 /* 棋盘容器 */
@@ -1618,6 +1619,12 @@ body {
   font-size: 12px;
   font-weight: 600;
   color: var(--ink-secondary);
+  white-space: nowrap;
+}
+
+.home-diff-group .seg-btn {
+  padding: 5px 8px;
+  font-size: 11.5px;
   white-space: nowrap;
 }
 
