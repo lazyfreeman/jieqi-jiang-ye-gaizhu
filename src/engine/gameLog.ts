@@ -80,6 +80,7 @@ const DIFFICULTY_LABEL: Record<AiDifficulty, string> = {
   easy: '入门',
   medium: '进阶',
   hard: '高手',
+  master: '大师',
 };
 
 function formatCoord(coord: Coord): string {

@@ -153,4 +153,4 @@ export interface RuleWarning {
 }
 
 export type GameMode = 'pve' | 'pvp' | 'online';
-export type AiDifficulty = 'easy' | 'medium' | 'hard';
+export type AiDifficulty = 'easy' | 'medium' | 'hard' | 'master';

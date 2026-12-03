@@ -1,5 +1,5 @@
 import './styles.css';
-import { chooseAiMove } from './engine/ai';
+import { aiClient } from './engine/aiClient';
 import {
   coordKey,
   evaluatePieceMoveRisks,
@@ -306,6 +306,7 @@ function showToast(message: string): void {
 }
 
 function clearAiTimer(): void {
+  aiClient.cancel();
   if (aiTimer !== null) {
     window.clearTimeout(aiTimer);
     aiTimer = null;
@@ -1736,27 +1737,54 @@ function maybeTriggerAi(delayMs = 430): void {
     render();
   }
 
-  aiTimer = window.setTimeout(() => {
-    aiTimer = null;
+  const snapshotState = store.state;
+  const snapshotDifficulty = store.difficulty;
+  const minDelayMs = Math.max(430, delayMs);
+  const startedAt = performance.now();
+
+  void aiClient.requestMove(snapshotState, snapshotDifficulty).then((result) => {
+    // 若思考期间已取消（悔棋/重开/切模式）或状态已变化，直接忽略
     if (
+      !result ||
       store.view !== 'game' ||
       store.mode !== 'pve' ||
+      store.state !== snapshotState ||
       store.state.winner ||
       store.state.draw ||
       store.state.turn === store.humanSide
     ) {
-      store.aiThinking = false;
-      render();
       return;
     }
-    const move = chooseAiMove(store.state, store.difficulty);
-    store.aiThinking = false;
-    if (move) {
-      executeMove(move.from, move.to);
+
+    const applyAiMove = () => {
+      aiTimer = null;
+      if (
+        store.view !== 'game' ||
+        store.mode !== 'pve' ||
+        store.state !== snapshotState ||
+        store.state.winner ||
+        store.state.draw ||
+        store.state.turn === store.humanSide
+      ) {
+        store.aiThinking = false;
+        render();
+        return;
+      }
+      store.aiThinking = false;
+      if (result.move) {
+        executeMove(result.move.from, result.move.to);
+      } else {
+        render();
+      }
+    };
+
+    const remainingDelay = minDelayMs - (performance.now() - startedAt);
+    if (remainingDelay > 16) {
+      aiTimer = window.setTimeout(applyAiMove, remainingDelay);
     } else {
-      render();
+      applyAiMove();
     }
-  }, Math.max(430, delayMs));
+  });
 }
 
 function canUndo(): boolean {
@@ -2622,6 +2650,7 @@ function renderActionMenu(state: GameState): string {
             <button type="button" class="seg-btn ${store.difficulty === 'easy' ? 'active' : ''}" data-action="diff-easy">入门</button>
             <button type="button" class="seg-btn ${store.difficulty === 'medium' ? 'active' : ''}" data-action="diff-medium">进阶</button>
             <button type="button" class="seg-btn ${store.difficulty === 'hard' ? 'active' : ''}" data-action="diff-hard">高手</button>
+            <button type="button" class="seg-btn ${store.difficulty === 'master' ? 'active' : ''}" data-action="diff-master">大师</button>
           </div>
         </div>
       `
@@ -3189,6 +3218,7 @@ function renderHomeView(): string {
               <button type="button" class="seg-btn ${store.difficulty === 'easy' ? 'active' : ''}" data-action="diff-easy">入门</button>
               <button type="button" class="seg-btn ${store.difficulty === 'medium' ? 'active' : ''}" data-action="diff-medium">进阶</button>
               <button type="button" class="seg-btn ${store.difficulty === 'hard' ? 'active' : ''}" data-action="diff-hard">高手</button>
+              <button type="button" class="seg-btn ${store.difficulty === 'master' ? 'active' : ''}" data-action="diff-master">大师</button>
             </div>
           </div>
           <div class="mode-cta">开始对局</div>
@@ -3889,6 +3919,11 @@ document.addEventListener('click', (ev) => {
       break;
     case 'diff-hard':
       store.difficulty = 'hard';
+      sound.playSelect();
+      render();
+      break;
+    case 'diff-master':
+      store.difficulty = 'master';
       sound.playSelect();
       render();
       break;

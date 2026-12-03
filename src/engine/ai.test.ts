@@ -1,0 +1,238 @@
+import { describe, expect, it } from 'vitest';
+import {
+  chooseAiMove,
+  chooseAiMoveWithStats,
+  clearAiTranspositionTable,
+  getEngineLegalMovesForTest,
+} from './ai';
+import {
+  decodeNnuePayload,
+  forwardNnue,
+  NNUE_DENSE_DIM,
+  NNUE_SPARSE_DIM,
+  NNUE_VERSION,
+  setRuntimeNnueModel,
+} from './nnue';
+import type { QuantizedNnuePayload } from './nnueWeights';
+import {
+  applyMove,
+  BOARD_COLS,
+  BOARD_ROWS,
+  computeDynamicPalace,
+  createInitialStateFromSeed,
+  createSeededRng,
+  getAllLegalMoves,
+  positionKey,
+} from './rules';
+import type { GameState, Piece, PieceType, Side } from './types';
+
+function makeEmptyState(turn: Side = 'red'): GameState {
+  const board: (Piece | null)[][] = Array.from({ length: BOARD_ROWS }, () =>
+    Array<Piece | null>(BOARD_COLS).fill(null)
+  );
+  const state: GameState = {
+    board,
+    turn,
+    palaces: { red: null, black: null },
+    winner: null,
+    winReason: null,
+    draw: false,
+    drawReason: null,
+    captured: { red: [], black: [] },
+    history: [],
+    lastMove: null,
+    lastEvents: [],
+    inCheck: { red: false, black: false },
+    moveCount: 0,
+    positionKeys: [],
+    lastProgressPly: 0,
+  };
+  state.positionKeys.push(positionKey(state));
+  return state;
+}
+
+function putPiece(
+  state: GameState,
+  id: number,
+  owner: Side,
+  type: PieceType,
+  row: number,
+  col: number,
+  revealed = true,
+  slotSide: Side = owner,
+  slotType: PieceType = type
+): Piece {
+  const piece: Piece = { id, owner, type, slotSide, slotType, revealed, row, col };
+  state.board[row][col] = piece;
+  if (revealed && type === 'king') {
+    state.palaces[owner] = computeDynamicPalace(row, col);
+  }
+  state.positionKeys = [positionKey(state)];
+  return piece;
+}
+
+describe('Upgraded AI engine', () => {
+  it('matches rules.ts getAllLegalMoves with 100% parity across multi-turn games', () => {
+    for (const seed of [7, 42, 2026]) {
+      let state = createInitialStateFromSeed(seed);
+      const rng = createSeededRng(seed * 13);
+      for (let ply = 0; ply < 40 && !state.winner && !state.draw; ply++) {
+        const refMoves = getAllLegalMoves(state, state.turn)
+          .map((m) => `${m.from.row},${m.from.col}->${m.to.row},${m.to.col}`)
+          .sort();
+        const fastMoves = getEngineLegalMovesForTest(state)
+          .map((m) => `${m.from.row},${m.from.col}->${m.to.row},${m.to.col}`)
+          .sort();
+        expect(fastMoves).toEqual(refMoves);
+
+        if (refMoves.length === 0) break;
+        const pick = getAllLegalMoves(state, state.turn)[Math.floor(rng() * refMoves.length)];
+        state = applyMove(state, pick.from, pick.to);
+      }
+    }
+  });
+
+  it('guarantees zero hidden-information leakage (swapping dark identities yields identical decision)', () => {
+    const stateA = createInitialStateFromSeed(999);
+    const stateB = createInitialStateFromSeed(999);
+
+    // 交换两个未翻开暗子的真实身份（公开信息与暗子总池完全一致）
+    const p1 = stateB.board[0][0]!;
+    const p2 = stateB.board[9][8]!;
+    const tmpOwner = p1.owner;
+    const tmpType = p1.type;
+    p1.owner = p2.owner;
+    p1.type = p2.type;
+    p2.owner = tmpOwner;
+    p2.type = tmpType;
+
+    clearAiTranspositionTable();
+    const resA = chooseAiMoveWithStats(stateA, 'easy', createSeededRng(1));
+    clearAiTranspositionTable();
+    const resB = chooseAiMoveWithStats(stateB, 'easy', createSeededRng(1));
+
+    expect(resA.move).toEqual(resB.move);
+    expect(resA.score).toEqual(resB.score);
+    expect(resA.depth).toEqual(resB.depth);
+    expect(resA.nodes).toEqual(resB.nodes);
+  });
+
+  it('immediately snipes the last dark piece when only enemy king remains hidden', () => {
+    const state = makeEmptyState('red');
+    putPiece(state, 1, 'red', 'king', 8, 4, true);
+    putPiece(state, 2, 'red', 'chariot', 5, 4, true);
+    // 唯一暗子在红车攻击线上，且公开池仅剩黑将
+    putPiece(state, 3, 'black', 'king', 2, 4, false, 'black', 'soldier');
+
+    const move = chooseAiMove(state, 'hard', createSeededRng(1));
+    expect(move).toEqual({ from: { row: 5, col: 4 }, to: { row: 2, col: 4 } });
+  });
+
+  it('refuses to self-assassinate the last dark piece when only own king remains hidden', () => {
+    const state = makeEmptyState('red');
+    putPiece(state, 1, 'black', 'king', 1, 4, true);
+    putPiece(state, 2, 'red', 'chariot', 5, 4, true);
+    // 唯一暗子必为红帅（己将）
+    putPiece(state, 3, 'red', 'king', 5, 6, false, 'black', 'soldier');
+
+    const move = chooseAiMove(state, 'hard', createSeededRng(1));
+    expect(move).not.toBeNull();
+    expect(move).not.toEqual({ from: { row: 5, col: 4 }, to: { row: 5, col: 6 } });
+  });
+
+  it('uses quiescence search to avoid trading a chariot for a defended soldier', () => {
+    const state = makeEmptyState('red');
+    putPiece(state, 1, 'red', 'king', 8, 4, true);
+    putPiece(state, 2, 'black', 'king', 1, 3, true);
+    putPiece(state, 3, 'red', 'chariot', 5, 0, true);
+    putPiece(state, 4, 'black', 'soldier', 5, 6, true);
+    // 黑车保护黑卒，若红车吃卒必被黑车反吃
+    putPiece(state, 5, 'black', 'chariot', 1, 6, true);
+
+    const move = chooseAiMove(state, 'master', createSeededRng(1));
+    expect(move).not.toBeNull();
+    expect(move).not.toEqual({ from: { row: 5, col: 0 }, to: { row: 5, col: 6 } });
+  });
+
+  it('supports all four difficulties including master', () => {
+    const state = createInitialStateFromSeed(2025);
+    const legalKeys = new Set(
+      getAllLegalMoves(state, state.turn).map(
+        (m) => `${m.from.row},${m.from.col}->${m.to.row},${m.to.col}`
+      )
+    );
+    for (const diff of ['easy', 'medium', 'hard', 'master'] as const) {
+      const res = chooseAiMoveWithStats(state, diff, createSeededRng(7));
+      expect(res.move).not.toBeNull();
+      const key = `${res.move!.from.row},${res.move!.from.col}->${res.move!.to.row},${res.move!.to.col}`;
+      expect(legalKeys.has(key)).toBe(true);
+      expect(res.nodes).toBeGreaterThan(0);
+    }
+  });
+
+  it('decodes quantized NNUE weights and runs runtime NNUE evaluation cleanly', () => {
+    const h1 = 8;
+    const h2 = 4;
+    const encodeInt8 = (arr: Int8Array): string => {
+      let bin = '';
+      for (let i = 0; i < arr.length; i++) {
+        bin += String.fromCharCode(arr[i] & 0xff);
+      }
+      return btoa(bin);
+    };
+
+    const w1s = new Int8Array(NNUE_SPARSE_DIM * h1);
+    w1s.fill(2);
+    const w1d = new Int8Array(NNUE_DENSE_DIM * h1);
+    w1d.fill(1);
+    const w2 = new Int8Array(h1 * h2);
+    w2.fill(5);
+    const w3 = new Int8Array(h2);
+    w3.fill(10);
+
+    const payload: QuantizedNnuePayload = {
+      version: NNUE_VERSION,
+      sparseDim: NNUE_SPARSE_DIM,
+      denseDim: NNUE_DENSE_DIM,
+      hidden1: h1,
+      hidden2: h2,
+      outputScale: 400,
+      blendWeight: 0.5,
+      scales: {
+        w1Sparse: 0.01,
+        w1Dense: 0.01,
+        w2: 0.02,
+        w3: 0.05,
+      },
+      weightsB64: {
+        w1Sparse: encodeInt8(w1s),
+        w1Dense: encodeInt8(w1d),
+        w2: encodeInt8(w2),
+        w3: encodeInt8(w3),
+      },
+      biases: {
+        b1: Array(h1).fill(0.1),
+        b2: Array(h2).fill(0.05),
+        b3: 0.0,
+      },
+    };
+
+    const decoded = decodeNnuePayload(payload);
+    const sp = new Int32Array([0, 10]);
+    const dn = new Float32Array(NNUE_DENSE_DIM);
+    dn[0] = 1.0;
+    const out = forwardNnue(decoded, sp, 2, dn);
+    expect(Number.isFinite(out)).toBe(true);
+    expect(out).toBeGreaterThan(0);
+
+    try {
+      setRuntimeNnueModel(payload);
+      const state = createInitialStateFromSeed(321);
+      const res = chooseAiMoveWithStats(state, 'easy', createSeededRng(3));
+      expect(res.usedNnue).toBe(true);
+      expect(res.move).not.toBeNull();
+    } finally {
+      setRuntimeNnueModel(null);
+    }
+  });
+});
