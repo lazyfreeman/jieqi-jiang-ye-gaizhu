@@ -1,10 +1,12 @@
 import {
   forwardNnue,
+  forwardNnueFromAccumulator,
   getActiveNnue,
   MAX_PIECE_COUNTS,
   NNUE_DENSE_DIM,
   NNUE_ENEMY_PALACE_OFFSET,
   NNUE_OWN_PALACE_OFFSET,
+  type DecodedNnueNetwork,
 } from './nnue';
 import {
   BOARD_COLS,
@@ -384,6 +386,7 @@ interface SearchUndo {
   prevHashHi: number;
   prevHiddenTotal: number;
   prevQuietLen: number;
+  prevAccPly: number;
 }
 
 interface PoolSummary {
@@ -424,10 +427,20 @@ interface SearchContext {
   // 启发式表
   killers: Int32Array; // MAX_PLY * 2
   history: Int32Array; // 2 * 90 * 90
+  countermoves: Int32Array; // 90 * 90
 
-  // NNUE 复用缓冲
+  // SEE 复用缓冲（零分配）
+  seeGain: Int32Array;
+  seeRemSq: Int32Array;
+  seeRemCode: Int32Array;
+
+  // NNUE 复用缓冲与双视角增量累加器
   nnueSparse: Int32Array;
   nnueDense: Float32Array;
+  nnueNet: DecodedNnueNetwork | null;
+  nnueAccRed: Float32Array | null;
+  nnueAccBlack: Float32Array | null;
+  nnueAccPly: number;
 
   // 搜索控制
   nodes: number;
@@ -602,9 +615,14 @@ function buildSearchContext(state: GameState): SearchContext {
     prevHashHi: 0,
     prevHiddenTotal: 0,
     prevQuietLen: 1,
+    prevAccPly: 0,
   }));
 
-  return {
+  const nnueNet = getActiveNnue();
+  const nnueAccRed = nnueNet ? new Float32Array((MAX_PLY + 6) * nnueNet.hidden1) : null;
+  const nnueAccBlack = nnueNet ? new Float32Array((MAX_PLY + 6) * nnueNet.hidden1) : null;
+
+  const ctx: SearchContext = {
     board,
     turn,
     redKingSq,
@@ -624,14 +642,175 @@ function buildSearchContext(state: GameState): SearchContext {
     undoStack,
     killers: new Int32Array((MAX_PLY + 2) * 2),
     history: new Int32Array(2 * BOARD_SIZE * BOARD_SIZE),
+    countermoves: new Int32Array(BOARD_SIZE * BOARD_SIZE),
+    seeGain: new Int32Array(32),
+    seeRemSq: new Int32Array(32),
+    seeRemCode: new Int32Array(32),
     nnueSparse: new Int32Array(40),
     nnueDense: new Float32Array(NNUE_DENSE_DIM),
+    nnueNet,
+    nnueAccRed,
+    nnueAccBlack,
+    nnueAccPly: 0,
     nodes: 0,
     maxNodes: 200000,
     deadlineMs: Infinity,
     aborted: false,
     contempt: 0,
   };
+  if (nnueNet) {
+    initNnueAccumulators(ctx);
+  }
+  return ctx;
+}
+
+// ============================================================================
+// NNUE 双视角增量累加器维护
+// ============================================================================
+
+function boardPieceSparseIndex(code: number, sq: number, stm: number): number {
+  const r = (sq / 9) | 0;
+  const c = sq - r * 9;
+  const normR = stm === SIDE_RED ? r : 9 - r;
+  const normSq = normR * 9 + c;
+  let channel: number;
+  if (isRevealed(code)) {
+    const side = code <= 7 ? SIDE_RED : SIDE_BLACK;
+    const ptIdx = (side === SIDE_RED ? code : code - 7) - 1;
+    channel = (side === stm ? 0 : 7) + ptIdx;
+  } else {
+    const slotSide = code <= 21 ? SIDE_RED : SIDE_BLACK;
+    const ptIdx = (slotSide === SIDE_RED ? code - 14 : code - 21) - 1;
+    channel = (slotSide === stm ? 14 : 21) + ptIdx;
+  }
+  return channel * 90 + normSq;
+}
+
+function initNnueAccumulators(ctx: SearchContext): void {
+  const net = ctx.nnueNet;
+  const accR = ctx.nnueAccRed;
+  const accB = ctx.nnueAccBlack;
+  if (!net || !accR || !accB) return;
+
+  const h1 = net.hidden1;
+  const b1 = net.b1;
+  const w1s = net.w1Sparse;
+
+  for (let j = 0; j < h1; j++) {
+    accR[j] = b1[j];
+    accB[j] = b1[j];
+  }
+
+  const board = ctx.board;
+  for (let sq = 0; sq < BOARD_SIZE; sq++) {
+    const p = board[sq];
+    if (p === EMPTY) continue;
+    const baseR = boardPieceSparseIndex(p, sq, SIDE_RED) * h1;
+    const baseB = boardPieceSparseIndex(p, sq, SIDE_BLACK) * h1;
+    for (let j = 0; j < h1; j++) {
+      accR[j] += w1s[baseR + j];
+      accB[j] += w1s[baseB + j];
+    }
+  }
+
+  const redPal = ctx.palaces[SIDE_RED];
+  const blkPal = ctx.palaces[SIDE_BLACK];
+
+  // Red perspective: own=red, enemy=black
+  const rOwnFeat = !redPal.present
+    ? NNUE_OWN_PALACE_OFFSET
+    : NNUE_OWN_PALACE_OFFSET + 1 + redPal.minRow * 7 + redPal.minCol;
+  const rEnFeat = !blkPal.present
+    ? NNUE_ENEMY_PALACE_OFFSET
+    : NNUE_ENEMY_PALACE_OFFSET + 1 + blkPal.minRow * 7 + blkPal.minCol;
+
+  // Black perspective: own=black (7 - minRow), enemy=red (7 - minRow)
+  const bOwnFeat = !blkPal.present
+    ? NNUE_OWN_PALACE_OFFSET
+    : NNUE_OWN_PALACE_OFFSET + 1 + (7 - blkPal.minRow) * 7 + blkPal.minCol;
+  const bEnFeat = !redPal.present
+    ? NNUE_ENEMY_PALACE_OFFSET
+    : NNUE_ENEMY_PALACE_OFFSET + 1 + (7 - redPal.minRow) * 7 + redPal.minCol;
+
+  const rOwnBase = rOwnFeat * h1;
+  const rEnBase = rEnFeat * h1;
+  const bOwnBase = bOwnFeat * h1;
+  const bEnBase = bEnFeat * h1;
+
+  for (let j = 0; j < h1; j++) {
+    accR[j] += w1s[rOwnBase + j] + w1s[rEnBase + j];
+    accB[j] += w1s[bOwnBase + j] + w1s[bEnBase + j];
+  }
+
+  ctx.nnueAccPly = 0;
+}
+
+function pushNnueAccMove(
+  ctx: SearchContext,
+  fromSq: number,
+  toSq: number,
+  movedCode: number,
+  capturedCode: number,
+  placedCode: number
+): void {
+  const net = ctx.nnueNet;
+  const accR = ctx.nnueAccRed;
+  const accB = ctx.nnueAccBlack;
+  if (!net || !accR || !accB) return;
+
+  const h1 = net.hidden1;
+  const w1s = net.w1Sparse;
+  const srcOff = ctx.nnueAccPly * h1;
+  const dstOff = (ctx.nnueAccPly + 1) * h1;
+
+  const subFromR = boardPieceSparseIndex(movedCode, fromSq, SIDE_RED) * h1;
+  const subFromB = boardPieceSparseIndex(movedCode, fromSq, SIDE_BLACK) * h1;
+  const addToR = boardPieceSparseIndex(placedCode, toSq, SIDE_RED) * h1;
+  const addToB = boardPieceSparseIndex(placedCode, toSq, SIDE_BLACK) * h1;
+
+  if (capturedCode !== EMPTY) {
+    const subCapR = boardPieceSparseIndex(capturedCode, toSq, SIDE_RED) * h1;
+    const subCapB = boardPieceSparseIndex(capturedCode, toSq, SIDE_BLACK) * h1;
+    for (let j = 0; j < h1; j++) {
+      accR[dstOff + j] = accR[srcOff + j] - w1s[subFromR + j] - w1s[subCapR + j] + w1s[addToR + j];
+      accB[dstOff + j] = accB[srcOff + j] - w1s[subFromB + j] - w1s[subCapB + j] + w1s[addToB + j];
+    }
+  } else {
+    for (let j = 0; j < h1; j++) {
+      accR[dstOff + j] = accR[srcOff + j] - w1s[subFromR + j] + w1s[addToR + j];
+      accB[dstOff + j] = accB[srcOff + j] - w1s[subFromB + j] + w1s[addToB + j];
+    }
+  }
+
+  ctx.nnueAccPly++;
+}
+
+function pushNnueAccReplaceSquare(
+  ctx: SearchContext,
+  sq: number,
+  oldCode: number,
+  newCode: number
+): void {
+  const net = ctx.nnueNet;
+  const accR = ctx.nnueAccRed;
+  const accB = ctx.nnueAccBlack;
+  if (!net || !accR || !accB) return;
+
+  const h1 = net.hidden1;
+  const w1s = net.w1Sparse;
+  const srcOff = ctx.nnueAccPly * h1;
+  const dstOff = (ctx.nnueAccPly + 1) * h1;
+
+  const subR = boardPieceSparseIndex(oldCode, sq, SIDE_RED) * h1;
+  const subB = boardPieceSparseIndex(oldCode, sq, SIDE_BLACK) * h1;
+  const addR = boardPieceSparseIndex(newCode, sq, SIDE_RED) * h1;
+  const addB = boardPieceSparseIndex(newCode, sq, SIDE_BLACK) * h1;
+
+  for (let j = 0; j < h1; j++) {
+    accR[dstOff + j] = accR[srcOff + j] - w1s[subR + j] + w1s[addR + j];
+    accB[dstOff + j] = accB[srcOff + j] - w1s[subB + j] + w1s[addB + j];
+  }
+  ctx.nnueAccPly++;
 }
 
 // ============================================================================
@@ -1250,6 +1429,7 @@ function makeSearchMove(
   u.prevHashHi = ctx.hashHi;
   u.prevHiddenTotal = ctx.hiddenTotal;
   u.prevQuietLen = ctx.quietLen;
+  u.prevAccPly = ctx.nnueAccPly;
 
   let hashLo = ctx.hashLo;
   let hashHi = ctx.hashHi;
@@ -1282,6 +1462,7 @@ function makeSearchMove(
   }
 
   board[toSq] = placedCode;
+  pushNnueAccMove(ctx, fromSq, toSq, movedCode, capturedCode, placedCode);
   zIdx = placedCode * BOARD_SIZE + toSq;
   hashLo = (hashLo ^ ZOBRIST_PIECE_LO[zIdx] ^ ZOBRIST_SIDE_LO) >>> 0;
   hashHi = (hashHi ^ ZOBRIST_PIECE_HI[zIdx] ^ ZOBRIST_SIDE_HI) >>> 0;
@@ -1399,6 +1580,7 @@ function unmakeSearchMove(ctx: SearchContext, ply: number): void {
   ctx.hashHi = u.prevHashHi;
   ctx.hiddenTotal = u.prevHiddenTotal;
   ctx.quietLen = u.prevQuietLen;
+  ctx.nnueAccPly = u.prevAccPly;
   ctx.turn = 1 - ctx.turn;
 }
 
@@ -1548,7 +1730,7 @@ function evaluateHandcrafted(ctx: SearchContext): number {
     if (isRevealed(p)) {
       const side = p <= 7 ? SIDE_RED : SIDE_BLACK;
       const pt = side === SIDE_RED ? p : p - 7;
-      let val = PIECE_VAL[pt];
+      let val = pt === PT_KING ? 0 : PIECE_VAL[pt];
 
       const pst = PST_BY_TYPE[pt];
       if (pst) {
@@ -1671,59 +1853,11 @@ function evaluateHandcrafted(ctx: SearchContext): number {
 }
 
 /**
- * 提取与 training/jieqi_fast.c 和 training/train_nnue.py 完全位对齐的 NNUE 特征并推理。
+ * 从当前搜索状态提取 20 维公开暗子池稠密特征（供增量 NNUE 与全量对比共用）。
  */
-function evaluateWithNnue(ctx: SearchContext, handcraftedScore: number): number {
-  const net = getActiveNnue();
-  if (!net) return handcraftedScore;
-
+function fillNnueDenseFeatures(ctx: SearchContext, dense: Float32Array): void {
   const stm = ctx.turn;
   const enemy = 1 - stm;
-  const board = ctx.board;
-  const sparse = ctx.nnueSparse;
-  const dense = ctx.nnueDense;
-  let spCount = 0;
-
-  // 1. 棋盘稀疏特征（翻转到 stm 视角）
-  for (let sq = 0; sq < BOARD_SIZE; sq++) {
-    const p = board[sq];
-    if (p === EMPTY) continue;
-    const r = (sq / 9) | 0;
-    const c = sq - r * 9;
-    const normR = stm === SIDE_RED ? r : 9 - r;
-    const normSq = normR * 9 + c;
-
-    let channel: number;
-    if (isRevealed(p)) {
-      const side = p <= 7 ? SIDE_RED : SIDE_BLACK;
-      const ptIdx = (side === SIDE_RED ? p : p - 7) - 1; // 0..6
-      channel = (side === stm ? 0 : 7) + ptIdx;
-    } else {
-      const slotSide = p <= 21 ? SIDE_RED : SIDE_BLACK;
-      const ptIdx = (slotSide === SIDE_RED ? p - 14 : p - 21) - 1; // 0..6
-      channel = (slotSide === stm ? 14 : 21) + ptIdx;
-    }
-    sparse[spCount++] = channel * 90 + normSq;
-  }
-
-  // 2. 双方动态九宫稀疏特征
-  const ownPal = ctx.palaces[stm];
-  if (!ownPal.present) {
-    sparse[spCount++] = NNUE_OWN_PALACE_OFFSET;
-  } else {
-    const normMinR = stm === SIDE_RED ? ownPal.minRow : 7 - ownPal.minRow;
-    sparse[spCount++] = NNUE_OWN_PALACE_OFFSET + 1 + normMinR * 7 + ownPal.minCol;
-  }
-
-  const enemyPal = ctx.palaces[enemy];
-  if (!enemyPal.present) {
-    sparse[spCount++] = NNUE_ENEMY_PALACE_OFFSET;
-  } else {
-    const normMinR = stm === SIDE_RED ? enemyPal.minRow : 7 - enemyPal.minRow;
-    sparse[spCount++] = NNUE_ENEMY_PALACE_OFFSET + 1 + normMinR * 7 + enemyPal.minCol;
-  }
-
-  // 3. 20 维公开暗子池稠密特征
   const pool = ctx.rootPool;
   const poolScale = pool.total > 0 ? ctx.hiddenTotal / pool.total : 0;
   const ownOff = stm * 7;
@@ -1745,18 +1879,275 @@ function evaluateWithNnue(ctx: SearchContext, handcraftedScore: number): number 
   dense[17] = totalEst > 0 ? Math.min(1, (pool.counts[enemyOff] * poolScale) / totalEst) : 0;
   dense[18] = isInCheck(ctx, stm) ? 1 : 0;
   dense[19] = isInCheck(ctx, enemy) ? 1 : 0;
+}
 
-  const nnueCp = forwardNnue(net, sparse, spCount, dense);
+/**
+ * 全量提取稀疏与稠密特征并推理（主要用于增量累加器等价性测试校验）。
+ */
+function evaluateFullNnueScratch(ctx: SearchContext): number {
+  const net = ctx.nnueNet;
+  if (!net) return 0;
+
+  const stm = ctx.turn;
+  const enemy = 1 - stm;
+  const board = ctx.board;
+  const sparse = ctx.nnueSparse;
+  const dense = ctx.nnueDense;
+  let spCount = 0;
+
+  for (let sq = 0; sq < BOARD_SIZE; sq++) {
+    const p = board[sq];
+    if (p === EMPTY) continue;
+    sparse[spCount++] = boardPieceSparseIndex(p, sq, stm);
+  }
+
+  const ownPal = ctx.palaces[stm];
+  if (!ownPal.present) {
+    sparse[spCount++] = NNUE_OWN_PALACE_OFFSET;
+  } else {
+    const normMinR = stm === SIDE_RED ? ownPal.minRow : 7 - ownPal.minRow;
+    sparse[spCount++] = NNUE_OWN_PALACE_OFFSET + 1 + normMinR * 7 + ownPal.minCol;
+  }
+
+  const enemyPal = ctx.palaces[enemy];
+  if (!enemyPal.present) {
+    sparse[spCount++] = NNUE_ENEMY_PALACE_OFFSET;
+  } else {
+    const normMinR = stm === SIDE_RED ? enemyPal.minRow : 7 - enemyPal.minRow;
+    sparse[spCount++] = NNUE_ENEMY_PALACE_OFFSET + 1 + normMinR * 7 + enemyPal.minCol;
+  }
+
+  fillNnueDenseFeatures(ctx, dense);
+  return forwardNnue(net, sparse, spCount, dense);
+}
+
+/**
+ * 使用双视角增量累加器进行极速 NNUE 推理并融合手工静态估值。
+ */
+function evaluateWithNnue(ctx: SearchContext, handcraftedScore: number): number {
+  const net = ctx.nnueNet;
+  const accR = ctx.nnueAccRed;
+  const accB = ctx.nnueAccBlack;
+  if (!net || !accR || !accB) return handcraftedScore;
+
+  const dense = ctx.nnueDense;
+  fillNnueDenseFeatures(ctx, dense);
+
+  const acc = ctx.turn === SIDE_RED ? accR : accB;
+  const accOffset = ctx.nnueAccPly * net.hidden1;
+  const nnueCp = forwardNnueFromAccumulator(net, acc, accOffset, dense);
   const w = net.blendWeight;
   return Math.round(w * nnueCp + (1 - w) * handcraftedScore);
 }
 
 function evaluatePosition(ctx: SearchContext): number {
   const hc = evaluateHandcrafted(ctx);
-  if (getActiveNnue()) {
+  if (ctx.nnueNet) {
     return evaluateWithNnue(ctx, hc);
   }
   return hc;
+}
+
+// ============================================================================
+// 静态交换评估 (SEE) —— 精准识别必亏兑子与炮架/车 X-Ray 串打
+// ============================================================================
+
+function swapPieceValue(code: number): number {
+  if (!isRevealed(code)) return 280;
+  const pt = moveTypeOf(code);
+  return pt === PT_KING ? 12000 : PIECE_VAL[pt];
+}
+
+function findLeastValuableAttacker(
+  ctx: SearchContext,
+  targetSq: number,
+  attackerSide: number
+): number {
+  const board = ctx.board;
+  const tr = (targetSq / 9) | 0;
+  const tc = targetSq - tr * 9;
+  const attackerPalace = ctx.palaces[attackerSide];
+
+  let bestSq = -1;
+  let bestVal = Infinity;
+
+  const consider = (sq: number): void => {
+    const v = swapPieceValue(board[sq]);
+    if (v < bestVal) {
+      bestVal = v;
+      bestSq = sq;
+    }
+  };
+
+  // 1. 兵/卒（最低价值优先）
+  const fwd = attackerSide === SIDE_RED ? -1 : 1;
+  const backR = tr - fwd;
+  if (backR >= 0 && backR < 10) {
+    const bsq = backR * 9 + tc;
+    const p = board[bsq];
+    if (p !== EMPTY && apparentSideOf(p) === attackerSide && moveTypeOf(p) === PT_SOLDIER) {
+      consider(bsq);
+    }
+  }
+  const crossed = attackerSide === SIDE_RED ? tr <= 4 : tr >= 5;
+  if (crossed) {
+    const revSoldier = revealedCode(attackerSide, PT_SOLDIER);
+    if (tc > 0 && board[targetSq - 1] === revSoldier) consider(targetSq - 1);
+    if (tc < 8 && board[targetSq + 1] === revSoldier) consider(targetSq + 1);
+  }
+
+  // 2. 仕/士
+  for (let i = 0; i < 4; i++) {
+    const ar = tr + DIAG_DR[i];
+    const ac = tc + DIAG_DC[i];
+    if (ar < 0 || ar >= 10 || ac < 0 || ac >= 9) continue;
+    const asq = ar * 9 + ac;
+    const p = board[asq];
+    if (p !== EMPTY && apparentSideOf(p) === attackerSide && moveTypeOf(p) === PT_ADVISOR) {
+      if (isRevealed(p) || isInTraditionalPalace(tr, tc, attackerSide)) {
+        consider(asq);
+      }
+    }
+  }
+
+  // 3. 相/象
+  for (let i = 0; i < 4; i++) {
+    const dr = DIAG_DR[i];
+    const dc = DIAG_DC[i];
+    const er = tr + dr * 2;
+    const ec = tc + dc * 2;
+    if (er < 0 || er >= 10 || ec < 0 || ec >= 9) continue;
+    const esq = er * 9 + ec;
+    const p = board[esq];
+    if (p !== EMPTY && apparentSideOf(p) === attackerSide && moveTypeOf(p) === PT_ELEPHANT) {
+      if (board[(tr + dr) * 9 + (tc + dc)] === EMPTY) {
+        consider(esq);
+      }
+    }
+  }
+
+  // 4. 马
+  for (let i = 0; i < 8; i++) {
+    const hr = tr + HORSE_ATK_DR[i];
+    const hc = tc + HORSE_ATK_DC[i];
+    if (hr < 0 || hr >= 10 || hc < 0 || hc >= 9) continue;
+    const hsq = hr * 9 + hc;
+    const p = board[hsq];
+    if (p !== EMPTY && apparentSideOf(p) === attackerSide && moveTypeOf(p) === PT_HORSE) {
+      const legSq = (tr + HORSE_ATK_LEG_DR[i]) * 9 + (tc + HORSE_ATK_LEG_DC[i]);
+      if (board[legSq] === EMPTY) consider(hsq);
+    }
+  }
+
+  // 5. 正交射线：车、炮、明/暗将
+  for (let d = 0; d < 4; d++) {
+    const dr = ORTHO_DR[d];
+    const dc = ORTHO_DC[d];
+    let r = tr + dr;
+    let c = tc + dc;
+    let dist = 1;
+    let jumped = false;
+    while (r >= 0 && r < 10 && c >= 0 && c < 9) {
+      const sq = r * 9 + c;
+      const p = board[sq];
+      if (p !== EMPTY) {
+        if (!jumped) {
+          if (apparentSideOf(p) === attackerSide) {
+            const mt = moveTypeOf(p);
+            if (mt === PT_CHARIOT) {
+              consider(sq);
+            } else if (mt === PT_KING && dist === 1) {
+              if (isRevealed(p)) {
+                if (
+                  attackerPalace.present &&
+                  tr >= attackerPalace.minRow &&
+                  tr <= attackerPalace.maxRow &&
+                  tc >= attackerPalace.minCol &&
+                  tc <= attackerPalace.maxCol
+                ) {
+                  consider(sq);
+                }
+              } else if (isInTraditionalPalace(tr, tc, attackerSide)) {
+                consider(sq);
+              }
+            }
+          }
+          jumped = true;
+        } else {
+          if (apparentSideOf(p) === attackerSide && moveTypeOf(p) === PT_CANNON) {
+            consider(sq);
+          }
+          break;
+        }
+      }
+      r += dr;
+      c += dc;
+      dist++;
+    }
+  }
+
+  return bestSq;
+}
+
+/**
+ * 计算走法 (fromSq -> toSq) 吃掉目标明子的静态交换估值（正值有利，负值亏子）。
+ */
+function seeCapture(ctx: SearchContext, fromSq: number, toSq: number): number {
+  const board = ctx.board;
+  const target = board[toSq];
+  if (!isRevealed(target)) return 0;
+
+  const gain = ctx.seeGain;
+  const remSq = ctx.seeRemSq;
+  const remCode = ctx.seeRemCode;
+
+  const origTarget = target;
+  let atkSq = fromSq;
+  let atkCode = board[fromSq];
+  let side = apparentSideOf(atkCode);
+
+  gain[0] = swapPieceValue(origTarget);
+  let d = 0;
+  let remCount = 0;
+
+  // 第一步：将首攻方棋子移至目标格
+  remSq[remCount] = atkSq;
+  remCode[remCount] = atkCode;
+  remCount++;
+  board[atkSq] = EMPTY;
+  board[toSq] = atkCode;
+
+  while (d < 30) {
+    side = 1 - side;
+    const nextSq = findLeastValuableAttacker(ctx, toSq, side);
+    if (nextSq < 0) break;
+
+    d++;
+    gain[d] = swapPieceValue(board[toSq]) - gain[d - 1];
+    // 若即使保留上一轮也不可能比不吃更好，可提前终止
+    if (Math.max(-gain[d - 1], gain[d]) < 0) {
+      break;
+    }
+
+    atkCode = board[nextSq];
+    remSq[remCount] = nextSq;
+    remCode[remCount] = atkCode;
+    remCount++;
+    board[nextSq] = EMPTY;
+    board[toSq] = atkCode;
+  }
+
+  // 严格逆序恢复棋盘
+  board[toSq] = origTarget;
+  for (let i = remCount - 1; i >= 0; i--) {
+    board[remSq[i]] = remCode[i];
+  }
+
+  while (d > 0) {
+    gain[d - 1] = -Math.max(-gain[d - 1], gain[d]);
+    d--;
+  }
+  return gain[0];
 }
 
 // ============================================================================
@@ -1768,7 +2159,8 @@ function scoreMoves(
   offset: number,
   count: number,
   ttMove: number,
-  ply: number
+  ply: number,
+  prevMove = 0
 ): void {
   const board = ctx.board;
   const moves = ctx.moveBuf;
@@ -1776,6 +2168,8 @@ function scoreMoves(
   const side = ctx.turn;
   const killer1 = ctx.killers[ply * 2];
   const killer2 = ctx.killers[ply * 2 + 1];
+  const countermove =
+    prevMove > 0 ? ctx.countermoves[moveFrom(prevMove) * 90 + moveTo(prevMove)] : 0;
   const histBase = side * BOARD_SIZE * BOARD_SIZE;
 
   const pool = ctx.rootPool;
@@ -1802,7 +2196,13 @@ function scoreMoves(
         if (vicType === PT_KING) {
           s = 1500000;
         } else {
-          s = 1000000 + MVV_VAL[vicType] * 12 - MVV_VAL[atkType];
+          const see = seeCapture(ctx, fromSq, toSq);
+          if (see >= 0) {
+            s = 1000000 + MVV_VAL[vicType] * 12 - MVV_VAL[atkType];
+          } else {
+            // 亏子兑子降权到杀手步/历史步之后
+            s = -100000 + see;
+          }
         }
       } else {
         // 盲吃暗子排序：仅敌将未现身时最高优；仅己将未现身时排后面避免盲目送命
@@ -1819,6 +2219,8 @@ function scoreMoves(
       s = 450000;
     } else if (mv === killer2) {
       s = 440000;
+    } else if (mv === countermove) {
+      s = 430000;
     } else {
       s = ctx.history[histBase + fromSq * 90 + toSq];
       if (isDark(attacker)) {
@@ -1910,10 +2312,12 @@ function quiescence(
       if (!(enemyKingHidden && !ownKingHidden)) continue;
     }
 
-    // Delta Pruning：若吃掉该子 + 220 仍远低于 alpha，直接剪枝
+    // Delta Pruning + SEE 亏子剪枝：若吃掉该子 + 220 仍远低于 alpha，或静态交换必亏，直接剪枝
     if (!inCheckNow && isRevealed(target)) {
-      const gain = PIECE_VAL[moveTypeOf(target)];
+      const vicType = moveTypeOf(target);
+      const gain = PIECE_VAL[vicType];
       if (standPat + gain + 220 < alpha) continue;
+      if (vicType !== PT_KING && seeCapture(ctx, moveFrom(mv), toSq) < -30) continue;
     }
 
     const res = makeSearchMove(ctx, mv, ply);
@@ -1956,7 +2360,8 @@ function search(
   beta: number,
   ply: number,
   allowNull: boolean,
-  qMaxDepth: number
+  qMaxDepth: number,
+  prevMove = 0
 ): number {
   ctx.nodes++;
   if ((ctx.nodes & 2047) === 0) {
@@ -2001,6 +2406,16 @@ function search(
     }
   }
 
+  // 1.5 Reverse Futility Pruning (RFP)：浅层静态分远超 beta 时直接裁剪
+  let staticEval = -INF;
+  if (!isPv && !inCheckNow && depth <= 3 && Math.abs(beta) < MATE_THRESHOLD) {
+    staticEval = evaluatePosition(ctx);
+    const rfpMargin = 110 * depth;
+    if (staticEval - rfpMargin >= beta) {
+      return staticEval - rfpMargin;
+    }
+  }
+
   // 2. 空着裁剪 (Null-Move Pruning，残局少子时禁用以防困毙/迫移误剪)
   if (allowNull && !isPv && !inCheckNow && depth >= 3 && ctx.hiddenTotal <= 20) {
     let ownNonKing = 0;
@@ -2021,7 +2436,7 @@ function search(
       ctx.quietLen = 0;
 
       const R = depth >= 6 ? 3 : 2;
-      const nullScore = -search(ctx, depth - 1 - R, -beta, -beta + 1, ply + 1, false, qMaxDepth);
+      const nullScore = -search(ctx, depth - 1 - R, -beta, -beta + 1, ply + 1, false, qMaxDepth, 0);
 
       ctx.turn = side;
       ctx.hashLo = prevHashLo;
@@ -2042,16 +2457,32 @@ function search(
     return -MATE_SCORE + ply;
   }
 
-  scoreMoves(ctx, offset, count, ttMove, ply);
+  scoreMoves(ctx, offset, count, ttMove, ply, prevMove);
 
   let bestScore = -INF;
   let bestMove = 0;
+  const oneReplyExt = inCheckNow && count === 1 && ply < MAX_PLY - 6 ? 1 : 0;
 
   for (let i = 0; i < count; i++) {
     const mv = pickBestMove(ctx, offset, i, count);
     const fromSq = moveFrom(mv);
     const toSq = moveTo(mv);
-    const isCapture = ctx.board[toSq] !== EMPTY;
+    const movedCode = ctx.board[fromSq];
+    const targetCode = ctx.board[toSq];
+    const isCapture = targetCode !== EMPTY;
+
+    // 浅层非 PV 节点对严重亏子的明子吃子做 SEE 裁剪
+    if (
+      !isPv &&
+      !inCheckNow &&
+      depth <= 2 &&
+      i >= 1 &&
+      isRevealed(targetCode) &&
+      moveTypeOf(targetCode) !== PT_KING &&
+      seeCapture(ctx, fromSq, toSq) < -120 * depth
+    ) {
+      continue;
+    }
 
     const res = makeSearchMove(ctx, mv, ply);
 
@@ -2062,19 +2493,37 @@ function search(
       score = ctx.contempt;
     } else {
       const givesCheck = isInCheck(ctx, 1 - side);
-      const ext = givesCheck && ply < MAX_PLY - 6 ? 1 : 0;
-      const nextDepth = depth - 1 + ext;
-
       const delta = res.risk.expectedDelta + res.repCheckWarnPenalty;
       const riskMass = res.risk.pWin + res.risk.pLose;
       const hasRisk = riskMass > 0;
+
+      // Futility Pruning：浅层非将军无风险安静步，静态分加余量仍不及 alpha 则跳过
+      if (
+        !isPv &&
+        !inCheckNow &&
+        depth <= 2 &&
+        i >= 3 &&
+        !isCapture &&
+        !isDark(movedCode) &&
+        !givesCheck &&
+        !hasRisk &&
+        staticEval > -INF &&
+        staticEval + 130 * depth + 60 <= alpha
+      ) {
+        unmakeSearchMove(ctx, ply);
+        continue;
+      }
+
+      const ext = Math.min(1, (givesCheck && ply < MAX_PLY - 6 ? 1 : 0) + oneReplyExt);
+      const nextDepth = depth - 1 + ext;
+
       const riskMargin = hasRisk ? Math.min(260, Math.round(riskMass * 1400) + 12) : 0;
       // 精确平移子节点窗口：若无非线性概率变换，(-child) + delta ∈ (alpha, beta) <=> child ∈ (delta - beta, delta - alpha)
       const cAlpha = Math.max(-INF, delta - beta - riskMargin);
       const cBeta = Math.min(INF, delta - alpha + riskMargin);
 
       if (i === 0 || riskMass >= 0.15) {
-        score = -search(ctx, nextDepth, cAlpha, cBeta, ply + 1, true, qMaxDepth) + delta;
+        score = -search(ctx, nextDepth, cAlpha, cBeta, ply + 1, true, qMaxDepth, mv) + delta;
       } else {
         // Late Move Reduction (LMR)：对后序安静走法（含安静翻子）渐进减层试探
         let reduction = 0;
@@ -2083,12 +2532,12 @@ function search(
         }
         const zwAlpha = Math.max(-INF, delta - alpha - 1 - riskMargin);
         const zwBeta = Math.min(INF, delta - alpha + riskMargin);
-        score = -search(ctx, nextDepth - reduction, zwAlpha, zwBeta, ply + 1, true, qMaxDepth) + delta;
+        score = -search(ctx, nextDepth - reduction, zwAlpha, zwBeta, ply + 1, true, qMaxDepth, mv) + delta;
         if (!ctx.aborted && score > alpha && reduction > 0) {
-          score = -search(ctx, nextDepth, zwAlpha, zwBeta, ply + 1, true, qMaxDepth) + delta;
+          score = -search(ctx, nextDepth, zwAlpha, zwBeta, ply + 1, true, qMaxDepth, mv) + delta;
         }
         if (!ctx.aborted && score > alpha && score < beta) {
-          score = -search(ctx, nextDepth, cAlpha, cBeta, ply + 1, true, qMaxDepth) + delta;
+          score = -search(ctx, nextDepth, cAlpha, cBeta, ply + 1, true, qMaxDepth, mv) + delta;
         }
       }
 
@@ -2113,6 +2562,9 @@ function search(
           if (ctx.killers[kIdx] !== mv) {
             ctx.killers[kIdx + 1] = ctx.killers[kIdx];
             ctx.killers[kIdx] = mv;
+          }
+          if (prevMove > 0) {
+            ctx.countermoves[moveFrom(prevMove) * 90 + moveTo(prevMove)] = mv;
           }
           const hIdx = side * BOARD_SIZE * BOARD_SIZE + fromSq * 90 + toSq;
           ctx.history[hIdx] = Math.min(300000, ctx.history[hIdx] + depth * depth * 12);
@@ -2204,6 +2656,273 @@ function sqToCoord(sq: number): Coord {
 }
 
 /**
+ * 单元测试辅助：直接调用静态交换评估 SEE。
+ */
+export function evaluateSeeForTest(state: GameState, from: Coord, to: Coord): number {
+  const ctx = buildSearchContext(state);
+  return seeCapture(ctx, from.row * 9 + from.col, to.row * 9 + to.col);
+}
+
+/**
+ * 单元测试辅助：校验增量 NNUE 累加器在多步走子/翻子/撤销过程中与全量推理完全一致。
+ */
+export function verifyIncrementalNnueParityForTest(
+  state: GameState,
+  plies = 20,
+  seed = 123
+): { maxDiff: number; samples: number } {
+  const ctx = buildSearchContext(state);
+  if (!ctx.nnueNet) return { maxDiff: 0, samples: 0 };
+
+  let maxDiff = 0;
+  let samples = 0;
+  let s = seed >>> 0;
+  const rng = (): number => {
+    s = (s + 0x6d2b79f5) | 0;
+    let t = Math.imul(s ^ (s >>> 15), 1 | s);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 0x100000000;
+  };
+
+  const checkParity = (): void => {
+    const full = evaluateFullNnueScratch(ctx);
+    const dense = ctx.nnueDense;
+    fillNnueDenseFeatures(ctx, dense);
+    const acc = ctx.turn === SIDE_RED ? ctx.nnueAccRed! : ctx.nnueAccBlack!;
+    const inc = forwardNnueFromAccumulator(
+      ctx.nnueNet!,
+      acc,
+      ctx.nnueAccPly * ctx.nnueNet!.hidden1,
+      dense
+    );
+    const diff = Math.abs(full - inc);
+    if (diff > maxDiff) maxDiff = diff;
+    samples++;
+  };
+
+  checkParity();
+  const playedPlies: number[] = [];
+  for (let p = 0; p < plies; p++) {
+    const offset = p * MAX_MOVES;
+    const cnt = generateLegalMoves(ctx, ctx.turn, offset, false);
+    if (cnt === 0) break;
+    const mv = ctx.moveBuf[offset + Math.floor(rng() * cnt)];
+    const res = makeSearchMove(ctx, mv, p);
+    playedPlies.push(p);
+    checkParity();
+    if (res.terminalWinner >= 0 || res.terminalDraw) break;
+  }
+  for (let i = playedPlies.length - 1; i >= 0; i--) {
+    unmakeSearchMove(ctx, playedPlies[i]);
+    checkParity();
+  }
+  return { maxDiff, samples };
+}
+
+/**
+ * 根节点浅层多分支 Expectimax（Chance Node）：
+ * 仅依据公开暗子池 rootPool.counts，把暗子翻开后的可能身份聚为「己方大子 / 己方小兵仕相 / 敌方未即死卧底」
+ * 三大概率分支，分别替换占位明兵并展开浅层搜索，按胜率加权融合即死/必胜概率。
+ */
+function evaluateRootDarkFlipExpectimax(
+  ctx: SearchContext,
+  mv: number,
+  depth: number,
+  qMaxDepth: number,
+  movedCode: number,
+  capturedCode: number,
+  repCheckWarnPenalty: number
+): number {
+  const toSq = moveTo(mv);
+  const board = ctx.board;
+  const enemy = ctx.turn;
+  const mover = 1 - enemy;
+  const pool = ctx.rootPool;
+  const total = pool.total;
+  const scale = 1 / total;
+  const ownOff = mover * 7;
+  const enemyOff = enemy * 7;
+
+  let pCapWin = 0;
+  let pCapLose = 0;
+  let capMatDelta = 0;
+  if (isDark(capturedCode)) {
+    pCapWin = Math.min(1, pool.counts[enemyOff] * scale);
+    pCapLose = Math.min(1, pool.counts[ownOff] * scale);
+    const nonKingDenom = Math.max(1, total - pool.counts[ownOff] - pool.counts[enemyOff]);
+    const ownNonKingSum =
+      pool.counts[ownOff] > 0
+        ? mover === SIDE_RED
+          ? pool.redValueSum - 360
+          : pool.blackValueSum - 360
+        : mover === SIDE_RED
+          ? pool.redValueSum
+          : pool.blackValueSum;
+    const enemyNonKingSum =
+      pool.counts[enemyOff] > 0
+        ? enemy === SIDE_RED
+          ? pool.redValueSum - 360
+          : pool.blackValueSum - 360
+        : enemy === SIDE_RED
+          ? pool.redValueSum
+          : pool.blackValueSum;
+    const slotSwing = apparentSideOf(capturedCode) === enemy ? 36 : -30;
+    capMatDelta = Math.round(((enemyNonKingSum - ownNonKingSum) / nonKingDenom) * 0.55 + slotSwing);
+  }
+
+  const survCap = Math.max(0, 1 - pCapWin - pCapLose);
+  const ownKingSq = mover === SIDE_RED ? ctx.redKingSq : ctx.blackKingSq;
+  const enemyKingSq = enemy === SIDE_RED ? ctx.redKingSq : ctx.blackKingSq;
+  const toAttackedByEnemy = isSquareAttacked(ctx, toSq, enemy);
+  const toDefendedByOwn = isSquareAttacked(ctx, toSq, mover);
+
+  let majCnt = 0;
+  let majVal = 0;
+  let minCnt = 0;
+  let minVal = 0;
+  let enCnt = 0;
+  let enVal = 0;
+
+  // 1. 己方暗将
+  const cOwnK = pool.counts[ownOff];
+  if (cOwnK > 0) {
+    let ownKInstantLose = toAttackedByEnemy;
+    if (!ownKInstantLose && enemyKingSq >= 0) {
+      ownKInstantLose = wouldFlippedEnemyPieceAttackKing(board, toSq, PT_KING, enemy, enemyKingSq);
+    }
+    if (!ownKInstantLose) {
+      const tr = (toSq / 9) | 0;
+      const ownHomeDist = mover === SIDE_RED ? 9 - tr : tr;
+      minCnt += cOwnK;
+      minVal += cOwnK * (360 + 40 - ownHomeDist * 18);
+    }
+  }
+
+  // 2. 己方大子（车/炮/马）
+  for (const pt of [PT_HORSE, PT_CHARIOT, PT_CANNON]) {
+    const c = pool.counts[ownOff + pt - 1];
+    if (c > 0) {
+      majCnt += c;
+      majVal += c * PIECE_VAL[pt];
+    }
+  }
+
+  // 3. 己方小兵仕相
+  for (const pt of [PT_ADVISOR, PT_ELEPHANT, PT_SOLDIER]) {
+    const c = pool.counts[ownOff + pt - 1];
+    if (c > 0) {
+      minCnt += c;
+      minVal += c * PIECE_VAL[pt];
+    }
+  }
+
+  // 4. 敌方暗将
+  const cEnK = pool.counts[enemyOff];
+  if (cEnK > 0) {
+    const enKInstantLose =
+      ownKingSq >= 0 && wouldFlippedEnemyPieceAttackKing(board, toSq, PT_KING, enemy, ownKingSq);
+    if (!enKInstantLose) {
+      enCnt += cEnK;
+      enVal += cEnK * (360 + (toDefendedByOwn && !toAttackedByEnemy ? 95 : 0));
+    }
+  }
+
+  // 5. 敌方非将棋子
+  for (let pt = PT_ADVISOR; pt <= PT_SOLDIER; pt++) {
+    const c = pool.counts[enemyOff + pt - 1];
+    if (c <= 0) continue;
+    if (ownKingSq >= 0 && wouldFlippedEnemyPieceAttackKing(board, toSq, pt, enemy, ownKingSq)) {
+      continue;
+    }
+    enCnt += c;
+    enVal += c * PIECE_VAL[pt];
+  }
+
+  const placeholderCode = board[toSq];
+  const savedHashLo = ctx.hashLo;
+  const savedHashHi = ctx.hashHi;
+  const savedAccPly = ctx.nnueAccPly;
+  const branchDepth = Math.max(1, depth - 2);
+  const branchQDepth = Math.min(qMaxDepth, 4);
+
+  const runBranch = (repCode: number, matAdj: number): number => {
+    board[toSq] = repCode;
+    const oldZ = placeholderCode * BOARD_SIZE + toSq;
+    const newZ = repCode * BOARD_SIZE + toSq;
+    ctx.hashLo = (savedHashLo ^ ZOBRIST_PIECE_LO[oldZ] ^ ZOBRIST_PIECE_LO[newZ]) >>> 0;
+    ctx.hashHi = (savedHashHi ^ ZOBRIST_PIECE_HI[oldZ] ^ ZOBRIST_PIECE_HI[newZ]) >>> 0;
+    pushNnueAccReplaceSquare(ctx, toSq, placeholderCode, repCode);
+
+    const sc =
+      -search(ctx, branchDepth, -INF, INF, 1, true, branchQDepth, mv) +
+      matAdj +
+      capMatDelta +
+      repCheckWarnPenalty;
+
+    board[toSq] = placeholderCode;
+    ctx.hashLo = savedHashLo;
+    ctx.hashHi = savedHashHi;
+    ctx.nnueAccPly = savedAccPly;
+    return sc;
+  };
+
+  let wTotal = pCapWin;
+
+  // 分支 A：己方大子
+  if (majCnt > 0 && survCap > 0) {
+    const avgVal = majVal / majCnt;
+    const cChariot = pool.counts[ownOff + PT_CHARIOT - 1];
+    const cCannon = pool.counts[ownOff + PT_CANNON - 1];
+    const cHorse = pool.counts[ownOff + PT_HORSE - 1];
+    const repPt =
+      cChariot > 0 && avgVal >= 700 ? PT_CHARIOT : cCannon >= cHorse ? PT_CANNON : PT_HORSE;
+    const branchScore = runBranch(revealedCode(mover, repPt), Math.round(avgVal - PIECE_VAL[repPt]));
+    if (ctx.aborted) return 0;
+    wTotal += survCap * (majCnt * scale) * scoreToWinProb(branchScore);
+  }
+
+  // 分支 B：己方小兵仕相（含安全己将）
+  if (minCnt > 0 && survCap > 0) {
+    const avgVal = minVal / minCnt;
+    const cAdvEle =
+      pool.counts[ownOff + PT_ADVISOR - 1] + pool.counts[ownOff + PT_ELEPHANT - 1];
+    const repPt = cAdvEle > 0 ? PT_ADVISOR : PT_SOLDIER;
+    const branchScore = runBranch(revealedCode(mover, repPt), Math.round(avgVal - PIECE_VAL[repPt]));
+    if (ctx.aborted) return 0;
+    wTotal += survCap * (minCnt * scale) * scoreToWinProb(branchScore);
+  }
+
+  // 分支 C：未直接照将的敌方卧底
+  if (enCnt > 0 && survCap > 0) {
+    const avgVal = enVal / enCnt;
+    const candidates =
+      avgVal >= 380
+        ? [PT_HORSE, PT_ADVISOR, PT_SOLDIER, PT_ELEPHANT]
+        : avgVal >= 220
+          ? [PT_ADVISOR, PT_SOLDIER, PT_ELEPHANT]
+          : [PT_SOLDIER, PT_ADVISOR, PT_ELEPHANT];
+    let repPt = 0;
+    for (const pt of candidates) {
+      if (ownKingSq < 0 || !wouldFlippedEnemyPieceAttackKing(board, toSq, pt, enemy, ownKingSq)) {
+        repPt = pt;
+        break;
+      }
+    }
+    if (repPt > 0) {
+      const branchScore = runBranch(
+        revealedCode(enemy, repPt),
+        -Math.round(avgVal - PIECE_VAL[repPt])
+      );
+      if (ctx.aborted) return 0;
+      wTotal += survCap * (enCnt * scale) * scoreToWinProb(branchScore);
+    }
+  }
+
+  void movedCode;
+  return Math.round(winProbToScore(wTotal));
+}
+
+/**
  * 内部辅助：导出用于单元测试的合法走法列表（验证高速引擎与 rules.ts 100% 规则一致）
  */
 export function getEngineLegalMovesForTest(state: GameState): AiMove[] {
@@ -2226,8 +2945,8 @@ export function chooseAiMoveWithStats(
   difficulty: AiDifficulty,
   rng: () => number = Math.random
 ): AiSearchResult {
-  const startMs = performance.now();
   const usedNnue = getActiveNnue() !== null;
+  const startMs = performance.now();
 
   if (state.winner || state.draw) {
     return { move: null, depth: 0, nodes: 0, score: 0, elapsedMs: 0, usedNnue };
@@ -2315,6 +3034,9 @@ export function chooseAiMoveWithStats(
   let completedDepth = 0;
   let bestMoveOverall = rootMoves[0];
   let bestScoreOverall = -INF;
+  let prevBestMove = 0;
+  let prevBestScore = 0;
+  let bestMoveStability = 0;
 
   // 迭代加深 (Iterative Deepening) + 渴望窗口 (Aspiration Windows)
   const rootMargin = Math.max(cfg.noiseRange, cfg.blunderMargin);
@@ -2343,6 +3065,8 @@ export function chooseAiMoveWithStats(
 
       for (let i = 0; i < rootCount; i++) {
         const mv = rootMoves[i];
+        const movedCode = ctx.board[moveFrom(mv)];
+        const capturedCode = ctx.board[moveTo(mv)];
         const res = makeSearchMove(ctx, mv, 0);
 
         let score: number;
@@ -2364,6 +3088,21 @@ export function chooseAiMoveWithStats(
 
           if (enemyLegalCount === 0) {
             score = MATE_SCORE - 2;
+          } else if (
+            isDark(movedCode) &&
+            depth >= 2 &&
+            ctx.rootPool.total >= 2 &&
+            !(depth >= 4 && curAlpha >= MATE_THRESHOLD - 100)
+          ) {
+            score = evaluateRootDarkFlipExpectimax(
+              ctx,
+              mv,
+              depth,
+              cfg.qMaxDepth,
+              movedCode,
+              capturedCode,
+              res.repCheckWarnPenalty
+            );
           } else if (needMultiMoveExact) {
             // 带扰动难度：以 (iterBestScore - rootMargin - 20) 为窗口下界，确保候选集内所有走法均获精确评分，
             // 同时严厉剪掉大漏勺（绝不会把送将/被杀着当成同分候选！）
@@ -2373,27 +3112,29 @@ export function chooseAiMoveWithStats(
                 : Math.max(-INF, iterBestScore - rootMargin - 24);
             const cAlpha = Math.max(-INF, delta - beta - riskMargin);
             const cBeta = Math.min(INF, delta - floorAlpha + riskMargin);
-            score = -search(ctx, depth - 1, cAlpha, cBeta, 1, true, cfg.qMaxDepth) + delta;
+            score = -search(ctx, depth - 1, cAlpha, cBeta, 1, true, cfg.qMaxDepth, mv) + delta;
             if (score <= floorAlpha) failedLow = true;
+            if (hasRisk) {
+              score = combineRiskAdjustedScore(score, res.risk.pWin, res.risk.pLose);
+            }
           } else {
             const cAlpha = Math.max(-INF, delta - beta - riskMargin);
             const cBeta = Math.min(INF, delta - curAlpha + riskMargin);
             if (i === 0 || riskMass >= 0.15) {
-              score = -search(ctx, depth - 1, cAlpha, cBeta, 1, true, cfg.qMaxDepth) + delta;
+              score = -search(ctx, depth - 1, cAlpha, cBeta, 1, true, cfg.qMaxDepth, mv) + delta;
             } else {
               const zwAlpha = Math.max(-INF, delta - curAlpha - 1 - riskMargin);
               const zwBeta = Math.min(INF, delta - curAlpha + riskMargin);
-              score = -search(ctx, depth - 1, zwAlpha, zwBeta, 1, true, cfg.qMaxDepth) + delta;
+              score = -search(ctx, depth - 1, zwAlpha, zwBeta, 1, true, cfg.qMaxDepth, mv) + delta;
               if (!ctx.aborted && score > curAlpha && score < beta) {
-                score = -search(ctx, depth - 1, cAlpha, cBeta, 1, true, cfg.qMaxDepth) + delta;
+                score = -search(ctx, depth - 1, cAlpha, cBeta, 1, true, cfg.qMaxDepth, mv) + delta;
               } else if (score <= curAlpha) {
                 failedLow = true;
               }
             }
-          }
-
-          if (hasRisk) {
-            score = combineRiskAdjustedScore(score, res.risk.pWin, res.risk.pLose);
+            if (hasRisk) {
+              score = combineRiskAdjustedScore(score, res.risk.pWin, res.risk.pLose);
+            }
           }
         }
 
@@ -2466,9 +3207,25 @@ export function chooseAiMoveWithStats(
       rootScores[j + 1] = sc;
     }
 
-    // 已找到必胜杀棋或已消耗超过 60% 时间预算则提前结束
+    // 自适应时间管理：稳定领先提前落子，局势剧烈反转时延长思考
+    if (bestMoveOverall === prevBestMove) {
+      bestMoveStability++;
+    } else {
+      bestMoveStability = 1;
+    }
+    const scoreGap = rootCount >= 2 ? rootScores[0] - rootScores[1] : 500;
+    let softRatio = 0.62;
+    if (!needMultiMoveExact && depth >= 4 && bestMoveStability >= 3 && scoreGap >= 150) {
+      softRatio = 0.38;
+    } else if (depth >= 3 && (bestMoveOverall !== prevBestMove || bestScoreOverall < prevBestScore - 60)) {
+      softRatio = 0.84;
+    }
+    prevBestMove = bestMoveOverall;
+    prevBestScore = bestScoreOverall;
+
+    // 已找到必胜杀棋或已消耗超过自适应时间预算则提前结束
     if (bestScoreOverall >= MATE_THRESHOLD) break;
-    if (performance.now() - startMs >= cfg.timeBudgetMs * 0.62) break;
+    if (performance.now() - startMs >= cfg.timeBudgetMs * softRatio) break;
   }
 
   // 根据难度选择最终落子（master 为 0 噪声纯最优，easy/medium/hard 仅在精确评估过的合理候选内微调）

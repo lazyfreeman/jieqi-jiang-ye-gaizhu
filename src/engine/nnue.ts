@@ -236,3 +236,77 @@ export function forwardNnue(
   if (cp < -3500) return -3500;
   return cp;
 }
+
+/**
+ * 基于增量累加器（已预计算 b1 + sum(w1Sparse)）的极速前向推理：
+ * 仅计算 20 维稠密特征投影 + SCReLU + FC2 + CReLU + FC3，避免每步重扫 90 格棋盘。
+ */
+export function forwardNnueFromAccumulator(
+  net: DecodedNnueNetwork,
+  acc: Float32Array,
+  accOffset: number,
+  denseFeatures: Float32Array
+): number {
+  const h1 = net.hidden1;
+  const h2 = net.hidden2;
+  const acc1 = net.h1Buf;
+  const acc2 = net.h2Buf;
+  const w1d = net.w1Dense;
+
+  // 1. 从增量稀疏累加器拷贝
+  for (let j = 0; j < h1; j++) {
+    acc1[j] = acc[accOffset + j];
+  }
+
+  // 2. 累加稠密暗子池特征（20 维）
+  for (let k = 0; k < NNUE_DENSE_DIM; k++) {
+    const v = denseFeatures[k];
+    if (v === 0) continue;
+    const base = k * h1;
+    for (let j = 0; j < h1; j++) {
+      acc1[j] += v * w1d[base + j];
+    }
+  }
+
+  // 3. SCReLU: clamp(x, 0, 1)^2
+  for (let j = 0; j < h1; j++) {
+    const x = acc1[j];
+    if (x <= 0) {
+      acc1[j] = 0;
+    } else if (x >= 1) {
+      acc1[j] = 1;
+    } else {
+      acc1[j] = x * x;
+    }
+  }
+
+  // 4. 第二隐藏层 + CReLU
+  const b2 = net.b2;
+  const w2 = net.w2;
+  for (let m = 0; m < h2; m++) {
+    acc2[m] = b2[m];
+  }
+  for (let j = 0; j < h1; j++) {
+    const a = acc1[j];
+    if (a === 0) continue;
+    const base = j * h2;
+    for (let m = 0; m < h2; m++) {
+      acc2[m] += a * w2[base + m];
+    }
+  }
+
+  // 5. 输出层
+  const w3 = net.w3;
+  let out = net.b3;
+  for (let m = 0; m < h2; m++) {
+    let x = acc2[m];
+    if (x <= 0) continue;
+    if (x > 1) x = 1;
+    out += x * w3[m];
+  }
+
+  const cp = out * net.outputScale;
+  if (cp > 3500) return 3500;
+  if (cp < -3500) return -3500;
+  return cp;
+}
