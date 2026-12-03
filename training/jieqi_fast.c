@@ -1,11 +1,11 @@
 /*
- * 动态九宫揭棋 · 高速 C11 + OpenMP 自对弈与 NNUE 特征提取引擎
+ * 动态九宫揭棋 · 高速 C11 + OpenMP 自对弈与 NNUE v2 特征提取引擎
  *
  * 编译命令（Linux / Google Colab）:
- *   gcc -O3 -march=native -fopenmp -shared -fPIC jieqi_fast.c -o libjieqi_fast.so -lm
+ *   gcc -O3 -march=native -ffast-math -fopenmp -shared -fPIC jieqi_fast.c -o libjieqi_fast.so -lm
  *
  * 与前端 TypeScript 引擎 (src/engine/rules.ts, src/engine/ai.ts, src/engine/nnue.ts)
- * 严格保持规则与 2634 稀疏 + 20 稠密 NNUE 特征完全位对齐！
+ * 严格保持规则与 v1(2634) / v2(3530) 稀疏 + 20 稠密 NNUE 特征完全位对齐！
  */
 
 #include <stdint.h>
@@ -37,11 +37,27 @@
 #define MATE_SCORE 28000
 #define MATE_THRESHOLD 25000
 
-#define NNUE_SPARSE_DIM 2634
+#define NNUE_V1_VERSION 1
+#define NNUE_V2_VERSION 2
+#define NNUE_V1_SPARSE_DIM 2634
+#define NNUE_V2_SPARSE_DIM 3530
 #define NNUE_DENSE_DIM 20
 #define NNUE_OWN_PALACE_OFFSET 2520
 #define NNUE_ENEMY_PALACE_OFFSET 2577
-#define MAX_ACTIVE_SPARSE 34
+#define NNUE_REL_OWN_KING_OFFSET 2634
+#define NNUE_REL_ENEMY_KING_OFFSET 3082
+#define NNUE_REL_KING_SLOTS 28
+#define MAX_ACTIVE_SPARSE 96
+
+#define MAX_H1 256
+#define MAX_H2 64
+
+#define TT_SIZE 65536
+#define TT_MASK (TT_SIZE - 1)
+#define TT_EMPTY 0
+#define TT_EXACT 1
+#define TT_LOWER 2
+#define TT_UPPER 3
 
 static const int PIECE_VAL[8] = {0, 12000, 255, 270, 445, 940, 490, 145};
 static const int DARK_SLOT_VAL[8] = {0, 18, 20, 22, 30, 46, 38, 16};
@@ -167,19 +183,23 @@ static const InitSlot INITIAL_SLOTS[32] = {
 };
 
 /* ============================================================================
- * 可选的 NNUE 浮点模型结构（支持多代自我对弈与 Arena 竞技场对比）
+ * NNUE 模型结构（支持 v1 与 v2 双视角，支持自定义兵种价值）
  * ============================================================================ */
 
 typedef struct {
   int enabled;
+  int version;
+  int sparse_dim;
   int h1;
   int h2;
   float output_scale;
   float blend_weight;
-  float *w1_sparse; /* [NNUE_SPARSE_DIM * h1] */
+  int has_piece_values;
+  int piece_values[8];
+  float *w1_sparse; /* [sparse_dim * h1] */
   float *w1_dense;  /* [NNUE_DENSE_DIM * h1] */
   float *b1;        /* [h1] */
-  float *w2;        /* [h1 * h2] */
+  float *w2;        /* [w2_rows * h2] */
   float *b2;        /* [h2] */
   float *w3;        /* [h2] */
   float b3;
@@ -189,6 +209,8 @@ static NnueModel g_models[2] = {{0}, {0}};
 
 void set_nnue_model(
     int slot,
+    int version,
+    int sparse_dim,
     int h1,
     int h2,
     float output_scale,
@@ -199,29 +221,38 @@ void set_nnue_model(
     const float *w2,
     const float *b2,
     const float *w3,
-    float b3) {
+    float b3,
+    const int32_t *piece_values) {
   if (slot < 0 || slot > 1) return;
   NnueModel *m = &g_models[slot];
   free(m->w1_sparse); free(m->w1_dense); free(m->b1);
   free(m->w2); free(m->b2); free(m->w3);
   memset(m, 0, sizeof(NnueModel));
-  if (h1 <= 0 || h2 <= 0 || !w1_sparse) return;
+  if (h1 <= 0 || h1 > MAX_H1 || h2 <= 0 || h2 > MAX_H2 || !w1_sparse) return;
+  if (version != NNUE_V1_VERSION && version != NNUE_V2_VERSION) return;
 
+  int w2_rows = (version == NNUE_V2_VERSION) ? (h1 * 2) : h1;
   m->enabled = 1;
+  m->version = version;
+  m->sparse_dim = sparse_dim;
   m->h1 = h1;
   m->h2 = h2;
   m->output_scale = output_scale;
   m->blend_weight = blend_weight;
-  m->w1_sparse = (float *)malloc((size_t)NNUE_SPARSE_DIM * h1 * sizeof(float));
+  if (piece_values) {
+    m->has_piece_values = 1;
+    for (int i = 0; i < 8; i++) m->piece_values[i] = (int)piece_values[i];
+  }
+  m->w1_sparse = (float *)malloc((size_t)sparse_dim * h1 * sizeof(float));
   m->w1_dense  = (float *)malloc((size_t)NNUE_DENSE_DIM * h1 * sizeof(float));
   m->b1        = (float *)malloc((size_t)h1 * sizeof(float));
-  m->w2        = (float *)malloc((size_t)h1 * h2 * sizeof(float));
+  m->w2        = (float *)malloc((size_t)w2_rows * h2 * sizeof(float));
   m->b2        = (float *)malloc((size_t)h2 * sizeof(float));
   m->w3        = (float *)malloc((size_t)h2 * sizeof(float));
-  memcpy(m->w1_sparse, w1_sparse, (size_t)NNUE_SPARSE_DIM * h1 * sizeof(float));
+  memcpy(m->w1_sparse, w1_sparse, (size_t)sparse_dim * h1 * sizeof(float));
   memcpy(m->w1_dense, w1_dense, (size_t)NNUE_DENSE_DIM * h1 * sizeof(float));
   memcpy(m->b1, b1, (size_t)h1 * sizeof(float));
-  memcpy(m->w2, w2, (size_t)h1 * h2 * sizeof(float));
+  memcpy(m->w2, w2, (size_t)w2_rows * h2 * sizeof(float));
   memcpy(m->b2, b2, (size_t)h2 * sizeof(float));
   memcpy(m->w3, w3, (size_t)h2 * sizeof(float));
   m->b3 = b3;
@@ -233,52 +264,6 @@ void clear_nnue_model(int slot) {
   free(m->w1_sparse); free(m->w1_dense); free(m->b1);
   free(m->w2); free(m->b2); free(m->w3);
   memset(m, 0, sizeof(NnueModel));
-}
-
-static inline float nnue_forward(
-    const NnueModel *m,
-    const int32_t *sparse_idx,
-    int sparse_cnt,
-    const float *dense) {
-  float h1_buf[256];
-  float h2_buf[64];
-  int h1 = m->h1;
-  int h2 = m->h2;
-  for (int j = 0; j < h1; j++) h1_buf[j] = m->b1[j];
-  for (int i = 0; i < sparse_cnt; i++) {
-    const float *row = m->w1_sparse + (size_t)sparse_idx[i] * h1;
-    for (int j = 0; j < h1; j++) h1_buf[j] += row[j];
-  }
-  for (int k = 0; k < NNUE_DENSE_DIM; k++) {
-    float v = dense[k];
-    if (v == 0.0f) continue;
-    const float *row = m->w1_dense + (size_t)k * h1;
-    for (int j = 0; j < h1; j++) h1_buf[j] += v * row[j];
-  }
-  for (int j = 0; j < h1; j++) {
-    float x = h1_buf[j];
-    if (x <= 0.0f) h1_buf[j] = 0.0f;
-    else if (x >= 1.0f) h1_buf[j] = 1.0f;
-    else h1_buf[j] = x * x;
-  }
-  for (int q = 0; q < h2; q++) h2_buf[q] = m->b2[q];
-  for (int j = 0; j < h1; j++) {
-    float a = h1_buf[j];
-    if (a == 0.0f) continue;
-    const float *row = m->w2 + (size_t)j * h2;
-    for (int q = 0; q < h2; q++) h2_buf[q] += a * row[q];
-  }
-  float out = m->b3;
-  for (int q = 0; q < h2; q++) {
-    float x = h2_buf[q];
-    if (x <= 0.0f) continue;
-    if (x > 1.0f) x = 1.0f;
-    out += x * m->w3[q];
-  }
-  float cp = out * m->output_scale;
-  if (cp > 3500.0f) cp = 3500.0f;
-  if (cp < -3500.0f) cp = -3500.0f;
-  return cp;
 }
 
 /* ============================================================================
@@ -320,6 +305,15 @@ static inline int in_trad_palace(int r, int c, int side) {
   return side == SIDE_RED ? (r >= 7 && r <= 9) : (r >= 0 && r <= 2);
 }
 
+typedef struct {
+  uint64_t key;
+  int16_t score;
+  int8_t depth;
+  uint8_t flag;
+  uint16_t best_move;
+  uint8_t gen;
+} TTEntry;
+
 /* 完整真实局面（供自对弈裁判使用；搜索时只复制公开字段，严禁泄密） */
 typedef struct {
   int8_t pub_board[BOARD_SIZE]; /* 公开编码 0..28 */
@@ -334,6 +328,7 @@ typedef struct {
   int move_count;
   int last_progress_ply;
   uint64_t pos_hashes[260];
+  uint64_t pub_hashes[260];
   uint8_t hist_mover[260];
   uint8_t hist_check[260];
 } RealGame;
@@ -353,7 +348,16 @@ typedef struct {
   int black_pool_val;
   int red_pool_cnt;
   int black_pool_cnt;
+  int piece_val[8];
+  int hidden_king_pool_val;
   const NnueModel *nnue;
+  float acc_red[MAX_PLY + 4][MAX_H1];
+  float acc_black[MAX_PLY + 4][MAX_H1];
+  int acc_ply;
+  uint64_t hash;
+  uint16_t killers[MAX_PLY + 2][2];
+  TTEntry *tt;
+  uint8_t tt_gen;
   int nodes;
 } PubSearch;
 
@@ -605,50 +609,65 @@ static int gen_legal_moves_raw(
 }
 
 /* ============================================================================
- * NNUE 特征提取（与 src/engine/nnue.ts 严格 100% 位对齐）
+ * NNUE v1/v2 特征提取与双视角增量累加器（与 src/engine/nnue.ts & ai.ts 位对齐）
  * ============================================================================ */
 
-static int extract_nnue_features(
-    const PubSearch *ps,
-    int32_t *sparse_out,
-    float *dense_out) {
-  int stm = ps->turn;
+static inline int board_piece_sparse_idx(int8_t p, int sq, int stm) {
+  int r = sq / 9, c = sq % 9;
+  int norm_r = stm == SIDE_RED ? r : (9 - r);
+  int norm_sq = norm_r * 9 + c;
+  int ch;
+  if (is_revealed(p)) {
+    int side = p <= 7 ? SIDE_RED : SIDE_BLACK;
+    int pt_idx = (side == SIDE_RED ? p : p - 7) - 1;
+    ch = (side == stm ? 0 : 7) + pt_idx;
+  } else {
+    int slot_side = p <= 21 ? SIDE_RED : SIDE_BLACK;
+    int pt_idx = (slot_side == SIDE_RED ? p - 14 : p - 21) - 1;
+    ch = (slot_side == stm ? 14 : 21) + pt_idx;
+  }
+  return ch * 90 + norm_sq;
+}
+
+static inline int rel_king_feature_idx(int8_t p, int sq, int king_sq, int stm, int is_own_king) {
+  if (king_sq < 0 || sq == king_sq) return -1;
+  int r = sq / 9, c = sq % 9;
+  int norm_r = stm == SIDE_RED ? r : (9 - r);
+  int kr = king_sq / 9, kc = king_sq % 9;
+  int king_norm_r = stm == SIDE_RED ? kr : (9 - kr);
+
+  int dr = norm_r - king_norm_r;
+  int dc = c - kc;
+  if (dr == 0 && dc == 0) return -1;
+
+  int slot;
+  if (dr >= -2 && dr <= 2 && dc >= -2 && dc <= 2) {
+    int raw = (dr + 2) * 5 + (dc + 2);
+    slot = raw < 12 ? raw : raw - 1;
+  } else if (dr == 0) {
+    slot = dc < 0 ? 24 : 25;
+  } else if (dc == 0) {
+    slot = dr < 0 ? 26 : 27;
+  } else {
+    return -1;
+  }
+
+  int cat;
+  if (is_revealed(p)) {
+    int side = p <= 7 ? SIDE_RED : SIDE_BLACK;
+    int pt_idx = (side == SIDE_RED ? p : p - 7) - 1;
+    cat = (side == stm ? 0 : 7) + pt_idx;
+  } else {
+    int slot_side = p <= 21 ? SIDE_RED : SIDE_BLACK;
+    cat = slot_side == stm ? 14 : 15;
+  }
+
+  int offset = is_own_king ? NNUE_REL_OWN_KING_OFFSET : NNUE_REL_ENEMY_KING_OFFSET;
+  return offset + cat * NNUE_REL_KING_SLOTS + slot;
+}
+
+static void fill_nnue_dense(const PubSearch *ps, int stm, float *dense_out) {
   int enemy = 1 - stm;
-  int cnt = 0;
-
-  for (int sq = 0; sq < BOARD_SIZE; sq++) {
-    int8_t p = ps->board[sq];
-    if (p == EMPTY) continue;
-    int r = sq / 9, c = sq % 9;
-    int norm_r = stm == SIDE_RED ? r : (9 - r);
-    int norm_sq = norm_r * 9 + c;
-    int ch;
-    if (is_revealed(p)) {
-      int side = p <= 7 ? SIDE_RED : SIDE_BLACK;
-      int pt_idx = (side == SIDE_RED ? p : p - 7) - 1;
-      ch = (side == stm ? 0 : 7) + pt_idx;
-    } else {
-      int slot_side = p <= 21 ? SIDE_RED : SIDE_BLACK;
-      int pt_idx = (slot_side == SIDE_RED ? p - 14 : p - 21) - 1;
-      ch = (slot_side == stm ? 14 : 21) + pt_idx;
-    }
-    sparse_out[cnt++] = ch * 90 + norm_sq;
-  }
-
-  if (!ps->palace_present[stm]) {
-    sparse_out[cnt++] = NNUE_OWN_PALACE_OFFSET;
-  } else {
-    int norm_min_r = stm == SIDE_RED ? ps->palace_min_r[stm] : (7 - ps->palace_min_r[stm]);
-    sparse_out[cnt++] = NNUE_OWN_PALACE_OFFSET + 1 + norm_min_r * 7 + ps->palace_min_c[stm];
-  }
-
-  if (!ps->palace_present[enemy]) {
-    sparse_out[cnt++] = NNUE_ENEMY_PALACE_OFFSET;
-  } else {
-    int norm_min_r = stm == SIDE_RED ? ps->palace_min_r[enemy] : (7 - ps->palace_min_r[enemy]);
-    sparse_out[cnt++] = NNUE_ENEMY_PALACE_OFFSET + 1 + norm_min_r * 7 + ps->palace_min_c[enemy];
-  }
-
   float scale = ps->root_pool_total > 0 ? ((float)ps->hidden_total / (float)ps->root_pool_total) : 0.0f;
   int own_off = stm * 7;
   int en_off = enemy * 7;
@@ -670,16 +689,419 @@ static int extract_nnue_features(
   int en_ksq = enemy == SIDE_RED ? ps->red_king_sq : ps->black_king_sq;
   dense_out[18] = (own_ksq >= 0 && is_square_attacked(ps->board, ps->palace_present, ps->palace_min_r, ps->palace_max_r, ps->palace_min_c, ps->palace_max_c, own_ksq, enemy)) ? 1.0f : 0.0f;
   dense_out[19] = (en_ksq >= 0 && is_square_attacked(ps->board, ps->palace_present, ps->palace_min_r, ps->palace_max_r, ps->palace_min_c, ps->palace_max_c, en_ksq, stm)) ? 1.0f : 0.0f;
+}
 
+static int extract_nnue_v2_features(
+    const PubSearch *ps,
+    uint16_t *sparse_out,
+    float *dense_out) {
+  int stm = ps->turn;
+  int enemy = 1 - stm;
+  int cnt = 0;
+  int own_ksq = stm == SIDE_RED ? ps->red_king_sq : ps->black_king_sq;
+  int en_ksq = enemy == SIDE_RED ? ps->red_king_sq : ps->black_king_sq;
+
+  for (int sq = 0; sq < BOARD_SIZE; sq++) {
+    int8_t p = ps->board[sq];
+    if (p == EMPTY) continue;
+    sparse_out[cnt++] = (uint16_t)board_piece_sparse_idx(p, sq, stm);
+    if (own_ksq >= 0) {
+      int f = rel_king_feature_idx(p, sq, own_ksq, stm, 1);
+      if (f >= 0) sparse_out[cnt++] = (uint16_t)f;
+    }
+    if (en_ksq >= 0) {
+      int f = rel_king_feature_idx(p, sq, en_ksq, stm, 0);
+      if (f >= 0) sparse_out[cnt++] = (uint16_t)f;
+    }
+  }
+
+  if (!ps->palace_present[stm]) {
+    sparse_out[cnt++] = (uint16_t)NNUE_OWN_PALACE_OFFSET;
+  } else {
+    int norm_min_r = stm == SIDE_RED ? ps->palace_min_r[stm] : (7 - ps->palace_min_r[stm]);
+    sparse_out[cnt++] = (uint16_t)(NNUE_OWN_PALACE_OFFSET + 1 + norm_min_r * 7 + ps->palace_min_c[stm]);
+  }
+
+  if (!ps->palace_present[enemy]) {
+    sparse_out[cnt++] = (uint16_t)NNUE_ENEMY_PALACE_OFFSET;
+  } else {
+    int norm_min_r = stm == SIDE_RED ? ps->palace_min_r[enemy] : (7 - ps->palace_min_r[enemy]);
+    sparse_out[cnt++] = (uint16_t)(NNUE_ENEMY_PALACE_OFFSET + 1 + norm_min_r * 7 + ps->palace_min_c[enemy]);
+  }
+
+  fill_nnue_dense(ps, stm, dense_out);
   return cnt;
+}
+
+static void refresh_nnue_acc(PubSearch *ps, int target_ply) {
+  const NnueModel *m = ps->nnue;
+  if (!m || !m->enabled) return;
+  int h1 = m->h1;
+  const float *b1 = m->b1;
+  const float *w1s = m->w1_sparse;
+  float *accR = ps->acc_red[target_ply];
+  float *accB = ps->acc_black[target_ply];
+
+  for (int j = 0; j < h1; j++) {
+    accR[j] = b1[j];
+    accB[j] = b1[j];
+  }
+
+  int is_v2 = (m->version == NNUE_V2_VERSION);
+  int rk = ps->red_king_sq;
+  int bk = ps->black_king_sq;
+
+  for (int sq = 0; sq < BOARD_SIZE; sq++) {
+    int8_t p = ps->board[sq];
+    if (p == EMPTY) continue;
+    const float *rowR = w1s + (size_t)board_piece_sparse_idx(p, sq, SIDE_RED) * h1;
+    const float *rowB = w1s + (size_t)board_piece_sparse_idx(p, sq, SIDE_BLACK) * h1;
+    for (int j = 0; j < h1; j++) {
+      accR[j] += rowR[j];
+      accB[j] += rowB[j];
+    }
+    if (is_v2) {
+      if (rk >= 0) {
+        int fRO = rel_king_feature_idx(p, sq, rk, SIDE_RED, 1);
+        if (fRO >= 0) {
+          const float *row = w1s + (size_t)fRO * h1;
+          for (int j = 0; j < h1; j++) accR[j] += row[j];
+        }
+        int fBE = rel_king_feature_idx(p, sq, rk, SIDE_BLACK, 0);
+        if (fBE >= 0) {
+          const float *row = w1s + (size_t)fBE * h1;
+          for (int j = 0; j < h1; j++) accB[j] += row[j];
+        }
+      }
+      if (bk >= 0) {
+        int fRE = rel_king_feature_idx(p, sq, bk, SIDE_RED, 0);
+        if (fRE >= 0) {
+          const float *row = w1s + (size_t)fRE * h1;
+          for (int j = 0; j < h1; j++) accR[j] += row[j];
+        }
+        int fBO = rel_king_feature_idx(p, sq, bk, SIDE_BLACK, 1);
+        if (fBO >= 0) {
+          const float *row = w1s + (size_t)fBO * h1;
+          for (int j = 0; j < h1; j++) accB[j] += row[j];
+        }
+      }
+    }
+  }
+
+  int r_own = !ps->palace_present[SIDE_RED]
+      ? NNUE_OWN_PALACE_OFFSET
+      : NNUE_OWN_PALACE_OFFSET + 1 + ps->palace_min_r[SIDE_RED] * 7 + ps->palace_min_c[SIDE_RED];
+  int r_en = !ps->palace_present[SIDE_BLACK]
+      ? NNUE_ENEMY_PALACE_OFFSET
+      : NNUE_ENEMY_PALACE_OFFSET + 1 + ps->palace_min_r[SIDE_BLACK] * 7 + ps->palace_min_c[SIDE_BLACK];
+  int b_own = !ps->palace_present[SIDE_BLACK]
+      ? NNUE_OWN_PALACE_OFFSET
+      : NNUE_OWN_PALACE_OFFSET + 1 + (7 - ps->palace_min_r[SIDE_BLACK]) * 7 + ps->palace_min_c[SIDE_BLACK];
+  int b_en = !ps->palace_present[SIDE_RED]
+      ? NNUE_ENEMY_PALACE_OFFSET
+      : NNUE_ENEMY_PALACE_OFFSET + 1 + (7 - ps->palace_min_r[SIDE_RED]) * 7 + ps->palace_min_c[SIDE_RED];
+
+  const float *r_o_row = w1s + (size_t)r_own * h1;
+  const float *r_e_row = w1s + (size_t)r_en * h1;
+  const float *b_o_row = w1s + (size_t)b_own * h1;
+  const float *b_e_row = w1s + (size_t)b_en * h1;
+  for (int j = 0; j < h1; j++) {
+    accR[j] += r_o_row[j] + r_e_row[j];
+    accB[j] += b_o_row[j] + b_e_row[j];
+  }
+}
+
+static inline void apply_rel_delta(float *acc, const float *w1s, int h1, int feat, int sign) {
+  if (feat < 0) return;
+  const float *row = w1s + (size_t)feat * h1;
+  if (sign > 0) {
+    for (int j = 0; j < h1; j++) acc[j] += row[j];
+  } else {
+    for (int j = 0; j < h1; j++) acc[j] -= row[j];
+  }
+}
+
+static void push_nnue_acc_move(
+    PubSearch *ps,
+    int fsq,
+    int tsq,
+    int8_t moved,
+    int8_t cap,
+    int8_t placed) {
+  const NnueModel *m = ps->nnue;
+  if (!m || !m->enabled) return;
+
+  if (m->version == NNUE_V2_VERSION &&
+      (moved == PT_KING || moved == PT_KING + 7 || cap == PT_KING || cap == PT_KING + 7)) {
+    refresh_nnue_acc(ps, ps->acc_ply + 1);
+    ps->acc_ply++;
+    return;
+  }
+
+  int h1 = m->h1;
+  const float *w1s = m->w1_sparse;
+  float *srcR = ps->acc_red[ps->acc_ply];
+  float *dstR = ps->acc_red[ps->acc_ply + 1];
+  float *srcB = ps->acc_black[ps->acc_ply];
+  float *dstB = ps->acc_black[ps->acc_ply + 1];
+
+  const float *subFR = w1s + (size_t)board_piece_sparse_idx(moved, fsq, SIDE_RED) * h1;
+  const float *subFB = w1s + (size_t)board_piece_sparse_idx(moved, fsq, SIDE_BLACK) * h1;
+  const float *addTR = w1s + (size_t)board_piece_sparse_idx(placed, tsq, SIDE_RED) * h1;
+  const float *addTB = w1s + (size_t)board_piece_sparse_idx(placed, tsq, SIDE_BLACK) * h1;
+
+  if (cap != EMPTY) {
+    const float *subCR = w1s + (size_t)board_piece_sparse_idx(cap, tsq, SIDE_RED) * h1;
+    const float *subCB = w1s + (size_t)board_piece_sparse_idx(cap, tsq, SIDE_BLACK) * h1;
+    for (int j = 0; j < h1; j++) {
+      dstR[j] = srcR[j] - subFR[j] - subCR[j] + addTR[j];
+      dstB[j] = srcB[j] - subFB[j] - subCB[j] + addTB[j];
+    }
+  } else {
+    for (int j = 0; j < h1; j++) {
+      dstR[j] = srcR[j] - subFR[j] + addTR[j];
+      dstB[j] = srcB[j] - subFB[j] + addTB[j];
+    }
+  }
+
+  if (m->version == NNUE_V2_VERSION) {
+    int rk = ps->red_king_sq;
+    int bk = ps->black_king_sq;
+    if (rk >= 0) {
+      apply_rel_delta(dstR, w1s, h1, rel_king_feature_idx(moved, fsq, rk, SIDE_RED, 1), -1);
+      apply_rel_delta(dstB, w1s, h1, rel_king_feature_idx(moved, fsq, rk, SIDE_BLACK, 0), -1);
+      if (cap != EMPTY) {
+        apply_rel_delta(dstR, w1s, h1, rel_king_feature_idx(cap, tsq, rk, SIDE_RED, 1), -1);
+        apply_rel_delta(dstB, w1s, h1, rel_king_feature_idx(cap, tsq, rk, SIDE_BLACK, 0), -1);
+      }
+      apply_rel_delta(dstR, w1s, h1, rel_king_feature_idx(placed, tsq, rk, SIDE_RED, 1), 1);
+      apply_rel_delta(dstB, w1s, h1, rel_king_feature_idx(placed, tsq, rk, SIDE_BLACK, 0), 1);
+    }
+    if (bk >= 0) {
+      apply_rel_delta(dstR, w1s, h1, rel_king_feature_idx(moved, fsq, bk, SIDE_RED, 0), -1);
+      apply_rel_delta(dstB, w1s, h1, rel_king_feature_idx(moved, fsq, bk, SIDE_BLACK, 1), -1);
+      if (cap != EMPTY) {
+        apply_rel_delta(dstR, w1s, h1, rel_king_feature_idx(cap, tsq, bk, SIDE_RED, 0), -1);
+        apply_rel_delta(dstB, w1s, h1, rel_king_feature_idx(cap, tsq, bk, SIDE_BLACK, 1), -1);
+      }
+      apply_rel_delta(dstR, w1s, h1, rel_king_feature_idx(placed, tsq, bk, SIDE_RED, 0), 1);
+      apply_rel_delta(dstB, w1s, h1, rel_king_feature_idx(placed, tsq, bk, SIDE_BLACK, 1), 1);
+    }
+  }
+
+  ps->acc_ply++;
+}
+
+static float nnue_forward_from_acc(const PubSearch *ps) {
+  const NnueModel *m = ps->nnue;
+  int h1 = m->h1;
+  int h2 = m->h2;
+  int stm = ps->turn;
+  const float *w1d = m->w1_dense;
+
+  if (m->version == NNUE_V1_VERSION) {
+    float dn[NNUE_DENSE_DIM];
+    fill_nnue_dense(ps, stm, dn);
+    const float *acc = stm == SIDE_RED ? ps->acc_red[ps->acc_ply] : ps->acc_black[ps->acc_ply];
+    float h1_buf[MAX_H1];
+    float h2_buf[MAX_H2];
+    for (int j = 0; j < h1; j++) h1_buf[j] = acc[j];
+    for (int k = 0; k < NNUE_DENSE_DIM; k++) {
+      float v = dn[k];
+      if (v == 0.0f) continue;
+      const float *row = w1d + (size_t)k * h1;
+      for (int j = 0; j < h1; j++) h1_buf[j] += v * row[j];
+    }
+    for (int j = 0; j < h1; j++) {
+      float x = h1_buf[j];
+      h1_buf[j] = x <= 0.0f ? 0.0f : (x >= 1.0f ? 1.0f : x * x);
+    }
+    for (int q = 0; q < h2; q++) h2_buf[q] = m->b2[q];
+    for (int j = 0; j < h1; j++) {
+      float a = h1_buf[j];
+      if (a == 0.0f) continue;
+      const float *row = m->w2 + (size_t)j * h2;
+      for (int q = 0; q < h2; q++) h2_buf[q] += a * row[q];
+    }
+    float out = m->b3;
+    for (int q = 0; q < h2; q++) {
+      float x = h2_buf[q];
+      if (x <= 0.0f) continue;
+      if (x > 1.0f) x = 1.0f;
+      out += x * m->w3[q];
+    }
+    float cp = out * m->output_scale;
+    if (cp > 3500.0f) cp = 3500.0f;
+    if (cp < -3500.0f) cp = -3500.0f;
+    return cp;
+  }
+
+  /* v2 dual-perspective */
+  float dn_stm[NNUE_DENSE_DIM], dn_nstm[NNUE_DENSE_DIM];
+  fill_nnue_dense(ps, stm, dn_stm);
+  for (int i = 0; i < 7; i++) {
+    dn_nstm[i] = dn_stm[7 + i];
+    dn_nstm[7 + i] = dn_stm[i];
+  }
+  dn_nstm[14] = dn_stm[14];
+  dn_nstm[15] = dn_stm[14] > 0.0f ? fmaxf(0.0f, 1.0f - dn_stm[15]) : 0.0f;
+  dn_nstm[16] = dn_stm[17];
+  dn_nstm[17] = dn_stm[16];
+  dn_nstm[18] = dn_stm[19];
+  dn_nstm[19] = dn_stm[18];
+
+  const float *acc_stm = stm == SIDE_RED ? ps->acc_red[ps->acc_ply] : ps->acc_black[ps->acc_ply];
+  const float *acc_nstm = stm == SIDE_RED ? ps->acc_black[ps->acc_ply] : ps->acc_red[ps->acc_ply];
+
+  float h1_stm[MAX_H1], h1_nstm[MAX_H1];
+  float h2_buf[MAX_H2];
+
+  for (int j = 0; j < h1; j++) {
+    h1_stm[j] = acc_stm[j];
+    h1_nstm[j] = acc_nstm[j];
+  }
+  for (int k = 0; k < NNUE_DENSE_DIM; k++) {
+    float vs = dn_stm[k];
+    float vn = dn_nstm[k];
+    if (vs == 0.0f && vn == 0.0f) continue;
+    const float *row = w1d + (size_t)k * h1;
+    if (vs != 0.0f && vn != 0.0f) {
+      for (int j = 0; j < h1; j++) {
+        h1_stm[j] += vs * row[j];
+        h1_nstm[j] += vn * row[j];
+      }
+    } else if (vs != 0.0f) {
+      for (int j = 0; j < h1; j++) h1_stm[j] += vs * row[j];
+    } else {
+      for (int j = 0; j < h1; j++) h1_nstm[j] += vn * row[j];
+    }
+  }
+  for (int j = 0; j < h1; j++) {
+    float xs = h1_stm[j];
+    h1_stm[j] = xs <= 0.0f ? 0.0f : (xs >= 1.0f ? 1.0f : xs * xs);
+    float xn = h1_nstm[j];
+    h1_nstm[j] = xn <= 0.0f ? 0.0f : (xn >= 1.0f ? 1.0f : xn * xn);
+  }
+
+  for (int q = 0; q < h2; q++) h2_buf[q] = m->b2[q];
+  for (int j = 0; j < h1; j++) {
+    float a = h1_stm[j];
+    if (a == 0.0f) continue;
+    const float *row = m->w2 + (size_t)j * h2;
+    for (int q = 0; q < h2; q++) h2_buf[q] += a * row[q];
+  }
+  const float *w2_nstm = m->w2 + (size_t)h1 * h2;
+  for (int j = 0; j < h1; j++) {
+    float a = h1_nstm[j];
+    if (a == 0.0f) continue;
+    const float *row = w2_nstm + (size_t)j * h2;
+    for (int q = 0; q < h2; q++) h2_buf[q] += a * row[q];
+  }
+
+  float out = m->b3;
+  for (int q = 0; q < h2; q++) {
+    float x = h2_buf[q];
+    if (x <= 0.0f) continue;
+    if (x > 1.0f) x = 1.0f;
+    out += x * m->w3[q];
+  }
+  float cp = out * m->output_scale;
+  if (cp > 3500.0f) cp = 3500.0f;
+  if (cp < -3500.0f) cp = -3500.0f;
+  return cp;
 }
 
 /* ============================================================================
  * 手工估值 + NNUE 融合 + 概率风险模型
  * ============================================================================ */
 
+static int eval_dynamic_king_safety(const PubSearch *ps, int side, int king_sq) {
+  const int8_t *board = ps->board;
+  int kr = king_sq / 9, kc = king_sq % 9;
+  int enemy = 1 - side;
+  int score = 0;
+
+  int r_min = kr - 2; if (r_min < 0) r_min = 0;
+  int r_max = kr + 2; if (r_max > 9) r_max = 9;
+  int c_min = kc - 2; if (c_min < 0) c_min = 0;
+  int c_max = kc + 2; if (c_max > 8) c_max = 8;
+  int defenders = 0, attackers = 0;
+
+  for (int r = r_min; r <= r_max; r++) {
+    for (int c = c_min; c <= c_max; c++) {
+      int sq = r * 9 + c;
+      if (sq == king_sq) continue;
+      int8_t p = board[sq];
+      if (p == EMPTY) continue;
+      int dist = abs(r - kr) + abs(c - kc);
+      if (is_revealed(p)) {
+        int pside = apparent_side(p);
+        int pt = move_type(p);
+        if (pside == side) {
+          defenders++;
+          if (pt == PT_ADVISOR) score += dist <= 2 ? 32 : 18;
+          else if (pt == PT_ELEPHANT) score += 22;
+          else if (pt == PT_HORSE || pt == PT_CANNON) score += 14;
+          else score += 8;
+        } else {
+          attackers++;
+          if (pt == PT_CHARIOT) score -= dist <= 2 ? 78 : 48;
+          else if (pt == PT_HORSE) score -= dist <= 3 ? 52 : 30;
+          else if (pt == PT_CANNON) score -= 42;
+          else if (pt == PT_SOLDIER) score -= dist <= 2 ? 44 : 22;
+          else if (pt == PT_ADVISOR) score -= dist <= 2 ? 28 : 14;
+          else if (pt == PT_ELEPHANT) score -= 20;
+        }
+      } else {
+        if (dist <= 2) score -= 10;
+      }
+    }
+  }
+
+  if (attackers >= 2) score -= attackers * attackers * 14;
+  if (defenders == 0 && attackers >= 1) score -= 36;
+
+  if (ps->palace_present[side]) {
+    int safe_steps = 0;
+    for (int d = 0; d < 4; d++) {
+      int nr = kr + ORTHO_DR[d], nc = kc + ORTHO_DC[d];
+      if (nr >= ps->palace_min_r[side] && nr <= ps->palace_max_r[side] &&
+          nc >= ps->palace_min_c[side] && nc <= ps->palace_max_c[side]) {
+        int8_t t = board[nr * 9 + nc];
+        if (t == EMPTY || can_capture(t, side)) safe_steps++;
+      }
+    }
+    if (safe_steps == 0) score -= 55;
+    else if (safe_steps == 1) score -= 20;
+    else score += safe_steps * 8;
+  }
+
+  for (int d = 0; d < 4; d++) {
+    int dr = ORTHO_DR[d], dc = ORTHO_DC[d];
+    int r = kr + dr, c = kc + dc, blockers = 0;
+    while (r >= 0 && r < 10 && c >= 0 && c < 9) {
+      int8_t p = board[r * 9 + c];
+      if (p != EMPTY) {
+        if (is_revealed(p) && apparent_side(p) == enemy) {
+          int pt = move_type(p);
+          if (blockers == 0 && pt == PT_CHARIOT) score -= 65;
+          else if (blockers == 1 && pt == PT_CANNON) score -= 55;
+          else if (blockers == 1 && pt == PT_CHARIOT) score -= 22;
+          else if (blockers == 2 && pt == PT_CANNON) score -= 18;
+        }
+        blockers++;
+        if (blockers >= 3) break;
+      }
+      r += dr; c += dc;
+    }
+  }
+
+  return score;
+}
+
 static int eval_handcrafted(const PubSearch *ps) {
   int red = 0, black = 0, piece_cnt = 0;
+  int red_dark_slots = 0, black_dark_slots = 0;
   for (int sq = 0; sq < BOARD_SIZE; sq++) {
     if (ps->board[sq] != EMPTY) piece_cnt++;
   }
@@ -696,7 +1118,7 @@ static int eval_handcrafted(const PubSearch *ps) {
     if (is_revealed(p)) {
       int side = p <= 7 ? SIDE_RED : SIDE_BLACK;
       int pt = side == SIDE_RED ? p : p - 7;
-      int val = PIECE_VAL[pt];
+      int val = (pt == PT_KING) ? 0 : PIECE_VAL[pt];
       int psq = side == SIDE_RED ? sq : (9 - r) * 9 + c;
       if (pt == PT_CHARIOT) val += PST_CHARIOT[psq];
       else if (pt == PT_HORSE) val += PST_HORSE[psq];
@@ -719,21 +1141,68 @@ static int eval_handcrafted(const PubSearch *ps) {
         } else if (pt == PT_SOLDIER) {
           int crossed = side == SIDE_RED ? (r <= 4) : (r >= 5);
           if (crossed && dist < 7) val += (7 - dist) * 7;
+        } else if (pt == PT_ADVISOR || pt == PT_ELEPHANT) {
+          if (dist < 5) val += (5 - dist) * 4;
         }
       }
+
+      if (pt == PT_CHARIOT) {
+        int open_steps = 0;
+        for (int rr = r - 1; rr >= 0 && ps->board[rr * 9 + c] == EMPTY; rr--) open_steps++;
+        for (int rr = r + 1; rr < 10 && ps->board[rr * 9 + c] == EMPTY; rr++) open_steps++;
+        for (int cc = c - 1; cc >= 0 && ps->board[r * 9 + cc] == EMPTY; cc--) open_steps++;
+        for (int cc = c + 1; cc < 9 && ps->board[r * 9 + cc] == EMPTY; cc++) open_steps++;
+        if (open_steps > 10) open_steps = 10;
+        val += open_steps * 4;
+      } else if (pt == PT_HORSE) {
+        int free_legs = 0;
+        if (r > 0 && ps->board[(r - 1) * 9 + c] == EMPTY) free_legs++;
+        if (r < 9 && ps->board[(r + 1) * 9 + c] == EMPTY) free_legs++;
+        if (c > 0 && ps->board[r * 9 + (c - 1)] == EMPTY) free_legs++;
+        if (c < 8 && ps->board[r * 9 + (c + 1)] == EMPTY) free_legs++;
+        val += (free_legs - 2) * 10;
+      }
+
       if (side == SIDE_RED) red += val;
       else black += val;
     } else {
       int s = p <= 21 ? SIDE_RED : SIDE_BLACK;
       int pt = s == SIDE_RED ? p - 14 : p - 21;
-      if (s == SIDE_RED) red += DARK_SLOT_VAL[pt];
-      else black += DARK_SLOT_VAL[pt];
+      if (s == SIDE_RED) { red += DARK_SLOT_VAL[pt]; red_dark_slots++; }
+      else { black += DARK_SLOT_VAL[pt]; black_dark_slots++; }
+    }
+  }
+
+  if (ps->red_king_sq >= 0) red += eval_dynamic_king_safety(ps, SIDE_RED, ps->red_king_sq);
+  if (ps->black_king_sq >= 0) black += eval_dynamic_king_safety(ps, SIDE_BLACK, ps->black_king_sq);
+
+  if (ps->red_king_sq >= 0 && ps->black_king_sq >= 0 && (rkr == bkr || rkc == bkc)) {
+    int step_r = rkr == bkr ? 0 : (bkr > rkr ? 1 : -1);
+    int step_c = rkc == bkc ? 0 : (bkc > rkc ? 1 : -1);
+    int r = rkr + step_r, c = rkc + step_c;
+    int blocker_sq = -1, blockers = 0;
+    while (r != bkr || c != bkc) {
+      if (ps->board[r * 9 + c] != EMPTY) {
+        blocker_sq = r * 9 + c;
+        blockers++;
+        if (blockers > 1) break;
+      }
+      r += step_r; c += step_c;
+    }
+    if (blockers == 1 && blocker_sq >= 0) {
+      int8_t bp = ps->board[blocker_sq];
+      if (is_revealed(bp)) {
+        if (apparent_side(bp) == SIDE_RED) red -= 35;
+        else black -= 35;
+      }
     }
   }
 
   if (ps->hidden_total > 0 && ps->root_pool_total > 0) {
     float ratio = (float)ps->hidden_total / (float)ps->root_pool_total;
-    red += (int)((ps->red_pool_val - ps->black_pool_val) * ratio * 0.32f);
+    red += (int)roundf((float)(ps->red_pool_val - ps->black_pool_val) * ratio * 0.32f);
+    float pool_bias_per_flip = (float)(ps->red_pool_val - ps->black_pool_val) / (float)ps->root_pool_total;
+    red += (int)roundf((float)(red_dark_slots - black_dark_slots) * pool_bias_per_flip * 0.04f);
   }
   if (ps->red_king_sq >= 0 && is_square_attacked(ps->board, ps->palace_present, ps->palace_min_r, ps->palace_max_r, ps->palace_min_c, ps->palace_max_c, ps->red_king_sq, SIDE_BLACK)) {
     red -= 95;
@@ -746,17 +1215,17 @@ static int eval_handcrafted(const PubSearch *ps) {
   return (ps->turn == SIDE_RED ? diff : -diff) + 14;
 }
 
-static int eval_pub(const PubSearch *ps) {
-  int hc = eval_handcrafted(ps);
+static inline int eval_pub(const PubSearch *ps) {
   if (ps->nnue && ps->nnue->enabled) {
-    int32_t sp[MAX_ACTIVE_SPARSE + 4];
-    float dn[NNUE_DENSE_DIM];
-    int sc = extract_nnue_features(ps, sp, dn);
-    float nc = nnue_forward(ps->nnue, sp, sc, dn);
+    float nc = nnue_forward_from_acc(ps);
     float w = ps->nnue->blend_weight;
-    return (int)(w * nc + (1.0f - w) * (float)hc);
+    if (w >= 0.9999f) {
+      return (int)roundf(nc);
+    }
+    int hc = eval_handcrafted(ps);
+    return (int)roundf(w * nc + (1.0f - w) * (float)hc);
   }
-  return hc;
+  return eval_handcrafted(ps);
 }
 
 static int would_enemy_piece_attack_king(const int8_t *board, int sq, int pt, int enemy_side, int own_ksq) {
@@ -833,6 +1302,7 @@ static void eval_dark_risk(
   int own_off = mover * 7, en_off = enemy * 7;
   float p_ok = fminf(1.0f, (float)ps->pool_counts[own_off] / (float)denom);
   float p_ek = fminf(1.0f, (float)ps->pool_counts[en_off] / (float)denom);
+  int hk_val = ps->hidden_king_pool_val;
 
   float pw = 0.0f, pl = 0.0f, delta = 0.0f;
   if (is_dark(captured)) {
@@ -840,8 +1310,8 @@ static void eval_dark_risk(
     pl += p_ok;
     int nk_den = ps->root_pool_total - ps->pool_counts[own_off] - ps->pool_counts[en_off];
     if (nk_den < 1) nk_den = 1;
-    int o_sum = (mover == SIDE_RED ? ps->red_pool_val : ps->black_pool_val) - (ps->pool_counts[own_off] > 0 ? 360 : 0);
-    int e_sum = (enemy == SIDE_RED ? ps->red_pool_val : ps->black_pool_val) - (ps->pool_counts[en_off] > 0 ? 360 : 0);
+    int o_sum = (mover == SIDE_RED ? ps->red_pool_val : ps->black_pool_val) - (ps->pool_counts[own_off] > 0 ? hk_val : 0);
+    int e_sum = (enemy == SIDE_RED ? ps->red_pool_val : ps->black_pool_val) - (ps->pool_counts[en_off] > 0 ? hk_val : 0);
     delta += ((float)(e_sum - o_sum) / (float)nk_den) * 0.55f + (apparent_side(captured) == enemy ? 36.0f : -30.0f);
   }
   if (is_dark(moved)) {
@@ -852,10 +1322,20 @@ static void eval_dark_risk(
 
     if (p_ok > 0.0f) {
       int lose_k = to_atk || (en_ksq >= 0 && would_enemy_piece_attack_king(ps->board, to_sq, PT_KING, enemy, en_ksq));
-      if (lose_k) pl += p_ok * (1.0f - pw - pl);
+      if (lose_k) {
+        pl += p_ok * (1.0f - pw - pl);
+      } else {
+        int tr = to_sq / 9;
+        int own_home_dist = mover == SIDE_RED ? (9 - tr) : tr;
+        delta += p_ok * (float)(40 - own_home_dist * 18);
+      }
     }
-    if (p_ek > 0.0f && own_ksq >= 0 && would_enemy_piece_attack_king(ps->board, to_sq, PT_KING, enemy, own_ksq)) {
-      pl += p_ek * (1.0f - pw - pl);
+    if (p_ek > 0.0f) {
+      if (own_ksq >= 0 && would_enemy_piece_attack_king(ps->board, to_sq, PT_KING, enemy, own_ksq)) {
+        pl += p_ek * (1.0f - pw - pl);
+      } else if (to_def && !to_atk) {
+        delta += p_ek * 95.0f;
+      }
     }
     if (own_ksq >= 0) {
       float bprob = 0.0f;
@@ -873,11 +1353,36 @@ static void eval_dark_risk(
     float a_disc = to_atk ? (to_def ? 0.72f : 0.45f) : 1.0f;
     float o_rat = (mover == SIDE_RED ? ps->red_pool_cnt : ps->black_pool_cnt) * scale;
     float e_rat = (enemy == SIDE_RED ? ps->red_pool_cnt : ps->black_pool_cnt) * scale;
-    delta += (o_ev * a_disc - e_ev * b_disc - 155.0f) * 0.72f + (o_rat - e_rat) * 55.0f + 18.0f;
+    float placeholder_val = (float)(ps->piece_val[PT_SOLDIER] + 10);
+    delta += (o_ev * a_disc - e_ev * b_disc - placeholder_val) * 0.72f + (o_rat - e_rat) * 55.0f + 18.0f;
   }
   *out_pwin = fminf(1.0f, fmaxf(0.0f, pw));
   *out_plose = fminf(1.0f, fmaxf(0.0f, pl));
   *out_delta = (int)delta;
+}
+
+static inline void tt_store_entry(
+    PubSearch *ps,
+    int depth,
+    int score,
+    uint8_t flag,
+    uint16_t best_move,
+    int ply) {
+  if (!ps->tt) return;
+  TTEntry *e = &ps->tt[ps->hash & TT_MASK];
+  if (e->flag != TT_EMPTY && e->gen == ps->tt_gen && e->key == ps->hash &&
+      e->depth > depth && flag != TT_EXACT) {
+    return;
+  }
+  int s = score;
+  if (s > MATE_THRESHOLD) s += ply;
+  else if (s < -MATE_THRESHOLD) s -= ply;
+  e->key = ps->hash;
+  e->depth = (int8_t)depth;
+  e->score = (int16_t)s;
+  e->flag = flag;
+  e->best_move = best_move;
+  e->gen = ps->tt_gen;
 }
 
 static int qsearch(PubSearch *ps, int alpha, int beta, int ply, int qd) {
@@ -885,12 +1390,15 @@ static int qsearch(PubSearch *ps, int alpha, int beta, int ply, int qd) {
   int side = ps->turn;
   int ksq = side == SIDE_RED ? ps->red_king_sq : ps->black_king_sq;
   int in_chk = (ksq >= 0) && is_square_attacked(ps->board, ps->palace_present, ps->palace_min_r, ps->palace_max_r, ps->palace_min_c, ps->palace_max_c, ksq, 1 - side);
-  int sp = eval_pub(ps);
-  if (!in_chk) {
-    if (sp >= beta) return beta;
-    if (sp > alpha) alpha = sp;
+  int sp = 0;
+  if (!in_chk || qd <= 0 || ply >= MAX_PLY - 1) {
+    sp = eval_pub(ps);
+    if (!in_chk) {
+      if (sp >= beta) return beta;
+      if (sp > alpha) alpha = sp;
+    }
+    if (qd <= 0 || ply >= MAX_PLY - 1) return sp;
   }
-  if (qd <= 0 || ply >= MAX_PLY - 1) return sp;
 
   uint16_t moves[MAX_MOVES];
   int cnt = gen_legal_moves_raw(ps->board, side, ps->red_king_sq, ps->black_king_sq,
@@ -903,17 +1411,44 @@ static int qsearch(PubSearch *ps, int alpha, int beta, int ply, int qd) {
   int ok_hid = ps->pool_counts[side * 7] > 0;
   int ek_hid = ps->pool_counts[enemy * 7] > 0;
 
+  int qscores[MAX_MOVES];
   for (int i = 0; i < cnt; i++) {
+    int fsq = moves[i] >> 7, tsq = moves[i] & 0x7f;
+    int8_t atk = ps->board[fsq], cap = ps->board[tsq];
+    int qs = 0;
+    if (cap != EMPTY) {
+      if (is_revealed(cap)) qs = 100000 + MVV_VAL[move_type(cap)] * 10 - MVV_VAL[move_type(atk)];
+      else qs = apparent_side(cap) != side ? 40000 : 5000;
+    } else if (is_dark(atk)) {
+      qs = 10000 + DARK_SLOT_VAL[move_type(atk)] * 50;
+    }
+    qscores[i] = qs;
+  }
+
+  for (int i = 0; i < cnt; i++) {
+    int bi = i;
+    for (int j = i + 1; j < cnt; j++) if (qscores[j] > qscores[bi]) bi = j;
+    if (bi != i) {
+      uint16_t tm = moves[i]; moves[i] = moves[bi]; moves[bi] = tm;
+      int ts = qscores[i]; qscores[i] = qscores[bi]; qscores[bi] = ts;
+    }
     int fsq = moves[i] >> 7, tsq = moves[i] & 0x7f;
     int8_t moved = ps->board[fsq], cap = ps->board[tsq];
     if (!in_chk && is_dark(cap) && !(ek_hid && !ok_hid)) continue;
-    if (!in_chk && is_revealed(cap) && sp + PIECE_VAL[move_type(cap)] + 200 < alpha) continue;
+    if (!in_chk && is_revealed(cap) && sp + ps->piece_val[move_type(cap)] + 220 < alpha) continue;
 
     int prev_rk = ps->red_king_sq, prev_bk = ps->black_king_sq, prev_ht = ps->hidden_total;
+    int prev_acc = ps->acc_ply;
+    uint64_t prev_hash = ps->hash;
+
+    ps->hash ^= g_zobrist[moved][fsq];
     ps->board[fsq] = EMPTY;
-    if (cap == rev_code(SIDE_RED, PT_KING)) ps->red_king_sq = -1;
-    else if (cap == rev_code(SIDE_BLACK, PT_KING)) ps->black_king_sq = -1;
-    if (is_dark(cap) && ps->hidden_total > 0) ps->hidden_total--;
+    if (cap != EMPTY) {
+      ps->hash ^= g_zobrist[cap][tsq];
+      if (cap == rev_code(SIDE_RED, PT_KING)) ps->red_king_sq = -1;
+      else if (cap == rev_code(SIDE_BLACK, PT_KING)) ps->black_king_sq = -1;
+      if (is_dark(cap) && ps->hidden_total > 0) ps->hidden_total--;
+    }
     int8_t placed = moved;
     if (is_dark(moved)) {
       placed = rev_code(side, PT_SOLDIER);
@@ -921,6 +1456,7 @@ static int qsearch(PubSearch *ps, int alpha, int beta, int ply, int qd) {
     } else if (moved == rev_code(SIDE_RED, PT_KING)) ps->red_king_sq = tsq;
     else if (moved == rev_code(SIDE_BLACK, PT_KING)) ps->black_king_sq = tsq;
     ps->board[tsq] = placed;
+    ps->hash ^= g_zobrist[placed][tsq] ^ g_zobrist_side;
     ps->turn = enemy;
 
     int sc;
@@ -931,6 +1467,7 @@ static int qsearch(PubSearch *ps, int alpha, int beta, int ply, int qd) {
       if (pw >= 0.9999f) sc = MATE_SCORE - ply - 1;
       else if (pl >= 0.9999f) sc = -(MATE_SCORE - ply - 1);
       else {
+        push_nnue_acc_move(ps, fsq, tsq, moved, cap, placed);
         int rm = (pw + pl) > 0.0f ? 220 : 0;
         int ca = dlt - beta - rm; if (ca < -INF) ca = -INF;
         int cb = dlt - alpha + rm; if (cb > INF) cb = INF;
@@ -941,7 +1478,8 @@ static int qsearch(PubSearch *ps, int alpha, int beta, int ply, int qd) {
 
     ps->board[fsq] = moved; ps->board[tsq] = cap;
     ps->red_king_sq = prev_rk; ps->black_king_sq = prev_bk;
-    ps->hidden_total = prev_ht; ps->turn = side;
+    ps->hidden_total = prev_ht; ps->acc_ply = prev_acc;
+    ps->hash = prev_hash; ps->turn = side;
 
     if (sc > best) best = sc;
     if (sc > alpha) alpha = sc;
@@ -950,27 +1488,93 @@ static int qsearch(PubSearch *ps, int alpha, int beta, int ply, int qd) {
   return best;
 }
 
-static int ab_search(PubSearch *ps, int depth, int alpha, int beta, int ply) {
+static int ab_search(PubSearch *ps, int depth, int alpha, int beta, int ply, int allow_null) {
   ps->nodes++;
+  int side = ps->turn, enemy = 1 - side;
+  int ksq = side == SIDE_RED ? ps->red_king_sq : ps->black_king_sq;
+  int in_chk = (ksq >= 0) && is_square_attacked(ps->board, ps->palace_present, ps->palace_min_r, ps->palace_max_r, ps->palace_min_c, ps->palace_max_c, ksq, enemy);
+  if (in_chk && depth < 1 && ply < MAX_PLY - 4) depth = 1;
   if (depth <= 0 || ply >= MAX_PLY - 2) {
     return qsearch(ps, alpha, beta, ply, 4);
   }
-  int side = ps->turn, enemy = 1 - side;
+
+  int is_pv = (beta - alpha) > 1;
+  int orig_alpha = alpha;
+  uint16_t tt_move = 0;
+
+  if (ps->tt) {
+    const TTEntry *e = &ps->tt[ps->hash & TT_MASK];
+    if (e->flag != TT_EMPTY && e->key == ps->hash) {
+      tt_move = e->best_move;
+      if (!is_pv && e->depth >= depth) {
+        int sc = (int)e->score;
+        if (sc > MATE_THRESHOLD) sc -= ply;
+        else if (sc < -MATE_THRESHOLD) sc += ply;
+        if (e->flag == TT_EXACT) return sc;
+        if (e->flag == TT_LOWER && sc >= beta) return sc;
+        if (e->flag == TT_UPPER && sc <= alpha) return sc;
+      }
+    }
+  }
+
+  /* Reverse Futility Pruning */
+  if (!is_pv && !in_chk && depth <= 2 && abs(beta) < MATE_THRESHOLD) {
+    int st_eval = eval_pub(ps);
+    int rfp_margin = 115 * depth;
+    if (st_eval - rfp_margin >= beta) {
+      return st_eval - rfp_margin;
+    }
+  }
+
+  /* Null-Move Pruning */
+  if (allow_null && !is_pv && !in_chk && depth >= 3 && ps->hidden_total <= 20) {
+    int own_non_king = 0;
+    for (int sq = 0; sq < BOARD_SIZE; sq++) {
+      int8_t p = ps->board[sq];
+      if (p != EMPTY && apparent_side(p) == side && move_type(p) != PT_KING) {
+        own_non_king++;
+        if (own_non_king >= 3) break;
+      }
+    }
+    if (own_non_king >= 3) {
+      uint64_t prev_hash = ps->hash;
+      ps->turn = enemy;
+      ps->hash ^= g_zobrist_side;
+      int R = depth >= 6 ? 3 : 2;
+      int null_sc = -ab_search(ps, depth - 1 - R, -beta, -beta + 1, ply + 1, 0);
+      ps->turn = side;
+      ps->hash = prev_hash;
+      if (null_sc >= beta && null_sc < MATE_THRESHOLD) {
+        return beta;
+      }
+    }
+  }
+
   uint16_t moves[MAX_MOVES];
   int cnt = gen_legal_moves_raw(ps->board, side, ps->red_king_sq, ps->black_king_sq,
                                 ps->palace_present, ps->palace_min_r, ps->palace_max_r,
                                 ps->palace_min_c, ps->palace_max_c, moves, 0);
   if (cnt == 0) return -MATE_SCORE + ply;
 
-  /* 快速排序：吃明子 > 盲吃 > 翻子 > 安静步 */
+  uint16_t k1 = ps->killers[ply][0];
+  uint16_t k2 = ps->killers[ply][1];
   int mscores[MAX_MOVES];
   for (int i = 0; i < cnt; i++) {
-    int fsq = moves[i] >> 7, tsq = moves[i] & 0x7f;
+    uint16_t mv = moves[i];
+    if (mv == tt_move) {
+      mscores[i] = 2000000;
+      continue;
+    }
+    int fsq = mv >> 7, tsq = mv & 0x7f;
     int8_t atk = ps->board[fsq], cap = ps->board[tsq];
     int s = 0;
     if (cap != EMPTY) {
       if (is_revealed(cap)) s = 100000 + MVV_VAL[move_type(cap)] * 10 - MVV_VAL[move_type(atk)];
       else s = apparent_side(cap) != side ? 40000 : 5000;
+    } else if (mv == k1) {
+      s = 30000;
+    } else if (mv == k2) {
+      s = 28000;
     } else if (is_dark(atk)) {
       s = 10000 + DARK_SLOT_VAL[move_type(atk)] * 50;
     }
@@ -978,6 +1582,7 @@ static int ab_search(PubSearch *ps, int depth, int alpha, int beta, int ply) {
   }
 
   int best = -INF;
+  uint16_t best_mv = 0;
   for (int i = 0; i < cnt; i++) {
     int bi = i;
     for (int j = i + 1; j < cnt; j++) if (mscores[j] > mscores[bi]) bi = j;
@@ -986,14 +1591,21 @@ static int ab_search(PubSearch *ps, int depth, int alpha, int beta, int ply) {
       int ts = mscores[i]; mscores[i] = mscores[bi]; mscores[bi] = ts;
     }
 
-    int fsq = moves[i] >> 7, tsq = moves[i] & 0x7f;
+    uint16_t mv = moves[i];
+    int fsq = mv >> 7, tsq = mv & 0x7f;
     int8_t moved = ps->board[fsq], cap = ps->board[tsq];
     int prev_rk = ps->red_king_sq, prev_bk = ps->black_king_sq, prev_ht = ps->hidden_total;
+    int prev_acc = ps->acc_ply;
+    uint64_t prev_hash = ps->hash;
 
+    ps->hash ^= g_zobrist[moved][fsq];
     ps->board[fsq] = EMPTY;
-    if (cap == rev_code(SIDE_RED, PT_KING)) ps->red_king_sq = -1;
-    else if (cap == rev_code(SIDE_BLACK, PT_KING)) ps->black_king_sq = -1;
-    if (is_dark(cap) && ps->hidden_total > 0) ps->hidden_total--;
+    if (cap != EMPTY) {
+      ps->hash ^= g_zobrist[cap][tsq];
+      if (cap == rev_code(SIDE_RED, PT_KING)) ps->red_king_sq = -1;
+      else if (cap == rev_code(SIDE_BLACK, PT_KING)) ps->black_king_sq = -1;
+      if (is_dark(cap) && ps->hidden_total > 0) ps->hidden_total--;
+    }
     int8_t placed = moved;
     if (is_dark(moved)) {
       placed = rev_code(side, PT_SOLDIER);
@@ -1001,6 +1613,7 @@ static int ab_search(PubSearch *ps, int depth, int alpha, int beta, int ply) {
     } else if (moved == rev_code(SIDE_RED, PT_KING)) ps->red_king_sq = tsq;
     else if (moved == rev_code(SIDE_BLACK, PT_KING)) ps->black_king_sq = tsq;
     ps->board[tsq] = placed;
+    ps->hash ^= g_zobrist[placed][tsq] ^ g_zobrist_side;
     ps->turn = enemy;
 
     int sc;
@@ -1011,14 +1624,24 @@ static int ab_search(PubSearch *ps, int depth, int alpha, int beta, int ply) {
       if (pw >= 0.9999f) sc = MATE_SCORE - ply - 1;
       else if (pl >= 0.9999f) sc = -(MATE_SCORE - ply - 1);
       else {
+        push_nnue_acc_move(ps, fsq, tsq, moved, cap, placed);
         float rm_f = pw + pl;
         int rm = rm_f > 0.0f ? (int)fminf(260.0f, rm_f * 1400.0f + 12.0f) : 0;
         int ca = dlt - beta - rm; if (ca < -INF) ca = -INF;
         int cb = dlt - alpha + rm; if (cb > INF) cb = INF;
-        int red_d = (depth >= 3 && i >= 6 && cap == EMPTY && rm_f < 0.05f) ? 1 : 0;
-        sc = -ab_search(ps, depth - 1 - red_d, ca, cb, ply + 1) + dlt;
-        if (red_d > 0 && sc > alpha) {
-          sc = -ab_search(ps, depth - 1, ca, cb, ply + 1) + dlt;
+        if (i == 0 || rm_f >= 0.15f) {
+          sc = -ab_search(ps, depth - 1, ca, cb, ply + 1, 1) + dlt;
+        } else {
+          int red_d = (depth >= 3 && i >= 4 && cap == EMPTY) ? (i >= 12 && depth >= 5 ? 2 : 1) : 0;
+          int zwa = dlt - alpha - 1 - rm; if (zwa < -INF) zwa = -INF;
+          int zwb = dlt - alpha + rm; if (zwb > INF) zwb = INF;
+          sc = -ab_search(ps, depth - 1 - red_d, zwa, zwb, ply + 1, 1) + dlt;
+          if (red_d > 0 && sc > alpha) {
+            sc = -ab_search(ps, depth - 1, zwa, zwb, ply + 1, 1) + dlt;
+          }
+          if (sc > alpha && sc < beta) {
+            sc = -ab_search(ps, depth - 1, ca, cb, ply + 1, 1) + dlt;
+          }
         }
         if (rm_f > 0.0f) sc = combine_risk(sc, pw, pl);
       }
@@ -1026,16 +1649,45 @@ static int ab_search(PubSearch *ps, int depth, int alpha, int beta, int ply) {
 
     ps->board[fsq] = moved; ps->board[tsq] = cap;
     ps->red_king_sq = prev_rk; ps->black_king_sq = prev_bk;
-    ps->hidden_total = prev_ht; ps->turn = side;
+    ps->hidden_total = prev_ht; ps->acc_ply = prev_acc;
+    ps->hash = prev_hash; ps->turn = side;
 
-    if (sc > best) best = sc;
-    if (sc > alpha) alpha = sc;
-    if (alpha >= beta) break;
+    if (sc > best) {
+      best = sc;
+      best_mv = mv;
+    }
+    if (sc > alpha) {
+      alpha = sc;
+      if (alpha >= beta) {
+        if (cap == EMPTY && ps->killers[ply][0] != mv) {
+          ps->killers[ply][1] = ps->killers[ply][0];
+          ps->killers[ply][0] = mv;
+        }
+        break;
+      }
+    }
   }
+
+  uint8_t flag = best <= orig_alpha ? TT_UPPER : (best >= beta ? TT_LOWER : TT_EXACT);
+  tt_store_entry(ps, depth, best, flag, best_mv, ply);
   return best;
 }
 
-static void build_pub_from_real(const RealGame *g, PubSearch *ps, const NnueModel *nnue) {
+static uint64_t hash_pub_board(const int8_t *board, int turn) {
+  uint64_t h = turn == SIDE_BLACK ? g_zobrist_side : 0;
+  for (int sq = 0; sq < BOARD_SIZE; sq++) {
+    int8_t p = board[sq];
+    if (p != EMPTY) h ^= g_zobrist[p][sq];
+  }
+  return h;
+}
+
+static void build_pub_from_real(
+    const RealGame *g,
+    PubSearch *ps,
+    const NnueModel *nnue,
+    TTEntry *tt,
+    uint8_t tt_gen) {
   memset(ps, 0, sizeof(PubSearch));
   memcpy(ps->board, g->pub_board, BOARD_SIZE);
   ps->turn = g->turn;
@@ -1048,7 +1700,18 @@ static void build_pub_from_real(const RealGame *g, PubSearch *ps, const NnueMode
     ps->palace_min_c[s] = g->palace_min_c[s];
     ps->palace_max_c[s] = g->palace_max_c[s];
   }
+  if (nnue && nnue->enabled && nnue->has_piece_values) {
+    for (int i = 0; i < 8; i++) ps->piece_val[i] = nnue->piece_values[i];
+    ps->hidden_king_pool_val = nnue->piece_values[PT_KING];
+  } else {
+    for (int i = 0; i < 8; i++) ps->piece_val[i] = PIECE_VAL[i];
+    ps->hidden_king_pool_val = 360;
+  }
   ps->nnue = nnue;
+  ps->tt = tt;
+  ps->tt_gen = tt_gen;
+  ps->hash = hash_pub_board(ps->board, ps->turn);
+
   /* 公平汇总暗子池（不绑定坐标） */
   for (int sq = 0; sq < BOARD_SIZE; sq++) {
     if (is_dark(g->pub_board[sq])) {
@@ -1057,35 +1720,47 @@ static void build_pub_from_real(const RealGame *g, PubSearch *ps, const NnueMode
       int pt = owner == SIDE_RED ? tc : tc - 7;
       ps->pool_counts[owner * 7 + (pt - 1)]++;
       ps->root_pool_total++;
-      int v = pt == PT_KING ? 360 : PIECE_VAL[pt];
+      int v = pt == PT_KING ? ps->hidden_king_pool_val : ps->piece_val[pt];
       if (owner == SIDE_RED) { ps->red_pool_cnt++; ps->red_pool_val += v; }
       else { ps->black_pool_cnt++; ps->black_pool_val += v; }
     }
   }
   ps->hidden_total = ps->root_pool_total;
+  if (nnue && nnue->enabled) {
+    refresh_nnue_acc(ps, 0);
+    ps->acc_ply = 0;
+  }
 }
 
 static uint16_t choose_search_move(
     const RealGame *g,
     const NnueModel *nnue,
+    TTEntry *tt,
+    uint8_t tt_gen,
     int depth,
     int noise_cp,
     uint64_t *rng,
-    int *out_best_score) {
+    int *out_best_score,
+    uint16_t *out_best_mv) {
   PubSearch ps;
-  build_pub_from_real(g, &ps, nnue);
+  build_pub_from_real(g, &ps, nnue, tt, tt_gen);
   int side = ps.turn, enemy = 1 - side;
 
   uint16_t moves[MAX_MOVES];
   int cnt = gen_legal_moves_raw(ps.board, side, ps.red_king_sq, ps.black_king_sq,
                                 ps.palace_present, ps.palace_min_r, ps.palace_max_r,
                                 ps.palace_min_c, ps.palace_max_c, moves, 0);
-  if (cnt == 0) { *out_best_score = -MATE_SCORE; return 0; }
+  if (cnt == 0) {
+    *out_best_score = -MATE_SCORE;
+    if (out_best_mv) *out_best_mv = 0;
+    return 0;
+  }
 
   int8_t ek = rev_code(enemy, PT_KING);
   for (int i = 0; i < cnt; i++) {
     if (ps.board[moves[i] & 0x7f] == ek) {
       *out_best_score = MATE_SCORE;
+      if (out_best_mv) *out_best_mv = moves[i];
       return moves[i];
     }
   }
@@ -1093,24 +1768,54 @@ static uint16_t choose_search_move(
     for (int i = 0; i < cnt; i++) {
       if (is_dark(ps.board[moves[i] & 0x7f])) {
         *out_best_score = MATE_SCORE;
+        if (out_best_mv) *out_best_mv = moves[i];
         return moves[i];
       }
     }
   }
 
+  int mscores[MAX_MOVES];
+  for (int i = 0; i < cnt; i++) {
+    int fsq = moves[i] >> 7, tsq = moves[i] & 0x7f;
+    int8_t atk = ps.board[fsq], cap = ps.board[tsq];
+    int s = 0;
+    if (cap != EMPTY) {
+      if (is_revealed(cap)) s = 100000 + MVV_VAL[move_type(cap)] * 10 - MVV_VAL[move_type(atk)];
+      else s = apparent_side(cap) != side ? 40000 : 5000;
+    } else if (is_dark(atk)) {
+      s = 10000 + DARK_SLOT_VAL[move_type(atk)] * 50;
+    }
+    mscores[i] = s;
+  }
+
   int best_sc = -INF;
+  uint16_t best_exact_mv = moves[0];
   int best_noisy = -INF;
   uint16_t best_mv = moves[0];
 
   for (int i = 0; i < cnt; i++) {
-    int fsq = moves[i] >> 7, tsq = moves[i] & 0x7f;
+    int bi = i;
+    for (int j = i + 1; j < cnt; j++) if (mscores[j] > mscores[bi]) bi = j;
+    if (bi != i) {
+      uint16_t tm = moves[i]; moves[i] = moves[bi]; moves[bi] = tm;
+      int ts = mscores[i]; mscores[i] = mscores[bi]; mscores[bi] = ts;
+    }
+
+    uint16_t mv = moves[i];
+    int fsq = mv >> 7, tsq = mv & 0x7f;
     int8_t moved = ps.board[fsq], cap = ps.board[tsq];
     int prev_rk = ps.red_king_sq, prev_bk = ps.black_king_sq, prev_ht = ps.hidden_total;
+    int prev_acc = ps.acc_ply;
+    uint64_t prev_hash = ps.hash;
 
+    ps.hash ^= g_zobrist[moved][fsq];
     ps.board[fsq] = EMPTY;
-    if (cap == rev_code(SIDE_RED, PT_KING)) ps.red_king_sq = -1;
-    else if (cap == rev_code(SIDE_BLACK, PT_KING)) ps.black_king_sq = -1;
-    if (is_dark(cap) && ps.hidden_total > 0) ps.hidden_total--;
+    if (cap != EMPTY) {
+      ps.hash ^= g_zobrist[cap][tsq];
+      if (cap == rev_code(SIDE_RED, PT_KING)) ps.red_king_sq = -1;
+      else if (cap == rev_code(SIDE_BLACK, PT_KING)) ps.black_king_sq = -1;
+      if (is_dark(cap) && ps.hidden_total > 0) ps.hidden_total--;
+    }
     int8_t placed = moved;
     if (is_dark(moved)) {
       placed = rev_code(side, PT_SOLDIER);
@@ -1118,37 +1823,75 @@ static uint16_t choose_search_move(
     } else if (moved == rev_code(SIDE_RED, PT_KING)) ps.red_king_sq = tsq;
     else if (moved == rev_code(SIDE_BLACK, PT_KING)) ps.black_king_sq = tsq;
     ps.board[tsq] = placed;
+    ps.hash ^= g_zobrist[placed][tsq] ^ g_zobrist_side;
     ps.turn = enemy;
 
     int sc;
-    if (cap == rev_code(enemy, PT_KING)) sc = MATE_SCORE - 1;
-    else {
+    int failed_low = 0;
+    if (cap == rev_code(enemy, PT_KING)) {
+      sc = MATE_SCORE - 1;
+    } else {
       float pw = 0.0f, pl = 0.0f; int dlt = 0;
       if (is_dark(moved) || is_dark(cap)) eval_dark_risk(&ps, side, tsq, moved, cap, &pw, &pl, &dlt);
       if (pw >= 0.9999f) sc = MATE_SCORE - 1;
       else if (pl >= 0.9999f) sc = -(MATE_SCORE - 1);
       else {
-        sc = -ab_search(&ps, depth - 1, -INF, INF, 1) + dlt;
-        if (pw > 0.0f || pl > 0.0f) sc = combine_risk(sc, pw, pl);
+        push_nnue_acc_move(&ps, fsq, tsq, moved, cap, placed);
+        int floor_alpha = (i == 0 || best_sc <= -MATE_THRESHOLD)
+                              ? -INF
+                              : (noise_cp > 0 ? best_sc - 2 * noise_cp - 24 : best_sc);
+        float rm_f = pw + pl;
+        int cb = INF;
+        if (floor_alpha > -INF && rm_f < 0.05f) {
+          int rm = rm_f > 0.0f ? 260 : 0;
+          int cand_cb = dlt - floor_alpha + rm;
+          if (cand_cb < INF) cb = cand_cb;
+        }
+        sc = -ab_search(&ps, depth - 1, -INF, cb, 1, 1) + dlt;
+        if (cb < INF && sc <= floor_alpha) failed_low = 1;
+        if (rm_f > 0.0f) sc = combine_risk(sc, pw, pl);
+      }
+
+      if (!failed_low && is_revealed(moved) && cap == EMPTY && g->move_count < 258) {
+        uint64_t nh = hash_pub_board(ps.board, enemy);
+        int occ = 0;
+        for (int hi = g->last_progress_ply; hi <= g->move_count; hi++) {
+          if (g->pub_hashes[hi] == nh) occ++;
+        }
+        if (occ >= 2) {
+          sc = best_sc > 150 ? -40 : 0;
+        } else if (occ == 1) {
+          int en_ksq = enemy == SIDE_RED ? ps.red_king_sq : ps.black_king_sq;
+          if (en_ksq >= 0 && is_square_attacked(ps.board, ps.palace_present, ps.palace_min_r, ps.palace_max_r, ps.palace_min_c, ps.palace_max_c, en_ksq, side)) {
+            sc -= 120;
+          }
+        }
       }
     }
 
     ps.board[fsq] = moved; ps.board[tsq] = cap;
     ps.red_king_sq = prev_rk; ps.black_king_sq = prev_bk;
-    ps.hidden_total = prev_ht; ps.turn = side;
+    ps.hidden_total = prev_ht; ps.acc_ply = prev_acc;
+    ps.hash = prev_hash; ps.turn = side;
 
-    if (sc > best_sc) best_sc = sc;
-    int noisy = sc;
-    if (noise_cp > 0 && sc < MATE_THRESHOLD && sc > -MATE_THRESHOLD) {
-      int n = (int)(next_rng(rng) % (uint64_t)(2 * noise_cp + 1)) - noise_cp;
-      noisy += n;
-    }
-    if (noisy > best_noisy) {
-      best_noisy = noisy;
-      best_mv = moves[i];
+    if (!failed_low || i == 0) {
+      if (sc > best_sc) {
+        best_sc = sc;
+        best_exact_mv = mv;
+      }
+      int noisy = sc;
+      if (noise_cp > 0 && sc < MATE_THRESHOLD && sc > -MATE_THRESHOLD) {
+        int n = (int)(next_rng(rng) % (uint64_t)(2 * noise_cp + 1)) - noise_cp;
+        noisy += n;
+      }
+      if (noisy > best_noisy) {
+        best_noisy = noisy;
+        best_mv = mv;
+      }
     }
   }
   *out_best_score = best_sc;
+  if (out_best_mv) *out_best_mv = best_exact_mv;
   return best_mv;
 }
 
@@ -1191,6 +1934,7 @@ static void init_real_game(RealGame *g, uint64_t seed) {
     g->true_code[sq] = pool[i];
   }
   g->pos_hashes[0] = hash_real_game(g);
+  g->pub_hashes[0] = hash_pub_board(g->pub_board, g->turn);
 }
 
 static void apply_real_move(RealGame *g, uint16_t mv) {
@@ -1275,6 +2019,7 @@ static void apply_real_move(RealGame *g, uint16_t mv) {
   if (g->winner < 0 && g->move_count < 258) {
     uint64_t h = hash_real_game(g);
     g->pos_hashes[g->move_count] = h;
+    g->pub_hashes[g->move_count] = hash_pub_board(g->pub_board, g->turn);
     g->hist_mover[g->move_count] = (uint8_t)mover;
     g->hist_check[g->move_count] = (uint8_t)next_in_chk;
 
@@ -1309,101 +2054,105 @@ static void apply_real_move(RealGame *g, uint16_t mv) {
  * 导出给 Python (ctypes) 的并行自对弈数据生成 & 双盲配对竞技场接口
  * ============================================================================ */
 
-/*
- * 并行生成 num_games 局自对弈，并抽取训练样本到连续数组中：
- * - out_sparse: [max_samples * MAX_ACTIVE_SPARSE] (以 -1 填充尾部)
- * - out_dense : [max_samples * NNUE_DENSE_DIM]
- * - out_score : [max_samples] (当前轮走方视角的搜索厘兵分)
- * - out_result: [max_samples] (当前轮走方视角胜负: 1.0=胜, 0.5=和, 0.0=负)
- * 返回实际写入的样本总数。
- */
 int generate_selfplay_batch(
     int num_games,
     uint64_t base_seed,
     int search_depth,
     int model_slot,
     int noise_cp,
+    int game_id_offset,
     int max_samples,
-    int32_t *out_sparse,
+    uint16_t *out_sparse,
     float *out_dense,
     float *out_score,
-    float *out_result) {
+    float *out_result,
+    int32_t *out_game_id) {
   init_zobrist();
   const NnueModel *nnue = (model_slot >= 0 && model_slot <= 1 && g_models[model_slot].enabled)
                               ? &g_models[model_slot]
                               : NULL;
   int total_written = 0;
 
-  #pragma omp parallel for schedule(dynamic, 4)
-  for (int gi = 0; gi < num_games; gi++) {
-    uint64_t seed = base_seed + (uint64_t)gi * 2654435761ULL + 17ULL;
-    uint64_t rng = seed ^ 0x5bf03635a5a5a5a5ULL;
-    RealGame g;
-    init_real_game(&g, seed);
+  #pragma omp parallel
+  {
+    TTEntry *thread_tt = (TTEntry *)calloc(TT_SIZE, sizeof(TTEntry));
+    uint8_t tt_gen = 1;
 
-    int32_t g_sparse[200][MAX_ACTIVE_SPARSE];
-    float g_dense[200][NNUE_DENSE_DIM];
-    float g_score[200];
-    int g_stm[200];
-    int g_cnt = 0;
+    #pragma omp for schedule(dynamic, 4)
+    for (int gi = 0; gi < num_games; gi++) {
+      uint64_t seed = base_seed + (uint64_t)gi * 2654435761ULL + 17ULL;
+      uint64_t rng = seed ^ 0x5bf03635a5a5a5a5ULL;
+      RealGame g;
+      init_real_game(&g, seed);
 
-    while (g.winner < 0 && !g.draw && g.move_count < 220) {
-      int best_sc = 0;
-      /* 前 6 步加大随机探索噪声以增加开局多样性 */
-      int step_noise = g.move_count < 6 ? (noise_cp + 65) : noise_cp;
-      uint16_t mv = choose_search_move(&g, nnue, search_depth, step_noise, &rng, &best_sc);
-      if (mv == 0) break;
+      uint16_t g_sparse[200][MAX_ACTIVE_SPARSE];
+      float g_dense[200][NNUE_DENSE_DIM];
+      float g_score[200];
+      int g_stm[200];
+      int g_cnt = 0;
 
-      /* 记录非必杀且非极端开局样本 */
-      if (g.move_count >= 2 && g_cnt < 200 && abs(best_sc) < MATE_THRESHOLD) {
-        PubSearch ps;
-        build_pub_from_real(&g, &ps, NULL);
-        for (int k = 0; k < MAX_ACTIVE_SPARSE; k++) g_sparse[g_cnt][k] = -1;
-        extract_nnue_features(&ps, g_sparse[g_cnt], g_dense[g_cnt]);
-        g_score[g_cnt] = (float)best_sc;
-        g_stm[g_cnt] = g.turn;
-        g_cnt++;
+      while (g.winner < 0 && !g.draw && g.move_count < 220) {
+        tt_gen++;
+        if (tt_gen == 0) {
+          memset(thread_tt, 0, TT_SIZE * sizeof(TTEntry));
+          tt_gen = 1;
+        }
+        int best_sc = 0;
+        uint16_t best_mv = 0;
+        /* 前 6 步加大随机探索噪声以增加开局多样性 */
+        int step_noise = g.move_count < 6 ? (noise_cp + 65) : noise_cp;
+        uint16_t mv = choose_search_move(&g, nnue, thread_tt, tt_gen, search_depth, step_noise, &rng, &best_sc, &best_mv);
+        if (mv == 0) break;
+
+        /* 记录非必杀、非极端分且最优着不是立即吃明子的静态/半静态样本 */
+        if (g.move_count >= 2 && g_cnt < 200 && abs(best_sc) <= 3000 &&
+            best_mv != 0 && !is_revealed(g.pub_board[best_mv & 0x7f])) {
+          PubSearch ps;
+          build_pub_from_real(&g, &ps, NULL, NULL, 0);
+          for (int k = 0; k < MAX_ACTIVE_SPARSE; k++) g_sparse[g_cnt][k] = (uint16_t)NNUE_V2_SPARSE_DIM;
+          extract_nnue_v2_features(&ps, g_sparse[g_cnt], g_dense[g_cnt]);
+          g_score[g_cnt] = (float)best_sc;
+          g_stm[g_cnt] = g.turn;
+          g_cnt++;
+        }
+
+        apply_real_move(&g, mv);
       }
 
-      apply_real_move(&g, mv);
-    }
+      if (g_cnt == 0) continue;
 
-    if (g_cnt == 0) continue;
+      int start_idx = 0;
+      #pragma omp critical
+      {
+        if (total_written < max_samples) {
+          start_idx = total_written;
+          int take = g_cnt;
+          if (start_idx + take > max_samples) take = max_samples - start_idx;
+          total_written += take;
+          g_cnt = take;
+        } else {
+          g_cnt = 0;
+        }
+      }
 
-    int start_idx = 0;
-    #pragma omp critical
-    {
-      if (total_written < max_samples) {
-        start_idx = total_written;
-        int take = g_cnt;
-        if (start_idx + take > max_samples) take = max_samples - start_idx;
-        total_written += take;
-        g_cnt = take;
-      } else {
-        g_cnt = 0;
+      for (int i = 0; i < g_cnt; i++) {
+        int idx = start_idx + i;
+        memcpy(out_sparse + (size_t)idx * MAX_ACTIVE_SPARSE, g_sparse[i], MAX_ACTIVE_SPARSE * sizeof(uint16_t));
+        memcpy(out_dense + (size_t)idx * NNUE_DENSE_DIM, g_dense[i], NNUE_DENSE_DIM * sizeof(float));
+        out_score[idx] = g_score[i];
+        float res = 0.5f;
+        if (g.winner >= 0) res = (g.winner == g_stm[i]) ? 1.0f : 0.0f;
+        out_result[idx] = res;
+        if (out_game_id) out_game_id[idx] = game_id_offset + gi;
       }
     }
 
-    for (int i = 0; i < g_cnt; i++) {
-      int idx = start_idx + i;
-      memcpy(out_sparse + (size_t)idx * MAX_ACTIVE_SPARSE, g_sparse[i], MAX_ACTIVE_SPARSE * sizeof(int32_t));
-      memcpy(out_dense + (size_t)idx * NNUE_DENSE_DIM, g_dense[i], NNUE_DENSE_DIM * sizeof(float));
-      out_score[idx] = g_score[i];
-      float res = 0.5f;
-      if (g.winner >= 0) res = (g.winner == g_stm[i]) ? 1.0f : 0.0f;
-      out_result[idx] = res;
-    }
+    free(thread_tt);
   }
 
   return total_written;
 }
 
-/*
- * 成对复式竞技场（Duplicate-Deal Arena）：
- * 同一组随机暗子开局，Model A 执红 vs Model B 执黑打一局，再互换先后手打一局！
- * slot = -1 表示纯手工估值引擎，slot = 0/1 表示加载的 NNUE 模型。
- * out_stats[0]=A胜, out_stats[1]=B胜, out_stats[2]=和棋。
- */
 void run_arena_match(
     int num_pairs,
     uint64_t base_seed,
@@ -1417,32 +2166,45 @@ void run_arena_match(
 
   int wins_a = 0, wins_b = 0, draws = 0;
 
-  #pragma omp parallel for reduction(+:wins_a, wins_b, draws) schedule(dynamic, 2)
-  for (int p = 0; p < num_pairs; p++) {
-    uint64_t deal_seed = base_seed + (uint64_t)p * 11400714819323198485ULL + 31ULL;
-    for (int swap = 0; swap < 2; swap++) {
-      RealGame g;
-      init_real_game(&g, deal_seed);
-      uint64_t rng = deal_seed ^ (uint64_t)(swap + 1) * 0x9e3779b97f4a7c15ULL;
-      const NnueModel *red_m = swap == 0 ? ma : mb;
-      const NnueModel *blk_m = swap == 0 ? mb : ma;
+  #pragma omp parallel reduction(+:wins_a, wins_b, draws)
+  {
+    TTEntry *thread_tt = (TTEntry *)calloc(TT_SIZE, sizeof(TTEntry));
+    uint8_t tt_gen = 1;
 
-      while (g.winner < 0 && !g.draw && g.move_count < 220) {
-        const NnueModel *cur = g.turn == SIDE_RED ? red_m : blk_m;
-        int sc = 0;
-        uint16_t mv = choose_search_move(&g, cur, search_depth, 8, &rng, &sc);
-        if (mv == 0) break;
-        apply_real_move(&g, mv);
-      }
+    #pragma omp for schedule(dynamic, 2)
+    for (int p = 0; p < num_pairs; p++) {
+      uint64_t deal_seed = base_seed + (uint64_t)p * 11400714819323198485ULL + 31ULL;
+      for (int swap = 0; swap < 2; swap++) {
+        RealGame g;
+        init_real_game(&g, deal_seed);
+        uint64_t rng = deal_seed ^ (uint64_t)(swap + 1) * 0x9e3779b97f4a7c15ULL;
+        const NnueModel *red_m = swap == 0 ? ma : mb;
+        const NnueModel *blk_m = swap == 0 ? mb : ma;
 
-      if (g.winner < 0) {
-        draws++;
-      } else {
-        int a_side = swap == 0 ? SIDE_RED : SIDE_BLACK;
-        if (g.winner == a_side) wins_a++;
-        else wins_b++;
+        while (g.winner < 0 && !g.draw && g.move_count < 220) {
+          tt_gen++;
+          if (tt_gen == 0) {
+            memset(thread_tt, 0, TT_SIZE * sizeof(TTEntry));
+            tt_gen = 1;
+          }
+          const NnueModel *cur = g.turn == SIDE_RED ? red_m : blk_m;
+          int sc = 0;
+          uint16_t mv = choose_search_move(&g, cur, thread_tt, tt_gen, search_depth, 4, &rng, &sc, NULL);
+          if (mv == 0) break;
+          apply_real_move(&g, mv);
+        }
+
+        if (g.winner < 0) {
+          draws++;
+        } else {
+          int a_side = swap == 0 ? SIDE_RED : SIDE_BLACK;
+          if (g.winner == a_side) wins_a++;
+          else wins_b++;
+        }
       }
     }
+
+    free(thread_tt);
   }
 
   out_stats[0] = wins_a;

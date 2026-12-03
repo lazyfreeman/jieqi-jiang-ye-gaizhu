@@ -1,19 +1,24 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   chooseAiMove,
   chooseAiMoveWithStats,
   clearAiTranspositionTable,
+  evaluateSeeForTest,
   getEngineLegalMovesForTest,
+  verifyIncrementalNnueParityForTest,
 } from './ai';
 import {
   decodeNnuePayload,
   forwardNnue,
+  forwardNnueV2,
   NNUE_DENSE_DIM,
-  NNUE_SPARSE_DIM,
-  NNUE_VERSION,
+  NNUE_V1_SPARSE_DIM,
+  NNUE_V1_VERSION,
+  NNUE_V2_SPARSE_DIM,
+  NNUE_V2_VERSION,
   setRuntimeNnueModel,
 } from './nnue';
-import type { QuantizedNnuePayload } from './nnueWeights';
+import { TRAINED_NNUE_MODEL, type QuantizedNnuePayload } from './nnueWeights';
 import {
   applyMove,
   BOARD_COLS,
@@ -106,15 +111,20 @@ describe('Upgraded AI engine', () => {
     p2.owner = tmpOwner;
     p2.type = tmpType;
 
-    clearAiTranspositionTable();
-    const resA = chooseAiMoveWithStats(stateA, 'easy', createSeededRng(1));
-    clearAiTranspositionTable();
-    const resB = chooseAiMoveWithStats(stateB, 'easy', createSeededRng(1));
+    const nowSpy = vi.spyOn(performance, 'now').mockReturnValue(0);
+    try {
+      clearAiTranspositionTable();
+      const resA = chooseAiMoveWithStats(stateA, 'easy', createSeededRng(1));
+      clearAiTranspositionTable();
+      const resB = chooseAiMoveWithStats(stateB, 'easy', createSeededRng(1));
 
-    expect(resA.move).toEqual(resB.move);
-    expect(resA.score).toEqual(resB.score);
-    expect(resA.depth).toEqual(resB.depth);
-    expect(resA.nodes).toEqual(resB.nodes);
+      expect(resA.move).toEqual(resB.move);
+      expect(resA.score).toEqual(resB.score);
+      expect(resA.depth).toEqual(resB.depth);
+      expect(resA.nodes).toEqual(resB.nodes);
+    } finally {
+      nowSpy.mockRestore();
+    }
   });
 
   it('immediately snipes the last dark piece when only enemy king remains hidden', () => {
@@ -181,7 +191,7 @@ describe('Upgraded AI engine', () => {
       return btoa(bin);
     };
 
-    const w1s = new Int8Array(NNUE_SPARSE_DIM * h1);
+    const w1s = new Int8Array(NNUE_V1_SPARSE_DIM * h1);
     w1s.fill(2);
     const w1d = new Int8Array(NNUE_DENSE_DIM * h1);
     w1d.fill(1);
@@ -191,8 +201,8 @@ describe('Upgraded AI engine', () => {
     w3.fill(10);
 
     const payload: QuantizedNnuePayload = {
-      version: NNUE_VERSION,
-      sparseDim: NNUE_SPARSE_DIM,
+      version: NNUE_V1_VERSION,
+      sparseDim: NNUE_V1_SPARSE_DIM,
       denseDim: NNUE_DENSE_DIM,
       hidden1: h1,
       hidden2: h2,
@@ -232,7 +242,177 @@ describe('Upgraded AI engine', () => {
       expect(res.usedNnue).toBe(true);
       expect(res.move).not.toBeNull();
     } finally {
-      setRuntimeNnueModel(null);
+      setRuntimeNnueModel(TRAINED_NNUE_MODEL);
+    }
+  });
+
+  it('maintains 100% parity between incremental NNUE accumulator and full forwardNnue', () => {
+    const state = createInitialStateFromSeed(2026);
+    const { maxDiff, samples } = verifyIncrementalNnueParityForTest(state, 20, 77);
+    expect(samples).toBeGreaterThan(10);
+    expect(maxDiff).toBeLessThan(0.01);
+  });
+
+  it('computes accurate Static Exchange Evaluation (SEE) including X-rays and cannon mounts', () => {
+    // 1. 车吃有根兵 -> 必亏 (145 - 940 = -795)
+    const s1 = makeEmptyState('red');
+    putPiece(s1, 1, 'red', 'king', 8, 4, true);
+    putPiece(s1, 2, 'black', 'king', 1, 3, true);
+    putPiece(s1, 3, 'red', 'chariot', 5, 0, true);
+    putPiece(s1, 4, 'black', 'soldier', 5, 6, true);
+    putPiece(s1, 5, 'black', 'chariot', 1, 6, true);
+    expect(evaluateSeeForTest(s1, { row: 5, col: 0 }, { row: 5, col: 6 })).toBeLessThan(-700);
+
+    // 2. 兵吃无根车 -> 净赚 (+940)
+    const s2 = makeEmptyState('red');
+    putPiece(s2, 1, 'red', 'king', 8, 4, true);
+    putPiece(s2, 2, 'black', 'king', 1, 3, true);
+    putPiece(s2, 3, 'red', 'soldier', 4, 4, true);
+    putPiece(s2, 4, 'black', 'chariot', 3, 4, true);
+    expect(evaluateSeeForTest(s2, { row: 4, col: 4 }, { row: 3, col: 4 })).toBe(940);
+
+    // 3. 双车 X-Ray 串打有根马 -> 净赚 (+445)
+    const s3 = makeEmptyState('red');
+    putPiece(s3, 1, 'red', 'king', 8, 4, true);
+    putPiece(s3, 2, 'black', 'king', 1, 3, true);
+    putPiece(s3, 3, 'red', 'chariot', 5, 2, true);
+    putPiece(s3, 4, 'red', 'chariot', 5, 0, true); // X-Ray 串护
+    putPiece(s3, 5, 'black', 'horse', 5, 6, true);
+    putPiece(s3, 6, 'black', 'chariot', 1, 6, true);
+    expect(evaluateSeeForTest(s3, { row: 5, col: 2 }, { row: 5, col: 6 })).toBe(445);
+
+    // 4. 炮隔架打无根车 -> 净赚 (+940)
+    const s4 = makeEmptyState('red');
+    putPiece(s4, 1, 'red', 'king', 8, 4, true);
+    putPiece(s4, 2, 'black', 'king', 1, 3, true);
+    putPiece(s4, 3, 'red', 'cannon', 5, 0, true);
+    putPiece(s4, 4, 'red', 'soldier', 5, 3, true);
+    putPiece(s4, 5, 'black', 'chariot', 5, 6, true);
+    expect(evaluateSeeForTest(s4, { row: 5, col: 0 }, { row: 5, col: 6 })).toBe(940);
+  });
+
+  it('keeps zero hidden-information leakage under medium-depth root Expectimax', () => {
+    const stateA = createInitialStateFromSeed(777);
+    const stateB = createInitialStateFromSeed(777);
+
+    // 交换两个未翻开暗子的真实身份（公开信息与暗子总池完全一致）
+    const p1 = stateB.board[0][0]!;
+    const p2 = stateB.board[9][8]!;
+    const tmpOwner = p1.owner;
+    const tmpType = p1.type;
+    p1.owner = p2.owner;
+    p1.type = p2.type;
+    p2.owner = tmpOwner;
+    p2.type = tmpType;
+
+    const nowSpy = vi.spyOn(performance, 'now').mockReturnValue(0);
+    try {
+      clearAiTranspositionTable();
+      const resA = chooseAiMoveWithStats(stateA, 'medium', createSeededRng(5));
+      clearAiTranspositionTable();
+      const resB = chooseAiMoveWithStats(stateB, 'medium', createSeededRng(5));
+
+      expect(resA.depth).toBeGreaterThanOrEqual(2);
+      expect(resA.move).toEqual(resB.move);
+      expect(resA.score).toEqual(resB.score);
+      expect(resA.depth).toEqual(resB.depth);
+      expect(resA.nodes).toEqual(resB.nodes);
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it('decodes NNUE v2 dual-perspective weights, supports pure-NNUE mode, and keeps 100% incremental parity including king moves', () => {
+    const h1 = 16;
+    const h2 = 8;
+    const encodeInt8 = (arr: Int8Array): string => {
+      let bin = '';
+      for (let i = 0; i < arr.length; i++) {
+        bin += String.fromCharCode(arr[i] & 0xff);
+      }
+      return btoa(bin);
+    };
+
+    let s = 0x13579bdf;
+    const fillDeterministic = (arr: Int8Array, range: number): void => {
+      for (let i = 0; i < arr.length; i++) {
+        s = (s * 1664525 + 1013904223) >>> 0;
+        arr[i] = ((s % (range * 2 + 1)) - range) | 0;
+      }
+    };
+
+    const w1s = new Int8Array(NNUE_V2_SPARSE_DIM * h1);
+    const w1d = new Int8Array(NNUE_DENSE_DIM * h1);
+    const w2 = new Int8Array(h1 * 2 * h2);
+    const w3 = new Int8Array(h2);
+    fillDeterministic(w1s, 20);
+    fillDeterministic(w1d, 15);
+    fillDeterministic(w2, 18);
+    fillDeterministic(w3, 25);
+
+    const payload: QuantizedNnuePayload = {
+      version: NNUE_V2_VERSION,
+      sparseDim: NNUE_V2_SPARSE_DIM,
+      denseDim: NNUE_DENSE_DIM,
+      hidden1: h1,
+      hidden2: h2,
+      outputScale: 600,
+      blendWeight: 1.0,
+      pieceValues: [0, 380, 265, 280, 455, 960, 505, 150],
+      scales: {
+        w1Sparse: 0.005,
+        w1Dense: 0.005,
+        w2: 0.01,
+        w3: 0.02,
+      },
+      weightsB64: {
+        w1Sparse: encodeInt8(w1s),
+        w1Dense: encodeInt8(w1d),
+        w2: encodeInt8(w2),
+        w3: encodeInt8(w3),
+      },
+      biases: {
+        b1: Array(h1).fill(0.08),
+        b2: Array(h2).fill(0.04),
+        b3: 0.01,
+      },
+    };
+
+    const decoded = decodeNnuePayload(payload);
+    expect(decoded.version).toBe(2);
+    expect(decoded.pieceValues?.[5]).toBe(960);
+
+    const spA = new Int32Array([0, 2634, 3082]);
+    const spB = new Int32Array([10, 2640, 3100]);
+    const dnA = new Float32Array(NNUE_DENSE_DIM);
+    const dnB = new Float32Array(NNUE_DENSE_DIM);
+    dnA[0] = 0.5;
+    dnB[7] = 0.5;
+    const directOut = forwardNnueV2(decoded, spA, 3, dnA, spB, 3, dnB);
+    expect(Number.isFinite(directOut)).toBe(true);
+
+    // 构造一个双方明将已现身、且保留暗子与多兵种的复杂局面，覆盖将帅移动、明子吃子、暗子翻开
+    const state = makeEmptyState('red');
+    putPiece(state, 1, 'red', 'king', 8, 4, true);
+    putPiece(state, 2, 'black', 'king', 1, 4, true);
+    putPiece(state, 3, 'red', 'chariot', 5, 0, true);
+    putPiece(state, 4, 'red', 'horse', 7, 2, true);
+    putPiece(state, 5, 'black', 'cannon', 2, 7, true);
+    putPiece(state, 6, 'black', 'advisor', 2, 3, true);
+    putPiece(state, 7, 'red', 'soldier', 6, 4, false, 'red', 'soldier');
+    putPiece(state, 8, 'black', 'elephant', 3, 2, false, 'black', 'soldier');
+
+    try {
+      setRuntimeNnueModel(payload);
+      const parity = verifyIncrementalNnueParityForTest(state, 30, 999);
+      expect(parity.samples).toBeGreaterThan(20);
+      expect(parity.maxDiff).toBeLessThan(0.01);
+
+      const res = chooseAiMoveWithStats(state, 'medium', createSeededRng(11));
+      expect(res.usedNnue).toBe(true);
+      expect(res.move).not.toBeNull();
+    } finally {
+      setRuntimeNnueModel(TRAINED_NNUE_MODEL);
     }
   });
 });
