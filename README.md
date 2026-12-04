@@ -1,5 +1,7 @@
 # 动态九宫揭棋
 
+游戏链接：https://www.bilibili.com/toy/dongtai-jiugong-jieqi/index.html
+
 相比于最常见的揭棋，这个揭棋的不同之处在于：
 
 - 将帅也盖住。
@@ -8,8 +10,6 @@
 - 可以吃自己的暗子。
 
 支持人机对战、双人同屏对战、在线联机对战。
-
-计划发布至哔哩哔哩Toy。目前没有哔哩哔哩Toy发布资格，可在 [https://lazyfreeman.github.io/jieqi-jiang-ye-gaizhu] 体验。
 
 ## 规则
 
