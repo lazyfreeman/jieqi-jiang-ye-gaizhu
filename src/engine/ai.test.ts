@@ -415,4 +415,63 @@ describe('Upgraded AI engine', () => {
       setRuntimeNnueModel(TRAINED_NNUE_MODEL);
     }
   });
+
+  it('matches rules.ts getAllLegalMoves with 100% parity in faction variant', () => {
+    for (const seed of [11, 88, 2026]) {
+      let state = createInitialStateFromSeed(seed, 'faction');
+      const rng = createSeededRng(seed * 17);
+      for (let ply = 0; ply < 40 && !state.winner && !state.draw; ply++) {
+        const refMoves = getAllLegalMoves(state, state.turn)
+          .map((m) => `${m.from.row},${m.from.col}->${m.to.row},${m.to.col}`)
+          .sort();
+        const fastMoves = getEngineLegalMovesForTest(state)
+          .map((m) => `${m.from.row},${m.from.col}->${m.to.row},${m.to.col}`)
+          .sort();
+        expect(fastMoves).toEqual(refMoves);
+
+        // 阵营分洗模式中绝不能生成吃己方暗子的走法
+        for (const mv of getEngineLegalMovesForTest(state)) {
+          const target = state.board[mv.to.row][mv.to.col];
+          if (target && !target.revealed) {
+            expect(target.slotSide).not.toBe(state.turn);
+          }
+        }
+
+        if (refMoves.length === 0) break;
+        const pick = getAllLegalMoves(state, state.turn)[Math.floor(rng() * refMoves.length)];
+        state = applyMove(state, pick.from, pick.to);
+      }
+    }
+  });
+
+  it('keeps zero hidden-information leakage and deterministic blind-snipe in faction variant', () => {
+    const stateA = createInitialStateFromSeed(555, 'faction');
+    const stateB = createInitialStateFromSeed(555, 'faction');
+
+    // 在红方半场内部交换两枚暗子真实身份（公开信息与各自暗子池完全一致）
+    const r1 = stateB.board[9][0]!;
+    const r2 = stateB.board[6][0]!;
+    const tmpType = r1.type;
+    r1.type = r2.type;
+    r2.type = tmpType;
+
+    clearAiTranspositionTable();
+    const resA = chooseAiMoveWithStats(stateA, 'medium', createSeededRng(7));
+    clearAiTranspositionTable();
+    const resB = chooseAiMoveWithStats(stateB, 'medium', createSeededRng(7));
+    expect(resA.move).not.toBeNull();
+    expect(resA.usedNnue).toBe(false);
+    expect(resA.move).toEqual(resB.move);
+
+    // 阵营分洗必胜盲狙：即便红方还有己方暗子（含暗帅），只要黑方仅剩 1 枚暗子且黑将未现身，红车必吃黑暗子直接赢
+    const snipe = makeEmptyState('red');
+    snipe.variant = 'faction';
+    putPiece(snipe, 1, 'red', 'chariot', 5, 0, true);
+    putPiece(snipe, 2, 'red', 'king', 9, 4, false, 'red', 'king');
+    putPiece(snipe, 3, 'red', 'soldier', 6, 4, false, 'red', 'soldier');
+    putPiece(snipe, 4, 'black', 'king', 0, 0, false, 'black', 'chariot');
+
+    const best = chooseAiMove(snipe, 'hard', createSeededRng(1));
+    expect(best).toEqual({ from: { row: 5, col: 0 }, to: { row: 0, col: 0 } });
+  });
 });

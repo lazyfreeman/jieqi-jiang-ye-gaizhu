@@ -9,9 +9,11 @@ import {
   getAllLegalMoves,
   getApparentSide,
   getCheckingPieces,
+  getGameVariant,
   pieceFullName,
   positionKey,
   sideName,
+  variantName,
 } from './rules';
 import type {
   AiDifficulty,
@@ -19,6 +21,7 @@ import type {
   GameEvent,
   GameMode,
   GameState,
+  GameVariant,
   MoveRecord,
   Palace,
   Piece,
@@ -28,6 +31,7 @@ import type {
 
 export interface GameLogSessionMeta {
   mode: GameMode;
+  variant?: GameVariant;
   difficulty: AiDifficulty;
   humanSide: Side;
   startedAt: string;
@@ -54,6 +58,7 @@ export interface GameLogReplayPayload {
   version: 1;
   meta: {
     mode: GameMode;
+    variant?: GameVariant;
     difficulty: AiDifficulty;
     humanSide: Side;
     startedAt: string;
@@ -198,10 +203,12 @@ export function buildReplayPayload(
   meta: GameLogSessionMeta
 ): GameLogReplayPayload {
   const exportedAt = meta.exportedAt ?? new Date().toISOString();
+  const variant = meta.variant ?? getGameVariant(state);
   return {
     version: 1,
     meta: {
       mode: meta.mode,
+      variant,
       difficulty: meta.difficulty,
       humanSide: meta.humanSide,
       startedAt: meta.startedAt,
@@ -280,6 +287,12 @@ export function buildGameLogText(
         ? `好友联机 (本地执${meta.humanSide === 'red' ? '红' : '黑'})`
         : '双人同屏';
 
+  const variant = meta.variant ?? getGameVariant(state);
+  const variantDesc =
+    variant === 'faction'
+      ? `${variantName(variant)}（己方半场只出己子，不可吃己方暗子，动态九宫不变）`
+      : `${variantName(variant)}（全盘32子混洗，可吃任意暗子，动态九宫）`;
+
   const sections: string[] = [];
 
   sections.push(
@@ -289,6 +302,7 @@ export function buildGameLogText(
       '============================================================',
       `开局时间: ${meta.startedAt}`,
       `导出时间: ${exportedAt}`,
+      `玩法变体: ${variantDesc}`,
       `对局模式: ${modeText}`,
       `当前步数: ${state.moveCount}`,
       `当前轮走: ${sideName(state.turn)}`,
@@ -463,6 +477,7 @@ export function replayFromPayload(payload: GameLogReplayPayload): GameState {
   let state: GameState = {
     board,
     turn: 'red',
+    variant: payload.meta.variant ?? 'mixed',
     palaces: { red: null, black: null },
     winner: null,
     winReason: null,

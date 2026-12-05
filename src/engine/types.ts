@@ -1,5 +1,12 @@
 export type Side = 'red' | 'black';
 
+/**
+ * 玩法变体：
+ * - 'mixed'（全盘混洗）：32 子全盘混洗（含老将），暗子可能翻出敌子，可吃任意暗子（含己方暗子）。
+ * - 'faction'（阵营分洗）：红黑各自洗自己的 16 子（含老将），己方半场只翻己子，不可吃己方暗子，动态九宫规则不变。
+ */
+export type GameVariant = 'mixed' | 'faction';
+
 export type PieceType =
   | 'king'
   | 'advisor'
@@ -99,6 +106,8 @@ export interface MoveRecord {
 export interface GameState {
   board: (Piece | null)[][];
   turn: Side;
+  /** 玩法变体（缺省视为 'mixed' 以保持历史状态与单测兼容） */
+  variant?: GameVariant;
   palaces: Record<Side, Palace | null>;
   winner: Side | null;
   winReason: string | null;

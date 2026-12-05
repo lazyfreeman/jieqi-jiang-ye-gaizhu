@@ -21,6 +21,7 @@ import {
   getApparentSide,
   getBlockedMoveThreats,
   getCheckingPieces,
+  getGameVariant,
   getLegalMovesForPiece,
   getPseudoLegalMovesForPiece,
   getRemainingHiddenPool,
@@ -30,12 +31,14 @@ import {
   positionKey,
   REPETITION_LIMIT,
   sideName,
+  variantName,
 } from './engine/rules';
 import type {
   AiDifficulty,
   Coord,
   GameMode,
   GameState,
+  GameVariant,
   Palace,
   Piece,
   RuleWarning,
@@ -75,27 +78,27 @@ interface InspectedThreat {
 
 type ConfirmDialogState =
   | {
-      kind: 'resign';
-      resigningSide: Side;
-      title: string;
-      message: string;
-      confirmLabel: string;
-      confirmTone: 'danger';
-    }
+    kind: 'resign';
+    resigningSide: Side;
+    title: string;
+    message: string;
+    confirmLabel: string;
+    confirmTone: 'danger';
+  }
   | {
-      kind: 'online_draw';
-      title: string;
-      message: string;
-      confirmLabel: string;
-      confirmTone: 'primary';
-    }
+    kind: 'online_draw';
+    title: string;
+    message: string;
+    confirmLabel: string;
+    confirmTone: 'primary';
+  }
   | {
-      kind: 'online_undo';
-      title: string;
-      message: string;
-      confirmLabel: string;
-      confirmTone: 'primary';
-    };
+    kind: 'online_undo';
+    title: string;
+    message: string;
+    confirmLabel: string;
+    confirmTone: 'primary';
+  };
 
 type OnlineConnectMethod = 'room' | 'manual';
 
@@ -111,7 +114,9 @@ interface OnlineStoreState {
   tab: P2PRole;
   modalIntent: 'new' | 'resume';
   hostSideChoice: Side;
+  hostVariantChoice: GameVariant;
   hostSide: Side;
+  variant: GameVariant;
   role: P2PRole;
   status: P2PConnectionStatus;
   busy: boolean;
@@ -132,6 +137,7 @@ interface OnlineStoreState {
 interface AppStore {
   view: AppView;
   mode: GameMode;
+  variant: GameVariant;
   difficulty: AiDifficulty;
   pveSide: Side; // 首页人机卡片选择的执棋方
   humanSide: Side; // 当前人机/联机对局本地玩家实际执棋方
@@ -162,6 +168,7 @@ interface AppStore {
 }
 
 const CAPTURE_HINT_STORAGE_KEY = 'jieqi_capture_hint';
+const VARIANT_STORAGE_KEY = 'jieqi_variant';
 
 function loadCaptureHintEnabled(): boolean {
   try {
@@ -181,11 +188,31 @@ function saveCaptureHintEnabled(enabled: boolean): void {
   }
 }
 
-const initialGameState = createInitialState();
+function loadGameVariant(): GameVariant {
+  try {
+    const raw = window.localStorage.getItem(VARIANT_STORAGE_KEY);
+    if (raw === 'faction') return 'faction';
+    return 'mixed';
+  } catch {
+    return 'mixed';
+  }
+}
+
+function saveGameVariant(variant: GameVariant): void {
+  try {
+    window.localStorage.setItem(VARIANT_STORAGE_KEY, variant);
+  } catch {
+    // 忽略隐私模式等存储异常
+  }
+}
+
+const initialVariant = loadGameVariant();
+const initialGameState = createInitialState(Math.random, initialVariant);
 
 const store: AppStore = {
   view: 'home',
   mode: 'pve',
+  variant: initialVariant,
   difficulty: 'medium',
   pveSide: 'red',
   humanSide: 'red',
@@ -217,7 +244,9 @@ const store: AppStore = {
     tab: 'host',
     modalIntent: 'new',
     hostSideChoice: 'red',
+    hostVariantChoice: initialVariant,
     hostSide: 'red',
+    variant: initialVariant,
     role: 'host',
     status: 'idle',
     busy: false,
@@ -426,12 +455,15 @@ function resetOnlineSession(keepTab = true, notifyPeer = true): void {
   const prevMethod = store.online.method;
   const prevTab = store.online.tab;
   const prevHostSideChoice = store.online.hostSideChoice;
+  const prevHostVariantChoice = store.online.hostVariantChoice;
   store.online = {
     method: keepTab ? prevMethod : 'room',
     tab: keepTab ? prevTab : 'host',
     modalIntent: 'new',
     hostSideChoice: keepTab ? prevHostSideChoice : 'red',
+    hostVariantChoice: keepTab ? prevHostVariantChoice : store.variant,
     hostSide: 'red',
+    variant: keepTab ? prevHostVariantChoice : store.variant,
     role: keepTab ? prevTab : 'host',
     status: 'idle',
     busy: false,
@@ -466,7 +498,7 @@ function resetGame(): void {
   clearAiTimer();
   clearVictoryModalTimer();
   cancelActiveMoveAnimation(false);
-  const freshState = createInitialState();
+  const freshState = createInitialState(Math.random, store.variant);
   store.initialState = freshState;
   store.gameStartedAt = new Date().toISOString();
   store.state = freshState;
@@ -483,12 +515,18 @@ function resetGame(): void {
   maybeTriggerAi();
 }
 
-function startOnlineMatch(seed: number, hostSide: Side, matchId: number, startedAt: string): void {
+function startOnlineMatch(
+  seed: number,
+  hostSide: Side,
+  matchId: number,
+  startedAt: string,
+  variant: GameVariant = 'mixed'
+): void {
   clearAiTimer();
   clearVictoryModalTimer();
   cancelActiveMoveAnimation(false);
   const localSide: Side = store.online.role === 'host' ? hostSide : oppositeSide(hostSide);
-  const freshState = createInitialStateFromSeed(seed);
+  const freshState = createInitialStateFromSeed(seed, variant);
   store.mode = 'online';
   store.humanSide = localSide;
   store.flippedView = localSide === 'black';
@@ -507,6 +545,7 @@ function startOnlineMatch(seed: number, hostSide: Side, matchId: number, started
   store.pvpDrawOfferBy = null;
   store.confirmDialog = null;
   store.online.hostSide = hostSide;
+  store.online.variant = variant;
   store.online.seed = seed;
   store.online.matchId = matchId;
   store.online.modalIntent = 'new';
@@ -524,7 +563,8 @@ function startOnlineMatch(seed: number, hostSide: Side, matchId: number, started
 function resumeOnlineMatchFromSnapshot(
   msg: Extract<P2PMessage, { type: 'game_resume' }>
 ): void {
-  const replayed = replayMovesFromSeed(msg.seed, msg.moves);
+  const variant = msg.variant ?? 'mixed';
+  const replayed = replayMovesFromSeed(msg.seed, msg.moves, variant);
   if (!replayed || positionKey(replayed.state) !== msg.posKey) {
     store.online.desynced = true;
     store.online.errorMessage = '残局同步校验失败，建议双方重新开局';
@@ -555,6 +595,7 @@ function resumeOnlineMatchFromSnapshot(
   store.pvpDrawOfferBy = null;
   store.confirmDialog = null;
   store.online.hostSide = msg.hostSide;
+  store.online.variant = variant;
   store.online.seed = msg.seed;
   store.online.matchId = msg.matchId;
   store.online.modalIntent = 'new';
@@ -578,15 +619,17 @@ function startNextOnlineRematch(): void {
   const nextMatchId = store.online.matchId + 1;
   const seed = generateMatchSeed();
   const startedAt = new Date().toISOString();
-  startOnlineMatch(seed, nextHostSide, nextMatchId, startedAt);
+  const variant = store.online.variant;
+  startOnlineMatch(seed, nextHostSide, nextMatchId, startedAt, variant);
   onlineSession.send({
     type: 'game_start',
     matchId: nextMatchId,
     seed,
     hostSide: nextHostSide,
     startedAt,
+    variant,
   });
-  showToast(`已开新局：你执${store.humanSide === 'red' ? '红' : '黑'}`);
+  showToast(`已开新局（${variantName(variant)}）：你执${store.humanSide === 'red' ? '红' : '黑'}`);
 }
 
 function rollbackToPly(targetPly: number): void {
@@ -652,11 +695,12 @@ function handleP2PMessage(msg: P2PMessage): void {
     case 'game_start': {
       if (store.online.role === 'guest') {
         const isRematch = store.online.matchId > 0 && store.mode === 'online';
-        startOnlineMatch(msg.seed, msg.hostSide, msg.matchId, msg.startedAt);
+        const variant = msg.variant ?? 'mixed';
+        startOnlineMatch(msg.seed, msg.hostSide, msg.matchId, msg.startedAt, variant);
         showToast(
           isRematch
-            ? `新局开始：你执${store.humanSide === 'red' ? '红' : '黑'}`
-            : `已连线，你执${store.humanSide === 'red' ? '红' : '黑'}`
+            ? `新局开始（${variantName(variant)}）：你执${store.humanSide === 'red' ? '红' : '黑'}`
+            : `已连线（${variantName(variant)}），你执${store.humanSide === 'red' ? '红' : '黑'}`
         );
       }
       break;
@@ -870,12 +914,14 @@ function createOnlineSession(role: P2PRole, intent: 'new' | 'resume'): P2PSessio
             store.online.modalIntent = 'new';
             store.showOnlineModal = false;
             store.view = 'game';
+            const variant = getGameVariant(store.state);
             session.send({
               type: 'game_resume',
               matchId: nextMatchId,
               seed: store.online.seed,
               hostSide,
               startedAt: store.gameStartedAt,
+              variant,
               moves,
               posKey: positionKey(store.state),
             });
@@ -889,15 +935,17 @@ function createOnlineSession(role: P2PRole, intent: 'new' | 'resume'): P2PSessio
           const nextMatchId = store.online.matchId + 1;
           const startedAt = new Date().toISOString();
           const hostSide = store.online.hostSideChoice;
-          startOnlineMatch(seed, hostSide, nextMatchId, startedAt);
+          const variant = store.online.hostVariantChoice;
+          startOnlineMatch(seed, hostSide, nextMatchId, startedAt, variant);
           session.send({
             type: 'game_start',
             matchId: nextMatchId,
             seed,
             hostSide,
             startedAt,
+            variant,
           });
-          showToast(`P2P 已直连，你执${hostSide === 'red' ? '红' : '黑'}`);
+          showToast(`P2P 已直连（${variantName(variant)}），你执${hostSide === 'red' ? '红' : '黑'}`);
           return;
         }
       } else if (status === 'reconnecting') {
@@ -1378,6 +1426,7 @@ function exportGameLog(): void {
   const filename = buildGameLogFilename(store.state, now);
   const content = buildGameLogText(store.initialState, store.state, {
     mode: store.mode,
+    variant: getGameVariant(store.state),
     difficulty: store.difficulty,
     humanSide: store.humanSide,
     startedAt: store.gameStartedAt,
@@ -2526,7 +2575,7 @@ function renderCaptureStrip(position: 'top' | 'bottom', state: GameState): strin
           title="悔棋 (Ctrl+Z)"
         >悔棋</button>
         ${store.mode !== 'pve'
-          ? `
+        ? `
           <button
             type="button"
             class="undo-btn strip-action-btn"
@@ -2544,8 +2593,8 @@ function renderCaptureStrip(position: 'top' | 'bottom', state: GameState): strin
             title="认输"
           >认输</button>
         `
-          : ''
-        }
+        : ''
+      }
       </div>
     `
       : '';
@@ -2589,6 +2638,8 @@ function renderMenuIconSvg(isOpen: boolean): string {
 function renderActionMenu(state: GameState): string {
   if (!store.showMenu) return '';
   const pool = getRemainingHiddenPool(state);
+  const currentVariant = getGameVariant(state);
+  const currentVariantText = variantName(currentVariant);
 
   if (store.mode === 'online') {
     const isConnected = store.online.status === 'connected';
@@ -2602,7 +2653,7 @@ function renderActionMenu(state: GameState): string {
     return `
       <div class="menu-backdrop" data-action="close-menu"></div>
       <div class="action-menu" role="menu">
-        <div class="action-menu-meta">联机${roomMeta} · ${connText} · 第 ${state.moveCount} 步 · 余暗子 ${pool.total}</div>
+        <div class="action-menu-meta">联机${roomMeta} · ${currentVariantText} · ${connText} · 第 ${state.moveCount} 步 · 余暗子 ${pool.total}</div>
         <button type="button" class="action-menu-item" role="menuitem" data-action="flip-view">翻转棋盘</button>
         ${isOver
         ? `<button type="button" class="action-menu-item primary" role="menuitem" data-action="online-rematch" ${isConnected ? '' : 'disabled'}>再来一局</button>`
@@ -2610,8 +2661,7 @@ function renderActionMenu(state: GameState): string {
       }
         <div class="action-menu-divider"></div>
         <button type="button" class="action-menu-item" role="menuitem" data-action="toggle-capture-hint">${store.captureHintEnabled ? '吃子提示：开' : '吃子提示：关'}</button>
-        <button type="button" class="action-menu-item" role="menuitem" data-action="toggle-capture-hint">${store.captureHintEnabled ? '吃子提示：开' : '吃子提示：关'}</button>
-      <button type="button" class="action-menu-item" role="menuitem" data-action="toggle-sound">${sound.enabled ? '音效：开' : '音效：关'}</button>
+        <button type="button" class="action-menu-item" role="menuitem" data-action="toggle-sound">${sound.enabled ? '音效：开' : '音效：关'}</button>
         <button type="button" class="action-menu-item" role="menuitem" data-action="export-log">导出对局日志</button>
         <button type="button" class="action-menu-item" role="menuitem" data-action="open-rules">玩法规则</button>
         <div class="action-menu-divider"></div>
@@ -2624,10 +2674,17 @@ function renderActionMenu(state: GameState): string {
   return `
     <div class="menu-backdrop" data-action="close-menu"></div>
     <div class="action-menu" role="menu">
-      <div class="action-menu-meta">第 ${state.moveCount} 步 · 余暗子 ${pool.total}</div>
+      <div class="action-menu-meta">${currentVariantText} · 第 ${state.moveCount} 步 · 余暗子 ${pool.total}</div>
       <button type="button" class="action-menu-item" role="menuitem" data-action="flip-view">翻转棋盘</button>
       <button type="button" class="action-menu-item primary" role="menuitem" data-action="restart">重新开始</button>
       <div class="action-menu-divider"></div>
+      <div class="action-menu-row">
+        <span class="action-menu-label">玩法</span>
+        <div class="seg-group" role="group" aria-label="游戏玩法">
+          <button type="button" class="seg-btn ${store.variant === 'mixed' ? 'active' : ''}" data-action="menu-variant-mixed">全盘混洗</button>
+          <button type="button" class="seg-btn ${store.variant === 'faction' ? 'active' : ''}" data-action="menu-variant-faction">阵营分洗</button>
+        </div>
+      </div>
       <div class="action-menu-row">
         <span class="action-menu-label">模式</span>
         <div class="seg-group" role="group" aria-label="对战模式">
@@ -2668,14 +2725,19 @@ function renderActionMenu(state: GameState): string {
 
 function renderRulesModal(): string {
   if (!store.showRulesModal) return '';
+  const activeVariant =
+    store.view === 'game' ? getGameVariant(store.state) : store.variant;
+  const isFaction = activeVariant === 'faction';
   return `
     <div class="modal-backdrop" data-action="close-rules">
       <div class="modal-box rules-modal" data-stop-prop="true">
         <h2>动态九宫揭棋 · 玩法规则</h2>
         <ul class="rules-core-list">
-          <li><strong>全盘混洗</strong>：32 枚棋子（含红帅与黑将）全盘随机暗置。</li>
-          <li><strong>走位翻子</strong>：暗子按初始位置走法走一步后翻开，若为敌子则立即归对方所有。</li>
-          <li><strong>自由吃暗子</strong>：明子与暗子均可直接吃掉场上任意未翻开的暗子（包含己方半场的暗子）。</li>
+          <li><strong>两种玩法</strong>：
+            <br/>· <strong>全盘混洗${!isFaction ? '（当前）' : ''}</strong>：32 枚棋子（含红帅黑将）全盘随机暗置，可能翻出对方卧底，且可直接吃掉场上任意暗子（含己方半场暗子）。
+            <br/>· <strong>阵营分洗${isFaction ? '（当前）' : ''}</strong>：红黑双方各自洗自己的 16 枚棋子（含红帅黑将），己方地盘只能翻出己方棋子，不可吃己方暗子，动态九宫规则完全不变。
+          </li>
+          <li><strong>走位翻子</strong>：暗子按初始位置走法走一步后翻开（全盘混洗下若为敌子则立即归对方所有）。</li>
           <li><strong>随机定宫</strong>：翻出红帅或黑将时，以落点为中心生成专属 3×3 九宫格（靠边角自动贴边）。</li>
           <li><strong>自由仕相</strong>：翻出的仕可全盘斜走，相可过河走田字（仍判塞象眼）。</li>
         </ul>
@@ -2683,7 +2745,7 @@ function renderRulesModal(): string {
           <summary>胜负与判和细则</summary>
           <ul>
             <li><strong>应将与将死</strong>：明将现身后不可送将、被将须应将；绝杀将死或困毙立即判负。</li>
-            <li><strong>暗将盲狙与误杀</strong>：吃掉任意暗子（含己方半场暗子）若为对方暗将直接获胜；误吃己方暗帅/暗将直接判负。</li>
+            <li><strong>暗将盲狙与误杀</strong>：吃掉敌方暗将直接获胜；全盘混洗模式下若误吃己方暗帅/暗将直接判负（阵营分洗模式无己方卧底且不可吃己方暗子）。</li>
             <li><strong>飞将照面</strong>：双将现身后同行或同列无阻隔即构成照将，不可主动走成该局面。</li>
             <li><strong>重复与自然限着</strong>：同局面三次出现时，长将判负（双方长将判和），长捉与普通重复判和；连续 60 回合无吃翻判和。</li>
           </ul>
@@ -2947,6 +3009,13 @@ function renderOnlineModal(): string {
                 <button type="button" class="seg-btn ${o.hostSideChoice === 'black' ? 'active side-black' : ''}" data-action="online-host-side-black" ${canEditSide ? '' : 'disabled'}>执黑后手</button>
               </div>
             </div>
+            <div class="online-side-row">
+              <span class="online-field-label">对局玩法</span>
+              <div class="seg-group" role="group" aria-label="选择对局玩法">
+                <button type="button" class="seg-btn ${o.hostVariantChoice === 'mixed' ? 'active' : ''}" data-action="online-host-variant-mixed" ${canEditSide ? '' : 'disabled'}>全盘混洗</button>
+                <button type="button" class="seg-btn ${o.hostVariantChoice === 'faction' ? 'active' : ''}" data-action="online-host-variant-faction" ${canEditSide ? '' : 'disabled'}>阵营分洗</button>
+              </div>
+            </div>
           `
         }
           ${hasActiveRoom
@@ -3021,6 +3090,13 @@ function renderOnlineModal(): string {
             <div class="seg-group" role="group" aria-label="选择房主执棋方">
               <button type="button" class="seg-btn ${o.hostSideChoice === 'red' ? 'active side-red' : ''}" data-action="online-host-side-red" ${canEditSide ? '' : 'disabled'}>执红先手</button>
               <button type="button" class="seg-btn ${o.hostSideChoice === 'black' ? 'active side-black' : ''}" data-action="online-host-side-black" ${canEditSide ? '' : 'disabled'}>执黑后手</button>
+            </div>
+          </div>
+          <div class="online-side-row">
+            <span class="online-field-label">对局玩法</span>
+            <div class="seg-group" role="group" aria-label="选择对局玩法">
+              <button type="button" class="seg-btn ${o.hostVariantChoice === 'mixed' ? 'active' : ''}" data-action="online-host-variant-mixed" ${canEditSide ? '' : 'disabled'}>全盘混洗</button>
+              <button type="button" class="seg-btn ${o.hostVariantChoice === 'faction' ? 'active' : ''}" data-action="online-host-variant-faction" ${canEditSide ? '' : 'disabled'}>阵营分洗</button>
             </div>
           </div>
         `
@@ -3165,12 +3241,13 @@ function renderOnlineModal(): string {
 }
 
 function renderHomeView(): string {
+  const resumeVariantText = variantName(getGameVariant(store.state));
   const resumeMeta =
     store.mode === 'pve'
-      ? `人机对战 · 执${store.humanSide === 'red' ? '红' : '黑'} · 第 ${store.state.moveCount} 步`
+      ? `${resumeVariantText} · 人机对战 · 执${store.humanSide === 'red' ? '红' : '黑'} · 第 ${store.state.moveCount} 步`
       : store.mode === 'online'
-        ? `好友联机 · 执${store.humanSide === 'red' ? '红' : '黑'} · 第 ${store.state.moveCount} 步`
-        : `双人同屏 · 第 ${store.state.moveCount} 步`;
+        ? `${resumeVariantText} · 好友联机 · 执${store.humanSide === 'red' ? '红' : '黑'} · 第 ${store.state.moveCount} 步`
+        : `${resumeVariantText} · 双人同屏 · 第 ${store.state.moveCount} 步`;
   const resumeHtml = hasResumableGame()
     ? `
       <div class="resume-card" role="button" tabindex="0" data-action="resume-game">
@@ -3182,6 +3259,10 @@ function renderHomeView(): string {
       </div>
     `
     : '';
+  const variantDesc =
+    store.variant === 'faction'
+      ? '己方半场只翻己子、不可吃己方暗子、动态九宫'
+      : '己方半场可能翻出对方子、可吃己方暗子、动态九宫';
 
   return `
     <div class="home-shell">
@@ -3195,6 +3276,17 @@ function renderHomeView(): string {
       </header>
 
       ${resumeHtml}
+
+      <section class="variant-picker-card" aria-label="选择游戏玩法">
+        <div class="variant-picker-row">
+          <span class="variant-picker-label">玩法规则</span>
+          <div class="seg-group variant-seg-group" role="group" aria-label="选择游戏玩法">
+            <button type="button" class="seg-btn ${store.variant === 'mixed' ? 'active' : ''}" data-action="variant-mixed">全盘混洗</button>
+            <button type="button" class="seg-btn ${store.variant === 'faction' ? 'active' : ''}" data-action="variant-faction">阵营分洗</button>
+          </div>
+        </div>
+        <p class="variant-picker-desc">${variantDesc}</p>
+      </section>
 
       <section class="mode-grid" aria-label="选择对战模式">
         <div class="mode-card mode-pve" role="button" tabindex="0" data-action="enter-pve">
@@ -3520,10 +3612,16 @@ function renderGameView(state: GameState): string {
             title="返回首页"
           >${renderBackIconSvg()}</button>
 
-          <span
-            class="turn-badge ${turnClass} ${isCheck ? 'in-check' : ''} ${isOver ? 'clickable' : ''}"
-            ${isOver ? 'data-action="open-victory" role="button" tabindex="0" title="查看结算"' : ''}
-          >${turnText}</span>
+          <div class="topbar-center">
+            <span
+              class="turn-badge ${turnClass} ${isCheck ? 'in-check' : ''} ${isOver ? 'clickable' : ''}"
+              ${isOver ? 'data-action="open-victory" role="button" tabindex="0" title="查看结算"' : ''}
+            >${turnText}</span>
+            ${getGameVariant(state) === 'faction'
+      ? '<span class="variant-pill" title="阵营分洗：己方半场只翻己子，不可吃己方暗子，动态九宫不变">阵营分洗</span>'
+      : ''
+    }
+          </div>
 
           <div class="topbar-right">
             <div class="menu-anchor">
@@ -3664,6 +3762,13 @@ document.addEventListener('click', (ev) => {
       store.showMenu = false;
       store.showVictoryModal = false;
       store.online.modalIntent = 'new';
+      if (
+        store.online.status === 'idle' ||
+        store.online.status === 'disconnected' ||
+        store.online.status === 'failed'
+      ) {
+        store.online.hostVariantChoice = store.variant;
+      }
       store.showOnlineModal = true;
       render();
       break;
@@ -3744,6 +3849,16 @@ document.addEventListener('click', (ev) => {
       sound.playSelect();
       render();
       break;
+    case 'online-host-variant-mixed':
+      store.online.hostVariantChoice = 'mixed';
+      sound.playSelect();
+      render();
+      break;
+    case 'online-host-variant-faction':
+      store.online.hostVariantChoice = 'faction';
+      sound.playSelect();
+      render();
+      break;
     case 'online-create-room':
       handleCreateHostRoom();
       break;
@@ -3762,7 +3877,9 @@ document.addEventListener('click', (ev) => {
       if (store.online.roomCode) {
         const url = buildInviteUrl(store.online.roomCode);
         if (url) {
-          const inviteText = `来下「动态九宫揭棋」！房间号：${store.online.roomCode}\n点击直接加入：${url}`;
+          const inviteVariantLabel =
+            store.online.hostVariantChoice === 'faction' ? ' · 阵营分洗' : '';
+          const inviteText = `来下「动态九宫揭棋${inviteVariantLabel}」！房间号：${store.online.roomCode}\n点击直接加入：${url}`;
           void copyTextToClipboard(inviteText).then((ok) => {
             sound.playSelect();
             showToast(ok ? '邀请链接已复制，快发给好友吧' : '自动复制失败，请手动复制房间号');
@@ -3849,6 +3966,44 @@ document.addEventListener('click', (ev) => {
         clearVictoryModalTimer();
         store.showMenu = false;
         store.showVictoryModal = true;
+        render();
+      }
+      break;
+    case 'variant-mixed':
+      if (store.variant !== 'mixed') {
+        store.variant = 'mixed';
+        saveGameVariant('mixed');
+        sound.playSelect();
+        render();
+      }
+      break;
+    case 'variant-faction':
+      if (store.variant !== 'faction') {
+        store.variant = 'faction';
+        saveGameVariant('faction');
+        sound.playSelect();
+        render();
+      }
+      break;
+    case 'menu-variant-mixed':
+      store.showMenu = false;
+      if (store.variant !== 'mixed' || getGameVariant(store.state) !== 'mixed') {
+        store.variant = 'mixed';
+        saveGameVariant('mixed');
+        sound.playSelect();
+        resetGame();
+      } else {
+        render();
+      }
+      break;
+    case 'menu-variant-faction':
+      store.showMenu = false;
+      if (store.variant !== 'faction' || getGameVariant(store.state) !== 'faction') {
+        store.variant = 'faction';
+        saveGameVariant('faction');
+        sound.playSelect();
+        resetGame();
+      } else {
         render();
       }
       break;

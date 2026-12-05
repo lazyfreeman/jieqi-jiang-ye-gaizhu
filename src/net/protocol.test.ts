@@ -176,4 +176,55 @@ describe('P2P protocol & undo target calculation', () => {
     // 若本地栈不足则拒绝
     expect(computeUndoTargetPly(s2, 'red', 1)).toBeNull();
   });
+
+  it('serializes, validates, and replays faction variant matches accurately', () => {
+    const startMsg: P2PMessage = {
+      type: 'game_start',
+      matchId: 3,
+      seed: 20261205,
+      hostSide: 'red',
+      startedAt: '2026-12-05T10:00:00.000Z',
+      variant: 'faction',
+    };
+    expect(parseP2PMessage(serializeP2PMessage(startMsg))).toEqual(startMsg);
+
+    const resumeMsg: P2PMessage = {
+      type: 'game_resume',
+      matchId: 4,
+      seed: 20261205,
+      hostSide: 'black',
+      startedAt: '2026-12-05T10:00:00.000Z',
+      variant: 'faction',
+      moves: [{ from: { row: 6, col: 0 }, to: { row: 5, col: 0 } }],
+      posKey: 'k-faction',
+    };
+    expect(parseP2PMessage(serializeP2PMessage(resumeMsg))).toEqual(resumeMsg);
+
+    // 非法 variant 值应被拒绝
+    expect(
+      parseP2PMessage(
+        JSON.stringify({
+          type: 'game_start',
+          matchId: 1,
+          seed: 10,
+          hostSide: 'red',
+          startedAt: 'x',
+          variant: 'unknown_mode',
+        })
+      )
+    ).toBeNull();
+
+    // 使用 faction 变体重放对局，与直接 createInitialStateFromSeed(..., 'faction') 完全一致
+    const seed = 20261205;
+    const s0 = createInitialStateFromSeed(seed, 'faction');
+    const m1 = getAllLegalMoves(s0, 'red')[0];
+    const s1 = applyMove(s0, m1.from, m1.to);
+    const replayed = replayMovesFromSeed(seed, [{ from: m1.from, to: m1.to }], 'faction');
+    expect(replayed).not.toBeNull();
+    expect(replayed!.state.variant).toBe('faction');
+    expect(positionKey(replayed!.state)).toBe(positionKey(s1));
+    expect(positionKey(replayed!.state)).not.toBe(
+      positionKey(createInitialStateFromSeed(seed, 'mixed'))
+    );
+  });
 });

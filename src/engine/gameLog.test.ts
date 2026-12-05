@@ -126,4 +126,32 @@ describe('gameLog', () => {
       buildGameLogFilename({ ...base, moveCount: 60, draw: true }, fixedDate)
     ).toBe('jieqi-log-20261130-090508-m60-draw.txt');
   });
+
+  it('records and replays faction variant accurately in game logs', () => {
+    const initial = createInitialState(makeSeededRng(20261205), 'faction');
+    let state: GameState = initial;
+    for (let i = 0; i < 6; i++) {
+      if (state.winner || state.draw) break;
+      const legal = getAllLegalMoves(state, state.turn);
+      const chosen = legal[i % legal.length];
+      state = applyMove(state, chosen.from, chosen.to);
+    }
+
+    const logText = buildGameLogText(initial, state, {
+      mode: 'pvp',
+      variant: 'faction',
+      difficulty: 'medium',
+      humanSide: 'red',
+      startedAt: '2026-12-05T10:00:00.000Z',
+      exportedAt: '2026-12-05T10:05:00.000Z',
+    });
+
+    expect(logText).toContain('玩法变体: 阵营分洗');
+    const payload = parseReplayPayloadFromLog(logText);
+    expect(payload.meta.variant).toBe('faction');
+
+    const replayed = replayFromPayload(payload);
+    expect(replayed.variant).toBe('faction');
+    expect(positionKey(replayed)).toBe(positionKey(state));
+  });
 });

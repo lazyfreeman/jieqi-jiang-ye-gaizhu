@@ -6,16 +6,24 @@ import {
   getApparentSide,
   getLegalMovesForPiece,
 } from '../engine/rules';
-import type { Coord, GameState, Side } from '../engine/types';
+import type { Coord, GameState, GameVariant, Side } from '../engine/types';
 
 export type P2PMessage =
-  | { type: 'game_start'; matchId: number; seed: number; hostSide: Side; startedAt: string }
+  | {
+      type: 'game_start';
+      matchId: number;
+      seed: number;
+      hostSide: Side;
+      startedAt: string;
+      variant?: GameVariant;
+    }
   | {
       type: 'game_resume';
       matchId: number;
       seed: number;
       hostSide: Side;
       startedAt: string;
+      variant?: GameVariant;
       moves: Array<{ from: Coord; to: Coord }>;
       posKey: string;
     }
@@ -31,6 +39,10 @@ export type P2PMessage =
 
 function isSide(val: unknown): val is Side {
   return val === 'red' || val === 'black';
+}
+
+function isGameVariant(val: unknown): val is GameVariant {
+  return val === 'mixed' || val === 'faction';
 }
 
 function isNonNegativeInt(val: unknown): val is number {
@@ -78,7 +90,8 @@ export function parseP2PMessage(raw: string): P2PMessage | null {
         obj.seed <= 0xffffffff &&
         isSide(obj.hostSide) &&
         typeof obj.startedAt === 'string' &&
-        obj.startedAt.length > 0
+        obj.startedAt.length > 0 &&
+        (obj.variant === undefined || isGameVariant(obj.variant))
       ) {
         return {
           type: 'game_start',
@@ -86,6 +99,7 @@ export function parseP2PMessage(raw: string): P2PMessage | null {
           seed: obj.seed,
           hostSide: obj.hostSide,
           startedAt: obj.startedAt,
+          ...(obj.variant !== undefined ? { variant: obj.variant } : {}),
         };
       }
       return null;
@@ -98,6 +112,7 @@ export function parseP2PMessage(raw: string): P2PMessage | null {
         !isSide(obj.hostSide) ||
         typeof obj.startedAt !== 'string' ||
         obj.startedAt.length === 0 ||
+        (obj.variant !== undefined && !isGameVariant(obj.variant)) ||
         !Array.isArray(obj.moves) ||
         typeof obj.posKey !== 'string' ||
         obj.posKey.length === 0
@@ -120,6 +135,7 @@ export function parseP2PMessage(raw: string): P2PMessage | null {
         seed: obj.seed,
         hostSide: obj.hostSide,
         startedAt: obj.startedAt,
+        ...(obj.variant !== undefined ? { variant: obj.variant } : {}),
         moves,
         posKey: obj.posKey,
       };
@@ -239,9 +255,10 @@ export function computeUndoTargetPly(
  */
 export function replayMovesFromSeed(
   seed: number,
-  moves: Array<{ from: Coord; to: Coord }>
+  moves: Array<{ from: Coord; to: Coord }>,
+  variant: GameVariant = 'mixed'
 ): { initialState: GameState; state: GameState; undoStack: GameState[] } | null {
-  const initialState = createInitialStateFromSeed(seed);
+  const initialState = createInitialStateFromSeed(seed, variant);
   let state = initialState;
   const undoStack: GameState[] = [];
 

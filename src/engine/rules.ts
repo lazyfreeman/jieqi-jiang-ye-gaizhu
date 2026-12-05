@@ -2,6 +2,7 @@ import type {
   Coord,
   GameEvent,
   GameState,
+  GameVariant,
   MoveRecord,
   Palace,
   Piece,
@@ -129,13 +130,32 @@ export function isInBounds(row: number, col: number): boolean {
   return row >= 0 && row < BOARD_ROWS && col >= 0 && col < BOARD_COLS;
 }
 
+export function getGameVariant(state: Pick<GameState, 'variant'>): GameVariant {
+  return state.variant ?? 'mixed';
+}
+
+export function variantName(variant: GameVariant): string {
+  return variant === 'faction' ? '阵营分洗' : '全盘混洗';
+}
+
 /** 未翻开暗子按初始半场归属操控，翻开后按真实阵营归属 */
 export function getApparentSide(piece: Piece): Side {
   return piece.revealed ? piece.owner : piece.slotSide;
 }
 
-/** 目标棋子是否可被 attackerSide 吃掉：敌方明子，或任意未翻开的暗子（含己方半场暗子） */
-export function canCapturePiece(target: Piece, attackerSide: Side): boolean {
+/**
+ * 目标棋子是否可被 attackerSide 吃掉：
+ * - 全盘混洗（mixed）：敌方明子，或任意未翻开的暗子（含己方半场暗子）
+ * - 阵营分洗（faction）：仅敌方明子或敌方半场暗子（不可吃己方暗子）
+ */
+export function canCapturePiece(
+  target: Piece,
+  attackerSide: Side,
+  variant: GameVariant = 'mixed'
+): boolean {
+  if (variant === 'faction') {
+    return getApparentSide(target) !== attackerSide;
+  }
   return !target.revealed || target.owner !== attackerSide;
 }
 
@@ -193,44 +213,83 @@ export function positionKey(state: GameState): string {
       cells.push(p ? pieceCellKey(p, r, c) : '.');
     }
   }
-  return `${state.turn}|${cells.join(';')}|${palaceKeyPart(state.palaces.red)}|${palaceKeyPart(state.palaces.black)}`;
+  const variant = getGameVariant(state);
+  const variantSuffix = variant === 'mixed' ? '' : `|v:${variant}`;
+  return `${state.turn}|${cells.join(';')}|${palaceKeyPart(state.palaces.red)}|${palaceKeyPart(state.palaces.black)}${variantSuffix}`;
 }
 
-export function createInitialState(rng: () => number = Math.random): GameState {
-  const pool: Array<{ owner: Side; type: PieceType }> = INITIAL_SLOTS.map((slot) => ({
-    owner: slot.slotSide,
-    type: slot.slotType,
-  }));
-
-  // Fisher-Yates 全盘 32 子混洗（包含红帅与黑将）
-  for (let i = pool.length - 1; i > 0; i--) {
+function shuffleInPlace<T>(items: T[], rng: () => number): void {
+  for (let i = items.length - 1; i > 0; i--) {
     const j = Math.floor(rng() * (i + 1));
-    const tmp = pool[i];
-    pool[i] = pool[j];
-    pool[j] = tmp;
+    const tmp = items[i];
+    items[i] = items[j];
+    items[j] = tmp;
   }
+}
 
+export function createInitialState(
+  rng: () => number = Math.random,
+  variant: GameVariant = 'mixed'
+): GameState {
   const board: (Piece | null)[][] = Array.from({ length: BOARD_ROWS }, () =>
     Array<Piece | null>(BOARD_COLS).fill(null)
   );
 
-  INITIAL_SLOTS.forEach((slot, idx) => {
-    const identity = pool[idx];
-    board[slot.row][slot.col] = {
-      id: idx + 1,
-      owner: identity.owner,
-      type: identity.type,
-      slotSide: slot.slotSide,
-      slotType: slot.slotType,
-      revealed: false,
-      row: slot.row,
-      col: slot.col,
-    };
-  });
+  if (variant === 'faction') {
+    // 阵营分洗：红黑双方各自将己方 16 枚棋子（含红帅/黑将）在己方半场随机洗混
+    const redPool: Array<{ owner: Side; type: PieceType }> = INITIAL_SLOTS.filter(
+      (slot) => slot.slotSide === 'red'
+    ).map((slot) => ({ owner: slot.slotSide, type: slot.slotType }));
+    const blackPool: Array<{ owner: Side; type: PieceType }> = INITIAL_SLOTS.filter(
+      (slot) => slot.slotSide === 'black'
+    ).map((slot) => ({ owner: slot.slotSide, type: slot.slotType }));
+
+    shuffleInPlace(blackPool, rng);
+    shuffleInPlace(redPool, rng);
+
+    let redIdx = 0;
+    let blackIdx = 0;
+    INITIAL_SLOTS.forEach((slot, idx) => {
+      const identity = slot.slotSide === 'red' ? redPool[redIdx++] : blackPool[blackIdx++];
+      board[slot.row][slot.col] = {
+        id: idx + 1,
+        owner: identity.owner,
+        type: identity.type,
+        slotSide: slot.slotSide,
+        slotType: slot.slotType,
+        revealed: false,
+        row: slot.row,
+        col: slot.col,
+      };
+    });
+  } else {
+    const pool: Array<{ owner: Side; type: PieceType }> = INITIAL_SLOTS.map((slot) => ({
+      owner: slot.slotSide,
+      type: slot.slotType,
+    }));
+
+    // Fisher-Yates 全盘 32 子混洗（包含红帅与黑将）
+    shuffleInPlace(pool, rng);
+
+    INITIAL_SLOTS.forEach((slot, idx) => {
+      const identity = pool[idx];
+      board[slot.row][slot.col] = {
+        id: idx + 1,
+        owner: identity.owner,
+        type: identity.type,
+        slotSide: slot.slotSide,
+        slotType: slot.slotType,
+        revealed: false,
+        row: slot.row,
+        col: slot.col,
+      };
+    });
+  }
 
   const state: GameState = {
     board,
     turn: 'red',
+    variant,
     palaces: { red: null, black: null },
     winner: null,
     winReason: null,
@@ -254,6 +313,7 @@ export function cloneState(state: GameState): GameState {
   return {
     board,
     turn: state.turn,
+    variant: getGameVariant(state),
     palaces: {
       red: state.palaces.red
         ? { ...state.palaces.red, origin: { ...state.palaces.red.origin } }
@@ -297,6 +357,7 @@ export function findRevealedKing(board: (Piece | null)[][], side: Side): Piece |
  */
 export function getPseudoLegalMovesForPiece(state: GameState, piece: Piece): Coord[] {
   const board = state.board;
+  const variant = getGameVariant(state);
   const side = getApparentSide(piece);
   const moveType = piece.revealed ? piece.type : piece.slotType;
   const { row, col } = piece;
@@ -305,7 +366,7 @@ export function getPseudoLegalMovesForPiece(state: GameState, piece: Piece): Coo
   const canLand = (r: number, c: number): boolean => {
     if (!isInBounds(r, c)) return false;
     const target = board[r][c];
-    return !target || canCapturePiece(target, side);
+    return !target || canCapturePiece(target, side, variant);
   };
 
   switch (moveType) {
@@ -439,7 +500,7 @@ export function getPseudoLegalMovesForPiece(state: GameState, piece: Piece): Coo
           if (!target) {
             moves.push({ row: nr, col: nc });
           } else {
-            if (canCapturePiece(target, side)) {
+            if (canCapturePiece(target, side, variant)) {
               moves.push({ row: nr, col: nc });
             }
             break;
@@ -472,7 +533,7 @@ export function getPseudoLegalMovesForPiece(state: GameState, piece: Piece): Coo
             }
           } else {
             if (target) {
-              if (canCapturePiece(target, side)) {
+              if (canCapturePiece(target, side, variant)) {
                 moves.push({ row: nr, col: nc });
               }
               break;
@@ -513,8 +574,9 @@ export function isSquareAttackedBySide(
   attackerSide: Side
 ): boolean {
   const board = state.board;
+  const variant = getGameVariant(state);
   const targetPiece = board[targetRow][targetCol];
-  if (targetPiece && !canCapturePiece(targetPiece, attackerSide)) {
+  if (targetPiece && !canCapturePiece(targetPiece, attackerSide, variant)) {
     return false;
   }
 
@@ -983,7 +1045,9 @@ export function getRuleWarning(state: GameState): RuleWarning | null {
   const triggerMoves: RepetitionTriggerMove[] = [];
   if (hasRepeatedKey) {
     const nextTurn = oppositeSide(state.turn);
-    const palaceSuffix = `${palaceKeyPart(state.palaces.red)}|${palaceKeyPart(state.palaces.black)}`;
+    const variant = getGameVariant(state);
+    const variantSuffix = variant === 'mixed' ? '' : `|v:${variant}`;
+    const palaceSuffix = `${palaceKeyPart(state.palaces.red)}|${palaceKeyPart(state.palaces.black)}${variantSuffix}`;
     const baseCells: string[] = new Array(BOARD_ROWS * BOARD_COLS);
     for (let r = 0; r < BOARD_ROWS; r++) {
       for (let c = 0; c < BOARD_COLS; c++) {
@@ -1517,8 +1581,11 @@ export function generateMatchSeed(): number {
   return Math.floor(Math.random() * 0xffffffff) >>> 0;
 }
 
-export function createInitialStateFromSeed(seed: number): GameState {
-  return createInitialState(createSeededRng(seed));
+export function createInitialStateFromSeed(
+  seed: number,
+  variant: GameVariant = 'mixed'
+): GameState {
+  return createInitialState(createSeededRng(seed), variant);
 }
 
 export function createResignState(state: GameState, resigningSide: Side): GameState {

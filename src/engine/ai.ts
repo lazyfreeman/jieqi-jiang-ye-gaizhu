@@ -16,6 +16,7 @@ import {
 import {
   BOARD_COLS,
   BOARD_ROWS,
+  getGameVariant,
   getRemainingHiddenPool,
   REPETITION_LIMIT,
 } from './rules';
@@ -192,6 +193,8 @@ const ZOBRIST_PIECE_LO = new Uint32Array(29 * BOARD_SIZE);
 const ZOBRIST_PIECE_HI = new Uint32Array(29 * BOARD_SIZE);
 let ZOBRIST_SIDE_LO = 0;
 let ZOBRIST_SIDE_HI = 0;
+let ZOBRIST_FACTION_LO = 0;
+let ZOBRIST_FACTION_HI = 0;
 
 (function initZobrist() {
   let s = 0x9e3779b9;
@@ -207,6 +210,8 @@ let ZOBRIST_SIDE_HI = 0;
   }
   ZOBRIST_SIDE_LO = nextU32();
   ZOBRIST_SIDE_HI = nextU32();
+  ZOBRIST_FACTION_LO = nextU32();
+  ZOBRIST_FACTION_HI = nextU32();
 })();
 
 // ============================================================================
@@ -309,9 +314,12 @@ function darkCode(slotSide: number, slotPt: number): number {
   return slotSide === SIDE_RED ? slotPt + 14 : slotPt + 21;
 }
 
-function canCaptureCode(target: number, attackerSide: number): boolean {
+function canCaptureCode(target: number, attackerSide: number, isFaction: boolean): boolean {
   if (target === EMPTY) return true;
-  if (target >= 15) return true; // 任意未翻开暗子皆可吃（含己方半场暗子）
+  if (target >= 15) {
+    // 全盘混洗：任意暗子皆可吃；阵营分洗：只能吃敌方半场暗子
+    return isFaction ? apparentSideOf(target) !== attackerSide : true;
+  }
   return (target <= 7 ? SIDE_RED : SIDE_BLACK) !== attackerSide;
 }
 
@@ -390,6 +398,8 @@ interface SearchUndo {
   prevHashLo: number;
   prevHashHi: number;
   prevHiddenTotal: number;
+  prevHiddenRed: number;
+  prevHiddenBlack: number;
   prevQuietLen: number;
   prevAccPly: number;
 }
@@ -407,15 +417,17 @@ interface PoolSummary {
 interface SearchContext {
   board: Int8Array;
   turn: number; // 0=red, 1=black
+  isFaction: boolean;
   redKingSq: number; // -1 if hidden
   blackKingSq: number; // -1 if hidden
   palaces: [PalaceBounds, PalaceBounds];
   hashLo: number;
   hashHi: number;
 
-  /** 根节点公开暗子池（搜索期间只读比例，随 hiddenTotal 递减） */
+  /** 根节点公开暗子池（搜索期间只读比例，随 hiddenTotal / hiddenBySide 递减） */
   rootPool: PoolSummary;
   hiddenTotal: number;
+  hiddenBySide: [number, number];
 
   // 重复局面跟踪（仅跟踪最近一次无吃无翻序列的哈希与将军记录）
   quietHashLo: Uint32Array;
@@ -474,12 +486,15 @@ function palaceToBounds(palace: Palace | null): PalaceBounds {
 }
 
 function buildSearchContext(state: GameState): SearchContext {
+  const isFaction = getGameVariant(state) === 'faction';
   const board = new Int8Array(BOARD_SIZE);
   let redKingSq = -1;
   let blackKingSq = -1;
-  let hashLo = 0;
-  let hashHi = 0;
+  let hashLo = isFaction ? ZOBRIST_FACTION_LO : 0;
+  let hashHi = isFaction ? ZOBRIST_FACTION_HI : 0;
   let hiddenCountOnBoard = 0;
+  let hiddenRedOnBoard = 0;
+  let hiddenBlackOnBoard = 0;
 
   for (let r = 0; r < BOARD_ROWS; r++) {
     for (let c = 0; c < BOARD_COLS; c++) {
@@ -501,6 +516,8 @@ function buildSearchContext(state: GameState): SearchContext {
         const pt = PIECE_TYPE_TO_CODE[p.slotType];
         code = darkCode(s, pt);
         hiddenCountOnBoard++;
+        if (s === SIDE_RED) hiddenRedOnBoard++;
+        else hiddenBlackOnBoard++;
       }
       board[sq] = code;
       const zIdx = code * BOARD_SIZE + sq;
@@ -515,7 +532,8 @@ function buildSearchContext(state: GameState): SearchContext {
     hashHi = (hashHi ^ ZOBRIST_SIDE_HI) >>> 0;
   }
 
-  const nnueNet = getActiveNnue();
+  // 现有 NNUE 权重仅针对全盘混洗模式训练，阵营分洗模式使用专属无偏手工估值
+  const nnueNet = isFaction ? null : getActiveNnue();
   const pieceVal = nnueNet?.pieceValues ?? PIECE_VAL;
   const hiddenKingPoolVal = nnueNet?.pieceValues ? pieceVal[PT_KING] : 360;
 
@@ -626,6 +644,8 @@ function buildSearchContext(state: GameState): SearchContext {
     prevHashLo: 0,
     prevHashHi: 0,
     prevHiddenTotal: 0,
+    prevHiddenRed: 0,
+    prevHiddenBlack: 0,
     prevQuietLen: 1,
     prevAccPly: 0,
   }));
@@ -636,6 +656,7 @@ function buildSearchContext(state: GameState): SearchContext {
   const ctx: SearchContext = {
     board,
     turn,
+    isFaction,
     redKingSq,
     blackKingSq,
     palaces: [palaceToBounds(state.palaces.red), palaceToBounds(state.palaces.black)],
@@ -643,6 +664,7 @@ function buildSearchContext(state: GameState): SearchContext {
     hashHi,
     rootPool,
     hiddenTotal: hiddenCountOnBoard,
+    hiddenBySide: [hiddenRedOnBoard, hiddenBlackOnBoard],
     quietHashLo,
     quietHashHi,
     quietMover,
@@ -1014,7 +1036,7 @@ function isSquareAttacked(
 ): boolean {
   const board = ctx.board;
   const target = board[targetSq];
-  if (target !== EMPTY && !canCaptureCode(target, attackerSide)) {
+  if (target !== EMPTY && !canCaptureCode(target, attackerSide, ctx.isFaction)) {
     return false;
   }
 
@@ -1180,7 +1202,7 @@ function generateLegalMoves(
   const tryPush = (fromSq: number, toSq: number): void => {
     const target = board[toSq];
     if (capturesOnly && target === EMPTY) return;
-    if (target !== EMPTY && !canCaptureCode(target, side)) return;
+    if (target !== EMPTY && !canCaptureCode(target, side, ctx.isFaction)) return;
     if (!leavesOwnKingInCheck(ctx, side, fromSq, toSq)) {
       buf[offset + count++] = encodeMove(fromSq, toSq);
     }
@@ -1294,7 +1316,7 @@ function generateLegalMoves(
             if (t === EMPTY) {
               if (!capturesOnly) tryPush(sq, nsq);
             } else {
-              if (canCaptureCode(t, side)) tryPush(sq, nsq);
+              if (canCaptureCode(t, side, ctx.isFaction)) tryPush(sq, nsq);
               break;
             }
             nr += dr;
@@ -1321,7 +1343,7 @@ function generateLegalMoves(
                 jumped = true;
               }
             } else if (t !== EMPTY) {
-              if (canCaptureCode(t, side)) tryPush(sq, nsq);
+              if (canCaptureCode(t, side, ctx.isFaction)) tryPush(sq, nsq);
               break;
             }
             nr += dr;
@@ -1457,16 +1479,72 @@ function evaluateDarkMoveRisk(
   capturedCode: number
 ): MoveRiskResult {
   const pool = ctx.rootPool;
-  const denom = Math.max(1, ctx.hiddenTotal + (isDark(movedCode) ? 1 : 0) + (isDark(capturedCode) ? 1 : 0));
   if (pool.total <= 0) {
     return { pWin: 0, pLose: 0, expectedDelta: 0 };
   }
 
-  // 按当前搜索节点剩余暗子数占根节点暗子数的比例估算各类暗子概率
-  const scale = pool.total > 0 ? 1 / pool.total : 0;
   const enemy = 1 - mover;
   const ownOffset = mover * 7;
   const enemyOffset = enemy * 7;
+
+  if (ctx.isFaction) {
+    let pWin = 0;
+    let pLose = 0;
+    let expectedDelta = 0;
+
+    // 1) 阵营分洗模式吃暗子：必定是敌方暗子，绝无误杀己将风险；子力损失已在静态估值中经 hiddenBySide 无偏体现
+    if (isDark(capturedCode)) {
+      const enemyHiddenBefore = Math.max(1, ctx.hiddenBySide[enemy] + 1);
+      const enemyRootCnt = enemy === SIDE_RED ? pool.redCount : pool.blackCount;
+      if (enemyRootCnt > 0) {
+        const pEnemyKing = Math.min(1, pool.counts[enemyOffset] / enemyHiddenBefore);
+        pWin += pEnemyKing;
+      }
+    }
+
+    // 2) 阵营分洗模式翻暗子：必定翻出己方棋子，绝无卧底反水；仍需防范翻出己将落入敌方火力或与敌将照面
+    if (isDark(movedCode)) {
+      const ownHiddenBefore = Math.max(1, ctx.hiddenBySide[mover] + 1);
+      const ownRootCnt = mover === SIDE_RED ? pool.redCount : pool.blackCount;
+      if (ownRootCnt > 0) {
+        const board = ctx.board;
+        const enemyKingSq = enemy === SIDE_RED ? ctx.redKingSq : ctx.blackKingSq;
+        const toAttackedByEnemy = isSquareAttacked(ctx, toSq, enemy);
+        const toDefendedByOwn = isSquareAttacked(ctx, toSq, mover);
+
+        const pOwnKing = Math.min(1, pool.counts[ownOffset] / ownHiddenBefore);
+        if (pOwnKing > 0) {
+          let ownKingInstantLose = toAttackedByEnemy;
+          if (!ownKingInstantLose && enemyKingSq >= 0) {
+            ownKingInstantLose = wouldFlippedEnemyPieceAttackKing(board, toSq, PT_KING, enemy, enemyKingSq);
+          }
+          if (ownKingInstantLose) {
+            pLose += pOwnKing * (1 - pWin - pLose);
+          } else {
+            const tr = (toSq / 9) | 0;
+            const ownHomeDist = mover === SIDE_RED ? 9 - tr : tr;
+            expectedDelta += pOwnKing * (40 - ownHomeDist * 18);
+          }
+        }
+
+        const ownExpVal = (mover === SIDE_RED ? pool.redValueSum : pool.blackValueSum) / ownRootCnt;
+        const allyRiskDiscount = toAttackedByEnemy ? (toDefendedByOwn ? 0.72 : 0.45) : 1.0;
+        const placeholderValue = ctx.pieceVal[PT_SOLDIER] + 10;
+        expectedDelta += ownExpVal * allyRiskDiscount - placeholderValue + 16;
+      }
+    }
+
+    return {
+      pWin: Math.min(1, Math.max(0, pWin)),
+      pLose: Math.min(1, Math.max(0, pLose)),
+      expectedDelta: Math.round(expectedDelta),
+    };
+  }
+
+  const denom = Math.max(1, ctx.hiddenTotal + (isDark(movedCode) ? 1 : 0) + (isDark(capturedCode) ? 1 : 0));
+
+  // 按当前搜索节点剩余暗子数占根节点暗子数的比例估算各类暗子概率
+  const scale = pool.total > 0 ? 1 / pool.total : 0;
 
   const pOwnKing = Math.min(1, pool.counts[ownOffset] * scale * (pool.total / denom));
   const pEnemyKing = Math.min(1, pool.counts[enemyOffset] * scale * (pool.total / denom));
@@ -1602,6 +1680,8 @@ function makeSearchMove(
   u.prevHashLo = ctx.hashLo;
   u.prevHashHi = ctx.hashHi;
   u.prevHiddenTotal = ctx.hiddenTotal;
+  u.prevHiddenRed = ctx.hiddenBySide[SIDE_RED];
+  u.prevHiddenBlack = ctx.hiddenBySide[SIDE_BLACK];
   u.prevQuietLen = ctx.quietLen;
   u.prevAccPly = ctx.nnueAccPly;
 
@@ -1621,7 +1701,11 @@ function makeSearchMove(
     hashHi = (hashHi ^ ZOBRIST_PIECE_HI[zIdx]) >>> 0;
     if (capturedCode === revealedCode(SIDE_RED, PT_KING)) ctx.redKingSq = -1;
     else if (capturedCode === revealedCode(SIDE_BLACK, PT_KING)) ctx.blackKingSq = -1;
-    if (isDark(capturedCode)) ctx.hiddenTotal = Math.max(0, ctx.hiddenTotal - 1);
+    if (isDark(capturedCode)) {
+      ctx.hiddenTotal = Math.max(0, ctx.hiddenTotal - 1);
+      const capSide = apparentSideOf(capturedCode);
+      ctx.hiddenBySide[capSide] = Math.max(0, ctx.hiddenBySide[capSide] - 1);
+    }
   }
 
   // 放置落点棋子（若移动的是暗子，落点以中立己方明兵占位，绝不读取暗子真实身份）
@@ -1629,6 +1713,8 @@ function makeSearchMove(
   if (isDark(movedCode)) {
     placedCode = revealedCode(mover, PT_SOLDIER);
     ctx.hiddenTotal = Math.max(0, ctx.hiddenTotal - 1);
+    const mvSide = apparentSideOf(movedCode);
+    ctx.hiddenBySide[mvSide] = Math.max(0, ctx.hiddenBySide[mvSide] - 1);
   } else if (movedCode === revealedCode(SIDE_RED, PT_KING)) {
     ctx.redKingSq = toSq;
   } else if (movedCode === revealedCode(SIDE_BLACK, PT_KING)) {
@@ -1753,6 +1839,8 @@ function unmakeSearchMove(ctx: SearchContext, ply: number): void {
   ctx.hashLo = u.prevHashLo;
   ctx.hashHi = u.prevHashHi;
   ctx.hiddenTotal = u.prevHiddenTotal;
+  ctx.hiddenBySide[SIDE_RED] = u.prevHiddenRed;
+  ctx.hiddenBySide[SIDE_BLACK] = u.prevHiddenBlack;
   ctx.quietLen = u.prevQuietLen;
   ctx.nnueAccPly = u.prevAccPly;
   ctx.turn = 1 - ctx.turn;
@@ -1809,8 +1897,12 @@ function evalDynamicKingSafety(
           else if (pt === PT_ELEPHANT) score -= 20;
         }
       } else {
-        // 九宫旁紧邻未翻暗子有卧底反水隐患
-        if (dist <= 2) score -= 10;
+        // 全盘混洗模式下紧邻暗子有卧底反水隐患；阵营分洗模式下仅敌方暗子具威胁
+        if (!ctx.isFaction) {
+          if (dist <= 2) score -= 10;
+        } else if (apparentSideOf(p) === enemy && dist <= 2) {
+          score -= 14;
+        }
       }
     }
   }
@@ -1837,7 +1929,7 @@ function evalDynamicKingSafety(
       ) {
         const nsq = nr * 9 + nc;
         const t = board[nsq];
-        if (t === EMPTY || canCaptureCode(t, side)) {
+        if (t === EMPTY || canCaptureCode(t, side, ctx.isFaction)) {
           safeSteps++;
         }
       }
@@ -2006,7 +2098,18 @@ function evaluateHandcrafted(ctx: SearchContext): number {
   }
 
   // 公开暗子池长期预期（池中己方高价值子力越多，后续局势越有利）
-  if (ctx.hiddenTotal > 0 && ctx.rootPool.total > 0) {
+  if (ctx.isFaction) {
+    if (ctx.hiddenBySide[SIDE_RED] > 0 && ctx.rootPool.redCount > 0) {
+      redScore += Math.round(
+        ctx.rootPool.redValueSum * (ctx.hiddenBySide[SIDE_RED] / ctx.rootPool.redCount)
+      );
+    }
+    if (ctx.hiddenBySide[SIDE_BLACK] > 0 && ctx.rootPool.blackCount > 0) {
+      blackScore += Math.round(
+        ctx.rootPool.blackValueSum * (ctx.hiddenBySide[SIDE_BLACK] / ctx.rootPool.blackCount)
+      );
+    }
+  } else if (ctx.hiddenTotal > 0 && ctx.rootPool.total > 0) {
     const ratio = ctx.hiddenTotal / ctx.rootPool.total;
     const poolDiff = (ctx.rootPool.redValueSum - ctx.rootPool.blackValueSum) * ratio;
     redScore += Math.round(poolDiff * 0.32);
@@ -2428,6 +2531,10 @@ function scoreMoves(
             s = -100000 + see;
           }
         }
+      } else if (ctx.isFaction) {
+        // 阵营分洗模式：吃掉的一定是敌方暗子，无误杀己将风险
+        const atkType = moveTypeOf(attacker);
+        s = enemyKingHidden ? 1205000 - MVV_VAL[atkType] : 680000 - MVV_VAL[atkType];
       } else {
         // 盲吃暗子排序：仅敌将未现身时最高优；仅己将未现身时排后面避免盲目送命
         const enemySlot = apparentSideOf(target) !== side;
@@ -2532,8 +2639,8 @@ function quiescence(
     if (!inCheckNow && isDark(target)) {
       const ownKingHidden = ctx.rootPool.counts[side * 7] > 0;
       const enemyKingHidden = ctx.rootPool.counts[(1 - side) * 7] > 0;
-      // 仅在“单向盲狙必利（己将已明、敌将仍暗）”时深入展开暗子吃子
-      if (!(enemyKingHidden && !ownKingHidden)) continue;
+      // 全盘混洗仅在单向盲狙必利时展开；阵营分洗吃暗子无误杀己将风险，敌将仍暗即可展开
+      if (ctx.isFaction ? !enemyKingHidden : !(enemyKingHidden && !ownKingHidden)) continue;
     }
 
     // Delta Pruning + SEE 亏子剪枝：若吃掉该子 + 220 仍远低于 alpha，或静态交换必亏，直接剪枝
@@ -2950,7 +3057,17 @@ function evaluateRootDarkFlipExpectimax(
   const mover = 1 - enemy;
   const pool = ctx.rootPool;
   const total = pool.total;
-  const scale = 1 / total;
+  const ownTotal = ctx.isFaction
+    ? mover === SIDE_RED
+      ? pool.redCount
+      : pool.blackCount
+    : total;
+  const enemyTotal = ctx.isFaction
+    ? enemy === SIDE_RED
+      ? pool.redCount
+      : pool.blackCount
+    : total;
+  const scale = ownTotal > 0 ? 1 / ownTotal : 0;
   const ownOff = mover * 7;
   const enemyOff = enemy * 7;
 
@@ -2960,27 +3077,33 @@ function evaluateRootDarkFlipExpectimax(
   const pval = ctx.pieceVal;
   const hkVal = ctx.hiddenKingPoolVal;
   if (isDark(capturedCode)) {
-    pCapWin = Math.min(1, pool.counts[enemyOff] * scale);
-    pCapLose = Math.min(1, pool.counts[ownOff] * scale);
-    const nonKingDenom = Math.max(1, total - pool.counts[ownOff] - pool.counts[enemyOff]);
-    const ownNonKingSum =
-      pool.counts[ownOff] > 0
-        ? mover === SIDE_RED
-          ? pool.redValueSum - hkVal
-          : pool.blackValueSum - hkVal
-        : mover === SIDE_RED
-          ? pool.redValueSum
-          : pool.blackValueSum;
-    const enemyNonKingSum =
-      pool.counts[enemyOff] > 0
-        ? enemy === SIDE_RED
-          ? pool.redValueSum - hkVal
-          : pool.blackValueSum - hkVal
-        : enemy === SIDE_RED
-          ? pool.redValueSum
-          : pool.blackValueSum;
-    const slotSwing = apparentSideOf(capturedCode) === enemy ? 36 : -30;
-    capMatDelta = Math.round(((enemyNonKingSum - ownNonKingSum) / nonKingDenom) * 0.55 + slotSwing);
+    if (ctx.isFaction) {
+      pCapWin = enemyTotal > 0 ? Math.min(1, pool.counts[enemyOff] / enemyTotal) : 0;
+      pCapLose = 0;
+      capMatDelta = 0;
+    } else {
+      pCapWin = Math.min(1, pool.counts[enemyOff] * scale);
+      pCapLose = Math.min(1, pool.counts[ownOff] * scale);
+      const nonKingDenom = Math.max(1, total - pool.counts[ownOff] - pool.counts[enemyOff]);
+      const ownNonKingSum =
+        pool.counts[ownOff] > 0
+          ? mover === SIDE_RED
+            ? pool.redValueSum - hkVal
+            : pool.blackValueSum - hkVal
+          : mover === SIDE_RED
+            ? pool.redValueSum
+            : pool.blackValueSum;
+      const enemyNonKingSum =
+        pool.counts[enemyOff] > 0
+          ? enemy === SIDE_RED
+            ? pool.redValueSum - hkVal
+            : pool.blackValueSum - hkVal
+          : enemy === SIDE_RED
+            ? pool.redValueSum
+            : pool.blackValueSum;
+      const slotSwing = apparentSideOf(capturedCode) === enemy ? 36 : -30;
+      capMatDelta = Math.round(((enemyNonKingSum - ownNonKingSum) / nonKingDenom) * 0.55 + slotSwing);
+    }
   }
 
   const survCap = Math.max(0, 1 - pCapWin - pCapLose);
@@ -3029,26 +3152,27 @@ function evaluateRootDarkFlipExpectimax(
     }
   }
 
-  // 4. 敌方暗将
-  const cEnK = pool.counts[enemyOff];
-  if (cEnK > 0) {
-    const enKInstantLose =
-      ownKingSq >= 0 && wouldFlippedEnemyPieceAttackKing(board, toSq, PT_KING, enemy, ownKingSq);
-    if (!enKInstantLose) {
-      enCnt += cEnK;
-      enVal += cEnK * (hkVal + (toDefendedByOwn && !toAttackedByEnemy ? 95 : 0));
+  // 4 & 5. 敌方暗子（仅全盘混洗模式下可能翻出敌方卧底）
+  if (!ctx.isFaction) {
+    const cEnK = pool.counts[enemyOff];
+    if (cEnK > 0) {
+      const enKInstantLose =
+        ownKingSq >= 0 && wouldFlippedEnemyPieceAttackKing(board, toSq, PT_KING, enemy, ownKingSq);
+      if (!enKInstantLose) {
+        enCnt += cEnK;
+        enVal += cEnK * (hkVal + (toDefendedByOwn && !toAttackedByEnemy ? 95 : 0));
+      }
     }
-  }
 
-  // 5. 敌方非将棋子
-  for (let pt = PT_ADVISOR; pt <= PT_SOLDIER; pt++) {
-    const c = pool.counts[enemyOff + pt - 1];
-    if (c <= 0) continue;
-    if (ownKingSq >= 0 && wouldFlippedEnemyPieceAttackKing(board, toSq, pt, enemy, ownKingSq)) {
-      continue;
+    for (let pt = PT_ADVISOR; pt <= PT_SOLDIER; pt++) {
+      const c = pool.counts[enemyOff + pt - 1];
+      if (c <= 0) continue;
+      if (ownKingSq >= 0 && wouldFlippedEnemyPieceAttackKing(board, toSq, pt, enemy, ownKingSq)) {
+        continue;
+      }
+      enCnt += c;
+      enVal += c * pval[pt];
     }
-    enCnt += c;
-    enVal += c * pval[pt];
   }
 
   const placeholderCode = board[toSq];
@@ -3158,7 +3282,8 @@ export function chooseAiMoveWithStats(
   difficulty: AiDifficulty,
   rng: () => number = Math.random
 ): AiSearchResult {
-  const usedNnue = getActiveNnue() !== null;
+  const isFaction = getGameVariant(state) === 'faction';
+  const usedNnue = !isFaction && getActiveNnue() !== null;
   const startMs = performance.now();
 
   if (state.winner || state.draw) {
@@ -3191,11 +3316,17 @@ export function chooseAiMoveWithStats(
     }
   }
 
-  // 第二优先级：公平算牌必胜（全盘仅剩 1 枚暗子且敌将未现身 -> 吃掉必赢）
-  if (ctx.rootPool.total === 1 && ctx.rootPool.counts[enemy * 7] === 1) {
+  // 第二优先级：公平算牌必胜（对应暗子池仅剩 1 枚且正是敌方暗将 -> 吃掉必赢）
+  const enemyDarkPoolTotal = ctx.isFaction
+    ? enemy === SIDE_RED
+      ? ctx.rootPool.redCount
+      : ctx.rootPool.blackCount
+    : ctx.rootPool.total;
+  if (enemyDarkPoolTotal === 1 && ctx.rootPool.counts[enemy * 7] === 1) {
     for (let i = 0; i < rootCount; i++) {
       const mv = ctx.moveBuf[i];
-      if (isDark(ctx.board[moveTo(mv)])) {
+      const targetCode = ctx.board[moveTo(mv)];
+      if (isDark(targetCode) && (!ctx.isFaction || apparentSideOf(targetCode) === enemy)) {
         return {
           move: { from: sqToCoord(moveFrom(mv)), to: sqToCoord(moveTo(mv)) },
           depth: 1,
@@ -3298,12 +3429,17 @@ export function chooseAiMoveWithStats(
           const hasRisk = riskMass > 0;
           const riskMargin = hasRisk ? Math.min(260, Math.round(riskMass * 1400) + 12) : 0;
 
+          const flipPoolCount = ctx.isFaction
+            ? side === SIDE_RED
+              ? ctx.rootPool.redCount
+              : ctx.rootPool.blackCount
+            : ctx.rootPool.total;
           if (enemyLegalCount === 0) {
             score = MATE_SCORE - 2;
           } else if (
             isDark(movedCode) &&
             depth >= 2 &&
-            ctx.rootPool.total >= 2 &&
+            (ctx.isFaction ? flipPoolCount >= 1 : flipPoolCount >= 2) &&
             !(depth >= 4 && curAlpha >= MATE_THRESHOLD - 100)
           ) {
             score = evaluateRootDarkFlipExpectimax(

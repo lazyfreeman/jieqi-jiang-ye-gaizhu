@@ -1402,4 +1402,215 @@ describe('动态九宫揭棋 核心规则引擎', () => {
       expect(chooseAiMove(sA, diff, () => 0.5)).toEqual(chooseAiMove(sB, diff, () => 0.5));
     }
   });
+
+  it('阵营分洗模式：各自洗牌含老将，己方半场只翻出己方棋子且永不反水', () => {
+    for (let seed = 1; seed <= 10; seed++) {
+      let s = seed >>> 0;
+      const rng = () => {
+        s = (s * 1664525 + 1013904223) >>> 0;
+        return s / 0x100000000;
+      };
+      const state = createInitialState(rng, 'faction');
+      expect(state.variant).toBe('faction');
+
+      const pieces: Piece[] = [];
+      for (let r = 0; r < 10; r++) {
+        for (let c = 0; c < 9; c++) {
+          const p = state.board[r][c];
+          if (p) pieces.push(p);
+        }
+      }
+      expect(pieces).toHaveLength(32);
+      expect(pieces.every((p) => !p.revealed)).toBe(true);
+      // 每个暗子的真实归属必须严格等于其所在初始半场
+      expect(pieces.every((p) => p.owner === p.slotSide)).toBe(true);
+      expect(pieces.filter((p) => p.slotSide === 'red')).toHaveLength(16);
+      expect(pieces.filter((p) => p.slotSide === 'black')).toHaveLength(16);
+      expect(pieces.filter((p) => p.slotSide === 'red' && p.type === 'king')).toHaveLength(1);
+      expect(pieces.filter((p) => p.slotSide === 'black' && p.type === 'king')).toHaveLength(1);
+    }
+
+    // 连续走子翻开红黑暗子，不应出现任何反水事件
+    const state = createInitialState(() => 0.31, 'faction');
+    const redFirst = getAllLegalMoves(state, 'red')[0];
+    const afterRed = applyMove(state, redFirst.from, redFirst.to);
+    expect(afterRed.lastMove?.betrayal).toBe(false);
+    expect(afterRed.lastMove?.revealedOwner).toBe('red');
+
+    const blackFirst = getAllLegalMoves(afterRed, 'black')[0];
+    const afterBlack = applyMove(afterRed, blackFirst.from, blackFirst.to);
+    expect(afterBlack.lastMove?.betrayal).toBe(false);
+    expect(afterBlack.lastMove?.revealedOwner).toBe('black');
+  });
+
+  it('阵营分洗模式：不可吃己方暗子，但可吃敌方暗子且己方暗子仍可作炮架', () => {
+    const state = createEmptyState('red');
+    state.variant = 'faction';
+    const redChariot = putPiece(state, {
+      id: 1,
+      row: 9,
+      col: 0,
+      owner: 'red',
+      type: 'chariot',
+      revealed: true,
+    });
+    // 己方暗子在 (6, 0)
+    putPiece(state, {
+      id: 2,
+      row: 6,
+      col: 0,
+      owner: 'red',
+      type: 'soldier',
+      slotSide: 'red',
+      slotType: 'soldier',
+      revealed: false,
+    });
+    // 敌方暗子在 (9, 3)
+    putPiece(state, {
+      id: 3,
+      row: 9,
+      col: 3,
+      owner: 'black',
+      type: 'horse',
+      slotSide: 'black',
+      slotType: 'horse',
+      revealed: false,
+    });
+    // 红明炮在 (7, 1)，己方暗子作炮架在 (5, 1)，敌方暗子在 (2, 1)，另一己方暗子在 (7, 5) 中间有 (7, 3)
+    const redCannon = putPiece(state, {
+      id: 4,
+      row: 7,
+      col: 1,
+      owner: 'red',
+      type: 'cannon',
+      revealed: true,
+    });
+    putPiece(state, {
+      id: 5,
+      row: 5,
+      col: 1,
+      owner: 'red',
+      type: 'advisor',
+      slotSide: 'red',
+      slotType: 'advisor',
+      revealed: false,
+    });
+    putPiece(state, {
+      id: 6,
+      row: 2,
+      col: 1,
+      owner: 'black',
+      type: 'cannon',
+      slotSide: 'black',
+      slotType: 'cannon',
+      revealed: false,
+    });
+    putPiece(state, {
+      id: 7,
+      row: 7,
+      col: 3,
+      owner: 'red',
+      type: 'elephant',
+      slotSide: 'red',
+      slotType: 'elephant',
+      revealed: false,
+    });
+    putPiece(state, {
+      id: 8,
+      row: 7,
+      col: 5,
+      owner: 'red',
+      type: 'horse',
+      slotSide: 'red',
+      slotType: 'horse',
+      revealed: false,
+    });
+
+    const chariotMoves = getLegalMovesForPiece(state, redChariot);
+    // 车不能吃己方暗子 (6, 0)，但可以吃敌方暗子 (9, 3)
+    expect(chariotMoves.some((m) => m.row === 6 && m.col === 0)).toBe(false);
+    expect(chariotMoves.some((m) => m.row === 9 && m.col === 3)).toBe(true);
+
+    const cannonMoves = getLegalMovesForPiece(state, redCannon);
+    // 炮可以借己方暗子 (5, 1) 打敌方暗子 (2, 1)，但不能借 (7, 3) 打己方暗子 (7, 5)
+    expect(cannonMoves.some((m) => m.row === 2 && m.col === 1)).toBe(true);
+    expect(cannonMoves.some((m) => m.row === 7 && m.col === 5)).toBe(false);
+
+    // 尝试非法自吃己方暗子应直接抛错
+    expect(() => applyMove(state, { row: 9, col: 0 }, { row: 6, col: 0 })).toThrow();
+  });
+
+  it('阵营分洗模式：保持动态九宫规则不变（边角贴边生成 3×3 九宫并限制老将活动范围）', () => {
+    const state = createEmptyState('red');
+    state.variant = 'faction';
+    // 红方暗车位 (9, 0) 内藏红帅，走至左上角 (0, 0) 翻出红帅
+    putPiece(state, {
+      id: 1,
+      row: 9,
+      col: 0,
+      owner: 'red',
+      type: 'king',
+      slotSide: 'red',
+      slotType: 'chariot',
+      revealed: false,
+    });
+    // 给黑方留一枚无威胁暗卒位防止困毙
+    putPiece(state, {
+      id: 2,
+      row: 3,
+      col: 8,
+      owner: 'black',
+      type: 'soldier',
+      slotSide: 'black',
+      slotType: 'soldier',
+      revealed: false,
+    });
+
+    const afterFlip = applyMove(state, { row: 9, col: 0 }, { row: 0, col: 0 });
+    expect(afterFlip.variant).toBe('faction');
+    expect(afterFlip.palaces.red).toEqual({
+      minRow: 0,
+      maxRow: 2,
+      minCol: 0,
+      maxCol: 2,
+      origin: { row: 0, col: 0 },
+    });
+    expect(afterFlip.lastEvents[0]?.kind).toBe('palace_spawn_ally');
+
+    // 黑方走一步，轮回红方，检查红帅只能在生成的 (0..2, 0..2) 动态九宫内活动
+    const afterBlack = applyMove(afterFlip, { row: 3, col: 8 }, { row: 4, col: 8 });
+    const redKing = afterBlack.board[0][0]!;
+    const kingMoves = getLegalMovesForPiece(afterBlack, redKing);
+    expect(kingMoves).toEqual([
+      { row: 1, col: 0 },
+      { row: 0, col: 1 },
+    ]);
+  });
+
+  it('阵营分洗模式：盲吃敌方暗将仍立即获胜', () => {
+    const state = createEmptyState('red');
+    state.variant = 'faction';
+    putPiece(state, {
+      id: 1,
+      row: 9,
+      col: 0,
+      owner: 'red',
+      type: 'chariot',
+      revealed: true,
+    });
+    putPiece(state, {
+      id: 2,
+      row: 0,
+      col: 0,
+      owner: 'black',
+      type: 'king',
+      slotSide: 'black',
+      slotType: 'chariot',
+      revealed: false,
+    });
+
+    const next = applyMove(state, { row: 9, col: 0 }, { row: 0, col: 0 });
+    expect(next.winner).toBe('red');
+    expect(next.lastEvents[0]?.kind).toBe('win_blind_king');
+  });
 });
