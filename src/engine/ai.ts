@@ -454,7 +454,6 @@ interface SearchContext {
   // 搜索控制
   nodes: number;
   maxNodes: number;
-  deadlineMs: number;
   aborted: boolean;
   contempt: number;
 }
@@ -670,7 +669,6 @@ function buildSearchContext(state: GameState): SearchContext {
     nnueAccPly: 0,
     nodes: 0,
     maxNodes: 200000,
-    deadlineMs: Infinity,
     aborted: false,
     contempt: 0,
   };
@@ -2495,7 +2493,7 @@ function quiescence(
 ): number {
   ctx.nodes++;
   if ((ctx.nodes & 2047) === 0) {
-    if (ctx.nodes >= ctx.maxNodes || performance.now() >= ctx.deadlineMs) {
+    if (ctx.nodes >= ctx.maxNodes) {
       ctx.aborted = true;
       return 0;
     }
@@ -2591,7 +2589,7 @@ function search(
 ): number {
   ctx.nodes++;
   if ((ctx.nodes & 2047) === 0) {
-    if (ctx.nodes >= ctx.maxNodes || performance.now() >= ctx.deadlineMs) {
+    if (ctx.nodes >= ctx.maxNodes) {
       ctx.aborted = true;
       return 0;
     }
@@ -2828,7 +2826,6 @@ export interface AiSearchResult {
 
 interface DifficultyConfig {
   maxDepth: number;
-  timeBudgetMs: number;
   maxNodes: number;
   qMaxDepth: number;
   noiseRange: number;
@@ -2840,8 +2837,7 @@ interface DifficultyConfig {
 const DIFFICULTY_CONFIG: Record<AiDifficulty, DifficultyConfig> = {
   easy: {
     maxDepth: 2,
-    timeBudgetMs: 45,
-    maxNodes: 12000,
+    maxNodes: 4000,
     qMaxDepth: 2,
     noiseRange: 130,
     blunderMargin: 190,
@@ -2849,27 +2845,24 @@ const DIFFICULTY_CONFIG: Record<AiDifficulty, DifficultyConfig> = {
   },
   medium: {
     maxDepth: 4,
-    timeBudgetMs: 180,
-    maxNodes: 90000,
+    maxNodes: 24000,
     qMaxDepth: 5,
     noiseRange: 28,
     blunderMargin: 0,
     blunderRate: 0,
   },
   hard: {
-    maxDepth: 6,
-    timeBudgetMs: 520,
-    maxNodes: 350000,
-    qMaxDepth: 7,
+    maxDepth: 5,
+    maxNodes: 75000,
+    qMaxDepth: 6,
     noiseRange: 4,
     blunderMargin: 0,
     blunderRate: 0,
   },
   master: {
-    maxDepth: 9,
-    timeBudgetMs: 1150,
-    maxNodes: 950000,
-    qMaxDepth: 9,
+    maxDepth: 7,
+    maxNodes: 180000,
+    qMaxDepth: 8,
     noiseRange: 0,
     blunderMargin: 0,
     blunderRate: 0,
@@ -3235,7 +3228,6 @@ export function chooseAiMoveWithStats(
   const staticEval = evaluatePosition(ctx);
   ctx.contempt = staticEval > 160 ? -55 : staticEval < -160 ? 55 : 0;
   ctx.maxNodes = cfg.maxNodes;
-  ctx.deadlineMs = startMs + cfg.timeBudgetMs;
 
   // 保存根节点合法走法数组与每步最新估值（用于迭代加深排序与最终带噪选择）
   const rootMoves = new Int32Array(rootCount);
@@ -3443,9 +3435,9 @@ export function chooseAiMoveWithStats(
     prevBestMove = bestMoveOverall;
     prevBestScore = bestScoreOverall;
 
-    // 已找到必胜杀棋或已消耗超过自适应时间预算则提前结束
+    // 已找到必胜杀棋或已消耗超过自适应节点预算则提前结束（无墙钟时间限制，保证跨设备棋力一致）
     if (bestScoreOverall >= MATE_THRESHOLD) break;
-    if (performance.now() - startMs >= cfg.timeBudgetMs * softRatio) break;
+    if (ctx.nodes >= cfg.maxNodes * softRatio) break;
   }
 
   // 根据难度选择最终落子（master 为 0 噪声纯最优，easy/medium/hard 仅在精确评估过的合理候选内微调）
