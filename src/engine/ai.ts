@@ -1,11 +1,16 @@
 import {
   forwardNnue,
   forwardNnueFromAccumulator,
+  forwardNnueV2,
+  forwardNnueV2FromAccumulators,
   getActiveNnue,
   MAX_PIECE_COUNTS,
   NNUE_DENSE_DIM,
   NNUE_ENEMY_PALACE_OFFSET,
   NNUE_OWN_PALACE_OFFSET,
+  NNUE_REL_ENEMY_KING_OFFSET,
+  NNUE_REL_KING_SLOTS,
+  NNUE_REL_OWN_KING_OFFSET,
   type DecodedNnueNetwork,
 } from './nnue';
 import {
@@ -435,8 +440,12 @@ interface SearchContext {
   seeRemCode: Int32Array;
 
   // NNUE 复用缓冲与双视角增量累加器
+  pieceVal: Int16Array;
+  hiddenKingPoolVal: number;
   nnueSparse: Int32Array;
+  nnueSparseOpp: Int32Array;
   nnueDense: Float32Array;
+  nnueDenseOpp: Float32Array;
   nnueNet: DecodedNnueNetwork | null;
   nnueAccRed: Float32Array | null;
   nnueAccBlack: Float32Array | null;
@@ -445,7 +454,6 @@ interface SearchContext {
   // 搜索控制
   nodes: number;
   maxNodes: number;
-  deadlineMs: number;
   aborted: boolean;
   contempt: number;
 }
@@ -507,6 +515,10 @@ function buildSearchContext(state: GameState): SearchContext {
     hashHi = (hashHi ^ ZOBRIST_SIDE_HI) >>> 0;
   }
 
+  const nnueNet = getActiveNnue();
+  const pieceVal = nnueNet?.pieceValues ?? PIECE_VAL;
+  const hiddenKingPoolVal = nnueNet?.pieceValues ? pieceVal[PT_KING] : 360;
+
   // 公平算牌：只汇总未翻暗子池的数量分布（绝不绑定到具体格子）
   const rawPool = getRemainingHiddenPool(state);
   const counts = new Float32Array(14);
@@ -519,7 +531,7 @@ function buildSearchContext(state: GameState): SearchContext {
     const pt = PIECE_TYPE_TO_CODE[item.type];
     const sideIdx = item.owner === 'red' ? 0 : 1;
     counts[sideIdx * 7 + (pt - 1)] += 1;
-    const v = pt === PT_KING ? 360 : PIECE_VAL[pt];
+    const v = pt === PT_KING ? hiddenKingPoolVal : pieceVal[pt];
     if (sideIdx === 0) {
       redCount++;
       redValueSum += v;
@@ -618,7 +630,6 @@ function buildSearchContext(state: GameState): SearchContext {
     prevAccPly: 0,
   }));
 
-  const nnueNet = getActiveNnue();
   const nnueAccRed = nnueNet ? new Float32Array((MAX_PLY + 6) * nnueNet.hidden1) : null;
   const nnueAccBlack = nnueNet ? new Float32Array((MAX_PLY + 6) * nnueNet.hidden1) : null;
 
@@ -646,15 +657,18 @@ function buildSearchContext(state: GameState): SearchContext {
     seeGain: new Int32Array(32),
     seeRemSq: new Int32Array(32),
     seeRemCode: new Int32Array(32),
-    nnueSparse: new Int32Array(40),
+    pieceVal,
+    hiddenKingPoolVal,
+    nnueSparse: new Int32Array(100),
+    nnueSparseOpp: new Int32Array(100),
     nnueDense: new Float32Array(NNUE_DENSE_DIM),
+    nnueDenseOpp: new Float32Array(NNUE_DENSE_DIM),
     nnueNet,
     nnueAccRed,
     nnueAccBlack,
     nnueAccPly: 0,
     nodes: 0,
     maxNodes: 200000,
-    deadlineMs: Infinity,
     aborted: false,
     contempt: 0,
   };
@@ -686,7 +700,53 @@ function boardPieceSparseIndex(code: number, sq: number, stm: number): number {
   return channel * 90 + normSq;
 }
 
-function initNnueAccumulators(ctx: SearchContext): void {
+function relKingFeatureIndex(
+  code: number,
+  sq: number,
+  kingSq: number,
+  stm: number,
+  isOwnKing: boolean
+): number {
+  if (kingSq < 0 || sq === kingSq) return -1;
+  const r = (sq / 9) | 0;
+  const c = sq - r * 9;
+  const normR = stm === SIDE_RED ? r : 9 - r;
+
+  const kr = (kingSq / 9) | 0;
+  const kc = kingSq - kr * 9;
+  const kingNormR = stm === SIDE_RED ? kr : 9 - kr;
+
+  const dr = normR - kingNormR;
+  const dc = c - kc;
+  if (dr === 0 && dc === 0) return -1;
+
+  let slot: number;
+  if (dr >= -2 && dr <= 2 && dc >= -2 && dc <= 2) {
+    const raw = (dr + 2) * 5 + (dc + 2);
+    slot = raw < 12 ? raw : raw - 1;
+  } else if (dr === 0) {
+    slot = dc < 0 ? 24 : 25;
+  } else if (dc === 0) {
+    slot = dr < 0 ? 26 : 27;
+  } else {
+    return -1;
+  }
+
+  let cat: number;
+  if (isRevealed(code)) {
+    const side = code <= 7 ? SIDE_RED : SIDE_BLACK;
+    const ptIdx = (side === SIDE_RED ? code : code - 7) - 1;
+    cat = (side === stm ? 0 : 7) + ptIdx;
+  } else {
+    const slotSide = code <= 21 ? SIDE_RED : SIDE_BLACK;
+    cat = slotSide === stm ? 14 : 15;
+  }
+
+  const offset = isOwnKing ? NNUE_REL_OWN_KING_OFFSET : NNUE_REL_ENEMY_KING_OFFSET;
+  return offset + cat * NNUE_REL_KING_SLOTS + slot;
+}
+
+function refreshNnueAccAtPly(ctx: SearchContext, targetPly: number): void {
   const net = ctx.nnueNet;
   const accR = ctx.nnueAccRed;
   const accB = ctx.nnueAccBlack;
@@ -695,21 +755,53 @@ function initNnueAccumulators(ctx: SearchContext): void {
   const h1 = net.hidden1;
   const b1 = net.b1;
   const w1s = net.w1Sparse;
+  const dstOff = targetPly * h1;
 
   for (let j = 0; j < h1; j++) {
-    accR[j] = b1[j];
-    accB[j] = b1[j];
+    accR[dstOff + j] = b1[j];
+    accB[dstOff + j] = b1[j];
   }
 
   const board = ctx.board;
+  const isV2 = net.version === 2;
+  const redKingSq = ctx.redKingSq;
+  const blackKingSq = ctx.blackKingSq;
+
   for (let sq = 0; sq < BOARD_SIZE; sq++) {
     const p = board[sq];
     if (p === EMPTY) continue;
     const baseR = boardPieceSparseIndex(p, sq, SIDE_RED) * h1;
     const baseB = boardPieceSparseIndex(p, sq, SIDE_BLACK) * h1;
     for (let j = 0; j < h1; j++) {
-      accR[j] += w1s[baseR + j];
-      accB[j] += w1s[baseB + j];
+      accR[dstOff + j] += w1s[baseR + j];
+      accB[dstOff + j] += w1s[baseB + j];
+    }
+
+    if (isV2) {
+      if (redKingSq >= 0) {
+        const fROwn = relKingFeatureIndex(p, sq, redKingSq, SIDE_RED, true);
+        if (fROwn >= 0) {
+          const base = fROwn * h1;
+          for (let j = 0; j < h1; j++) accR[dstOff + j] += w1s[base + j];
+        }
+        const fBEn = relKingFeatureIndex(p, sq, redKingSq, SIDE_BLACK, false);
+        if (fBEn >= 0) {
+          const base = fBEn * h1;
+          for (let j = 0; j < h1; j++) accB[dstOff + j] += w1s[base + j];
+        }
+      }
+      if (blackKingSq >= 0) {
+        const fREn = relKingFeatureIndex(p, sq, blackKingSq, SIDE_RED, false);
+        if (fREn >= 0) {
+          const base = fREn * h1;
+          for (let j = 0; j < h1; j++) accR[dstOff + j] += w1s[base + j];
+        }
+        const fBOwn = relKingFeatureIndex(p, sq, blackKingSq, SIDE_BLACK, true);
+        if (fBOwn >= 0) {
+          const base = fBOwn * h1;
+          for (let j = 0; j < h1; j++) accB[dstOff + j] += w1s[base + j];
+        }
+      }
     }
   }
 
@@ -738,11 +830,31 @@ function initNnueAccumulators(ctx: SearchContext): void {
   const bEnBase = bEnFeat * h1;
 
   for (let j = 0; j < h1; j++) {
-    accR[j] += w1s[rOwnBase + j] + w1s[rEnBase + j];
-    accB[j] += w1s[bOwnBase + j] + w1s[bEnBase + j];
+    accR[dstOff + j] += w1s[rOwnBase + j] + w1s[rEnBase + j];
+    accB[dstOff + j] += w1s[bOwnBase + j] + w1s[bEnBase + j];
   }
+}
 
+function initNnueAccumulators(ctx: SearchContext): void {
+  refreshNnueAccAtPly(ctx, 0);
   ctx.nnueAccPly = 0;
+}
+
+function applyRelKingDelta(
+  acc: Float32Array,
+  dstOff: number,
+  w1s: Float32Array,
+  h1: number,
+  featIdx: number,
+  sign: number
+): void {
+  if (featIdx < 0) return;
+  const base = featIdx * h1;
+  if (sign > 0) {
+    for (let j = 0; j < h1; j++) acc[dstOff + j] += w1s[base + j];
+  } else {
+    for (let j = 0; j < h1; j++) acc[dstOff + j] -= w1s[base + j];
+  }
 }
 
 function pushNnueAccMove(
@@ -757,6 +869,18 @@ function pushNnueAccMove(
   const accR = ctx.nnueAccRed;
   const accB = ctx.nnueAccBlack;
   if (!net || !accR || !accB) return;
+
+  if (
+    net.version === 2 &&
+    (movedCode === PT_KING ||
+      movedCode === PT_KING + 7 ||
+      capturedCode === PT_KING ||
+      capturedCode === PT_KING + 7)
+  ) {
+    refreshNnueAccAtPly(ctx, ctx.nnueAccPly + 1);
+    ctx.nnueAccPly++;
+    return;
+  }
 
   const h1 = net.hidden1;
   const w1s = net.w1Sparse;
@@ -782,6 +906,31 @@ function pushNnueAccMove(
     }
   }
 
+  if (net.version === 2) {
+    const rk = ctx.redKingSq;
+    const bk = ctx.blackKingSq;
+    if (rk >= 0) {
+      applyRelKingDelta(accR, dstOff, w1s, h1, relKingFeatureIndex(movedCode, fromSq, rk, SIDE_RED, true), -1);
+      applyRelKingDelta(accB, dstOff, w1s, h1, relKingFeatureIndex(movedCode, fromSq, rk, SIDE_BLACK, false), -1);
+      if (capturedCode !== EMPTY) {
+        applyRelKingDelta(accR, dstOff, w1s, h1, relKingFeatureIndex(capturedCode, toSq, rk, SIDE_RED, true), -1);
+        applyRelKingDelta(accB, dstOff, w1s, h1, relKingFeatureIndex(capturedCode, toSq, rk, SIDE_BLACK, false), -1);
+      }
+      applyRelKingDelta(accR, dstOff, w1s, h1, relKingFeatureIndex(placedCode, toSq, rk, SIDE_RED, true), 1);
+      applyRelKingDelta(accB, dstOff, w1s, h1, relKingFeatureIndex(placedCode, toSq, rk, SIDE_BLACK, false), 1);
+    }
+    if (bk >= 0) {
+      applyRelKingDelta(accR, dstOff, w1s, h1, relKingFeatureIndex(movedCode, fromSq, bk, SIDE_RED, false), -1);
+      applyRelKingDelta(accB, dstOff, w1s, h1, relKingFeatureIndex(movedCode, fromSq, bk, SIDE_BLACK, true), -1);
+      if (capturedCode !== EMPTY) {
+        applyRelKingDelta(accR, dstOff, w1s, h1, relKingFeatureIndex(capturedCode, toSq, bk, SIDE_RED, false), -1);
+        applyRelKingDelta(accB, dstOff, w1s, h1, relKingFeatureIndex(capturedCode, toSq, bk, SIDE_BLACK, true), -1);
+      }
+      applyRelKingDelta(accR, dstOff, w1s, h1, relKingFeatureIndex(placedCode, toSq, bk, SIDE_RED, false), 1);
+      applyRelKingDelta(accB, dstOff, w1s, h1, relKingFeatureIndex(placedCode, toSq, bk, SIDE_BLACK, true), 1);
+    }
+  }
+
   ctx.nnueAccPly++;
 }
 
@@ -795,6 +944,12 @@ function pushNnueAccReplaceSquare(
   const accR = ctx.nnueAccRed;
   const accB = ctx.nnueAccBlack;
   if (!net || !accR || !accB) return;
+
+  if (net.version === 2 && (sq === ctx.redKingSq || sq === ctx.blackKingSq)) {
+    refreshNnueAccAtPly(ctx, ctx.nnueAccPly + 1);
+    ctx.nnueAccPly++;
+    return;
+  }
 
   const h1 = net.hidden1;
   const w1s = net.w1Sparse;
@@ -810,6 +965,24 @@ function pushNnueAccReplaceSquare(
     accR[dstOff + j] = accR[srcOff + j] - w1s[subR + j] + w1s[addR + j];
     accB[dstOff + j] = accB[srcOff + j] - w1s[subB + j] + w1s[addB + j];
   }
+
+  if (net.version === 2) {
+    const rk = ctx.redKingSq;
+    const bk = ctx.blackKingSq;
+    if (rk >= 0) {
+      applyRelKingDelta(accR, dstOff, w1s, h1, relKingFeatureIndex(oldCode, sq, rk, SIDE_RED, true), -1);
+      applyRelKingDelta(accB, dstOff, w1s, h1, relKingFeatureIndex(oldCode, sq, rk, SIDE_BLACK, false), -1);
+      applyRelKingDelta(accR, dstOff, w1s, h1, relKingFeatureIndex(newCode, sq, rk, SIDE_RED, true), 1);
+      applyRelKingDelta(accB, dstOff, w1s, h1, relKingFeatureIndex(newCode, sq, rk, SIDE_BLACK, false), 1);
+    }
+    if (bk >= 0) {
+      applyRelKingDelta(accR, dstOff, w1s, h1, relKingFeatureIndex(oldCode, sq, bk, SIDE_RED, false), -1);
+      applyRelKingDelta(accB, dstOff, w1s, h1, relKingFeatureIndex(oldCode, sq, bk, SIDE_BLACK, true), -1);
+      applyRelKingDelta(accR, dstOff, w1s, h1, relKingFeatureIndex(newCode, sq, bk, SIDE_RED, false), 1);
+      applyRelKingDelta(accB, dstOff, w1s, h1, relKingFeatureIndex(newCode, sq, bk, SIDE_BLACK, true), 1);
+    }
+  }
+
   ctx.nnueAccPly++;
 }
 
@@ -1309,8 +1482,9 @@ function evaluateDarkMoveRisk(
 
     // 盲吃掉 1 枚非将暗子：期望消除的敌方价值 - 期望误杀的己方价值
     const nonKingDenom = Math.max(1, pool.total - pool.counts[ownOffset] - pool.counts[enemyOffset]);
-    const ownNonKingSum = pool.counts[ownOffset] > 0 ? (mover === SIDE_RED ? pool.redValueSum - 360 : pool.blackValueSum - 360) : (mover === SIDE_RED ? pool.redValueSum : pool.blackValueSum);
-    const enemyNonKingSum = pool.counts[enemyOffset] > 0 ? (enemy === SIDE_RED ? pool.redValueSum - 360 : pool.blackValueSum - 360) : (enemy === SIDE_RED ? pool.redValueSum : pool.blackValueSum);
+    const hkVal = ctx.hiddenKingPoolVal;
+    const ownNonKingSum = pool.counts[ownOffset] > 0 ? (mover === SIDE_RED ? pool.redValueSum - hkVal : pool.blackValueSum - hkVal) : (mover === SIDE_RED ? pool.redValueSum : pool.blackValueSum);
+    const enemyNonKingSum = pool.counts[enemyOffset] > 0 ? (enemy === SIDE_RED ? pool.redValueSum - hkVal : pool.blackValueSum - hkVal) : (enemy === SIDE_RED ? pool.redValueSum : pool.blackValueSum);
     const evCaptureMaterial = (enemyNonKingSum - ownNonKingSum) / nonKingDenom;
 
     // 吃掉敌方半场暗子额外夺取对方机动槽位；自吃己方半场暗子损失己方槽位
@@ -1382,8 +1556,8 @@ function evaluateDarkMoveRisk(
     const allyRiskDiscount = toAttackedByEnemy ? (toDefendedByOwn ? 0.72 : 0.45) : 1.0;
 
     const netFlipMaterial = ownExpVal * allyRiskDiscount - enemyExpVal * betrayalDiscount;
-    // 减去占位己方明兵的估算值（约 155 分）
-    const placeholderValue = 155;
+    // 减去占位己方明兵的估算值（由模型学习到的兵种价值自适应推导）
+    const placeholderValue = ctx.pieceVal[PT_SOLDIER] + 10;
     // 轻微鼓励主动翻开信息优势（尤其是我方池占比高时）
     const infoBonus = (ownRatio - enemyRatio) * 55 + 18;
     expectedDelta += (netFlipMaterial - placeholderValue) * 0.72 + infoBonus;
@@ -1855,8 +2029,7 @@ function evaluateHandcrafted(ctx: SearchContext): number {
 /**
  * 从当前搜索状态提取 20 维公开暗子池稠密特征（供增量 NNUE 与全量对比共用）。
  */
-function fillNnueDenseFeatures(ctx: SearchContext, dense: Float32Array): void {
-  const stm = ctx.turn;
+function fillNnueDenseFeatures(ctx: SearchContext, dense: Float32Array, stm: number = ctx.turn): void {
   const enemy = 1 - stm;
   const pool = ctx.rootPool;
   const poolScale = pool.total > 0 ? ctx.hiddenTotal / pool.total : 0;
@@ -1881,6 +2054,53 @@ function fillNnueDenseFeatures(ctx: SearchContext, dense: Float32Array): void {
   dense[19] = isInCheck(ctx, enemy) ? 1 : 0;
 }
 
+function extractSparseForPerspective(
+  ctx: SearchContext,
+  stm: number,
+  isV2: boolean,
+  outSparse: Int32Array
+): number {
+  const enemy = 1 - stm;
+  const board = ctx.board;
+  let spCount = 0;
+  const ownKingSq = stm === SIDE_RED ? ctx.redKingSq : ctx.blackKingSq;
+  const enemyKingSq = enemy === SIDE_RED ? ctx.redKingSq : ctx.blackKingSq;
+
+  for (let sq = 0; sq < BOARD_SIZE; sq++) {
+    const p = board[sq];
+    if (p === EMPTY) continue;
+    outSparse[spCount++] = boardPieceSparseIndex(p, sq, stm);
+    if (isV2) {
+      if (ownKingSq >= 0) {
+        const f = relKingFeatureIndex(p, sq, ownKingSq, stm, true);
+        if (f >= 0) outSparse[spCount++] = f;
+      }
+      if (enemyKingSq >= 0) {
+        const f = relKingFeatureIndex(p, sq, enemyKingSq, stm, false);
+        if (f >= 0) outSparse[spCount++] = f;
+      }
+    }
+  }
+
+  const ownPal = ctx.palaces[stm];
+  if (!ownPal.present) {
+    outSparse[spCount++] = NNUE_OWN_PALACE_OFFSET;
+  } else {
+    const normMinR = stm === SIDE_RED ? ownPal.minRow : 7 - ownPal.minRow;
+    outSparse[spCount++] = NNUE_OWN_PALACE_OFFSET + 1 + normMinR * 7 + ownPal.minCol;
+  }
+
+  const enemyPal = ctx.palaces[enemy];
+  if (!enemyPal.present) {
+    outSparse[spCount++] = NNUE_ENEMY_PALACE_OFFSET;
+  } else {
+    const normMinR = stm === SIDE_RED ? enemyPal.minRow : 7 - enemyPal.minRow;
+    outSparse[spCount++] = NNUE_ENEMY_PALACE_OFFSET + 1 + normMinR * 7 + enemyPal.minCol;
+  }
+
+  return spCount;
+}
+
 /**
  * 全量提取稀疏与稠密特征并推理（主要用于增量累加器等价性测试校验）。
  */
@@ -1889,63 +2109,67 @@ function evaluateFullNnueScratch(ctx: SearchContext): number {
   if (!net) return 0;
 
   const stm = ctx.turn;
-  const enemy = 1 - stm;
-  const board = ctx.board;
-  const sparse = ctx.nnueSparse;
-  const dense = ctx.nnueDense;
-  let spCount = 0;
+  const isV2 = net.version === 2;
+  const spCountStm = extractSparseForPerspective(ctx, stm, isV2, ctx.nnueSparse);
+  fillNnueDenseFeatures(ctx, ctx.nnueDense, stm);
 
-  for (let sq = 0; sq < BOARD_SIZE; sq++) {
-    const p = board[sq];
-    if (p === EMPTY) continue;
-    sparse[spCount++] = boardPieceSparseIndex(p, sq, stm);
+  if (!isV2) {
+    return forwardNnue(net, ctx.nnueSparse, spCountStm, ctx.nnueDense);
   }
 
-  const ownPal = ctx.palaces[stm];
-  if (!ownPal.present) {
-    sparse[spCount++] = NNUE_OWN_PALACE_OFFSET;
-  } else {
-    const normMinR = stm === SIDE_RED ? ownPal.minRow : 7 - ownPal.minRow;
-    sparse[spCount++] = NNUE_OWN_PALACE_OFFSET + 1 + normMinR * 7 + ownPal.minCol;
-  }
-
-  const enemyPal = ctx.palaces[enemy];
-  if (!enemyPal.present) {
-    sparse[spCount++] = NNUE_ENEMY_PALACE_OFFSET;
-  } else {
-    const normMinR = stm === SIDE_RED ? enemyPal.minRow : 7 - enemyPal.minRow;
-    sparse[spCount++] = NNUE_ENEMY_PALACE_OFFSET + 1 + normMinR * 7 + enemyPal.minCol;
-  }
-
-  fillNnueDenseFeatures(ctx, dense);
-  return forwardNnue(net, sparse, spCount, dense);
+  const nstm = 1 - stm;
+  const spCountNstm = extractSparseForPerspective(ctx, nstm, true, ctx.nnueSparseOpp);
+  fillNnueDenseFeatures(ctx, ctx.nnueDenseOpp, nstm);
+  return forwardNnueV2(
+    net,
+    ctx.nnueSparse,
+    spCountStm,
+    ctx.nnueDense,
+    ctx.nnueSparseOpp,
+    spCountNstm,
+    ctx.nnueDenseOpp
+  );
 }
 
-/**
- * 使用双视角增量累加器进行极速 NNUE 推理并融合手工静态估值。
- */
-function evaluateWithNnue(ctx: SearchContext, handcraftedScore: number): number {
-  const net = ctx.nnueNet;
-  const accR = ctx.nnueAccRed;
-  const accB = ctx.nnueAccBlack;
-  if (!net || !accR || !accB) return handcraftedScore;
-
-  const dense = ctx.nnueDense;
-  fillNnueDenseFeatures(ctx, dense);
-
-  const acc = ctx.turn === SIDE_RED ? accR : accB;
+function evalNnueIncrementalRaw(ctx: SearchContext): number {
+  const net = ctx.nnueNet!;
+  const accR = ctx.nnueAccRed!;
+  const accB = ctx.nnueAccBlack!;
+  const stm = ctx.turn;
   const accOffset = ctx.nnueAccPly * net.hidden1;
-  const nnueCp = forwardNnueFromAccumulator(net, acc, accOffset, dense);
-  const w = net.blendWeight;
-  return Math.round(w * nnueCp + (1 - w) * handcraftedScore);
+
+  fillNnueDenseFeatures(ctx, ctx.nnueDense, stm);
+  if (net.version === 1) {
+    const acc = stm === SIDE_RED ? accR : accB;
+    return forwardNnueFromAccumulator(net, acc, accOffset, ctx.nnueDense);
+  }
+
+  fillNnueDenseFeatures(ctx, ctx.nnueDenseOpp, 1 - stm);
+  const accStm = stm === SIDE_RED ? accR : accB;
+  const accNstm = stm === SIDE_RED ? accB : accR;
+  return forwardNnueV2FromAccumulators(
+    net,
+    accStm,
+    accOffset,
+    ctx.nnueDense,
+    accNstm,
+    accOffset,
+    ctx.nnueDenseOpp
+  );
 }
 
 function evaluatePosition(ctx: SearchContext): number {
-  const hc = evaluateHandcrafted(ctx);
-  if (ctx.nnueNet) {
-    return evaluateWithNnue(ctx, hc);
+  const net = ctx.nnueNet;
+  if (net && ctx.nnueAccRed && ctx.nnueAccBlack) {
+    const nnueCp = evalNnueIncrementalRaw(ctx);
+    const w = net.blendWeight;
+    if (w >= 0.9999) {
+      return Math.round(nnueCp);
+    }
+    const hc = evaluateHandcrafted(ctx);
+    return Math.round(w * nnueCp + (1 - w) * hc);
   }
-  return hc;
+  return evaluateHandcrafted(ctx);
 }
 
 // ============================================================================
@@ -2269,7 +2493,7 @@ function quiescence(
 ): number {
   ctx.nodes++;
   if ((ctx.nodes & 2047) === 0) {
-    if (ctx.nodes >= ctx.maxNodes || performance.now() >= ctx.deadlineMs) {
+    if (ctx.nodes >= ctx.maxNodes) {
       ctx.aborted = true;
       return 0;
     }
@@ -2365,7 +2589,7 @@ function search(
 ): number {
   ctx.nodes++;
   if ((ctx.nodes & 2047) === 0) {
-    if (ctx.nodes >= ctx.maxNodes || performance.now() >= ctx.deadlineMs) {
+    if (ctx.nodes >= ctx.maxNodes) {
       ctx.aborted = true;
       return 0;
     }
@@ -2602,7 +2826,6 @@ export interface AiSearchResult {
 
 interface DifficultyConfig {
   maxDepth: number;
-  timeBudgetMs: number;
   maxNodes: number;
   qMaxDepth: number;
   noiseRange: number;
@@ -2614,8 +2837,7 @@ interface DifficultyConfig {
 const DIFFICULTY_CONFIG: Record<AiDifficulty, DifficultyConfig> = {
   easy: {
     maxDepth: 2,
-    timeBudgetMs: 45,
-    maxNodes: 12000,
+    maxNodes: 4000,
     qMaxDepth: 2,
     noiseRange: 130,
     blunderMargin: 190,
@@ -2623,27 +2845,24 @@ const DIFFICULTY_CONFIG: Record<AiDifficulty, DifficultyConfig> = {
   },
   medium: {
     maxDepth: 4,
-    timeBudgetMs: 180,
-    maxNodes: 90000,
+    maxNodes: 24000,
     qMaxDepth: 5,
     noiseRange: 28,
     blunderMargin: 0,
     blunderRate: 0,
   },
   hard: {
-    maxDepth: 6,
-    timeBudgetMs: 520,
-    maxNodes: 350000,
-    qMaxDepth: 7,
+    maxDepth: 5,
+    maxNodes: 75000,
+    qMaxDepth: 6,
     noiseRange: 4,
     blunderMargin: 0,
     blunderRate: 0,
   },
   master: {
-    maxDepth: 9,
-    timeBudgetMs: 1150,
-    maxNodes: 950000,
-    qMaxDepth: 9,
+    maxDepth: 7,
+    maxNodes: 180000,
+    qMaxDepth: 8,
     noiseRange: 0,
     blunderMargin: 0,
     blunderRate: 0,
@@ -2686,15 +2905,7 @@ export function verifyIncrementalNnueParityForTest(
 
   const checkParity = (): void => {
     const full = evaluateFullNnueScratch(ctx);
-    const dense = ctx.nnueDense;
-    fillNnueDenseFeatures(ctx, dense);
-    const acc = ctx.turn === SIDE_RED ? ctx.nnueAccRed! : ctx.nnueAccBlack!;
-    const inc = forwardNnueFromAccumulator(
-      ctx.nnueNet!,
-      acc,
-      ctx.nnueAccPly * ctx.nnueNet!.hidden1,
-      dense
-    );
+    const inc = evalNnueIncrementalRaw(ctx);
     const diff = Math.abs(full - inc);
     if (diff > maxDiff) maxDiff = diff;
     samples++;
@@ -2746,6 +2957,8 @@ function evaluateRootDarkFlipExpectimax(
   let pCapWin = 0;
   let pCapLose = 0;
   let capMatDelta = 0;
+  const pval = ctx.pieceVal;
+  const hkVal = ctx.hiddenKingPoolVal;
   if (isDark(capturedCode)) {
     pCapWin = Math.min(1, pool.counts[enemyOff] * scale);
     pCapLose = Math.min(1, pool.counts[ownOff] * scale);
@@ -2753,16 +2966,16 @@ function evaluateRootDarkFlipExpectimax(
     const ownNonKingSum =
       pool.counts[ownOff] > 0
         ? mover === SIDE_RED
-          ? pool.redValueSum - 360
-          : pool.blackValueSum - 360
+          ? pool.redValueSum - hkVal
+          : pool.blackValueSum - hkVal
         : mover === SIDE_RED
           ? pool.redValueSum
           : pool.blackValueSum;
     const enemyNonKingSum =
       pool.counts[enemyOff] > 0
         ? enemy === SIDE_RED
-          ? pool.redValueSum - 360
-          : pool.blackValueSum - 360
+          ? pool.redValueSum - hkVal
+          : pool.blackValueSum - hkVal
         : enemy === SIDE_RED
           ? pool.redValueSum
           : pool.blackValueSum;
@@ -2794,7 +3007,7 @@ function evaluateRootDarkFlipExpectimax(
       const tr = (toSq / 9) | 0;
       const ownHomeDist = mover === SIDE_RED ? 9 - tr : tr;
       minCnt += cOwnK;
-      minVal += cOwnK * (360 + 40 - ownHomeDist * 18);
+      minVal += cOwnK * (hkVal + 40 - ownHomeDist * 18);
     }
   }
 
@@ -2803,7 +3016,7 @@ function evaluateRootDarkFlipExpectimax(
     const c = pool.counts[ownOff + pt - 1];
     if (c > 0) {
       majCnt += c;
-      majVal += c * PIECE_VAL[pt];
+      majVal += c * pval[pt];
     }
   }
 
@@ -2812,7 +3025,7 @@ function evaluateRootDarkFlipExpectimax(
     const c = pool.counts[ownOff + pt - 1];
     if (c > 0) {
       minCnt += c;
-      minVal += c * PIECE_VAL[pt];
+      minVal += c * pval[pt];
     }
   }
 
@@ -2823,7 +3036,7 @@ function evaluateRootDarkFlipExpectimax(
       ownKingSq >= 0 && wouldFlippedEnemyPieceAttackKing(board, toSq, PT_KING, enemy, ownKingSq);
     if (!enKInstantLose) {
       enCnt += cEnK;
-      enVal += cEnK * (360 + (toDefendedByOwn && !toAttackedByEnemy ? 95 : 0));
+      enVal += cEnK * (hkVal + (toDefendedByOwn && !toAttackedByEnemy ? 95 : 0));
     }
   }
 
@@ -2835,7 +3048,7 @@ function evaluateRootDarkFlipExpectimax(
       continue;
     }
     enCnt += c;
-    enVal += c * PIECE_VAL[pt];
+    enVal += c * pval[pt];
   }
 
   const placeholderCode = board[toSq];
@@ -2876,7 +3089,7 @@ function evaluateRootDarkFlipExpectimax(
     const cHorse = pool.counts[ownOff + PT_HORSE - 1];
     const repPt =
       cChariot > 0 && avgVal >= 700 ? PT_CHARIOT : cCannon >= cHorse ? PT_CANNON : PT_HORSE;
-    const branchScore = runBranch(revealedCode(mover, repPt), Math.round(avgVal - PIECE_VAL[repPt]));
+    const branchScore = runBranch(revealedCode(mover, repPt), Math.round(avgVal - pval[repPt]));
     if (ctx.aborted) return 0;
     wTotal += survCap * (majCnt * scale) * scoreToWinProb(branchScore);
   }
@@ -2887,7 +3100,7 @@ function evaluateRootDarkFlipExpectimax(
     const cAdvEle =
       pool.counts[ownOff + PT_ADVISOR - 1] + pool.counts[ownOff + PT_ELEPHANT - 1];
     const repPt = cAdvEle > 0 ? PT_ADVISOR : PT_SOLDIER;
-    const branchScore = runBranch(revealedCode(mover, repPt), Math.round(avgVal - PIECE_VAL[repPt]));
+    const branchScore = runBranch(revealedCode(mover, repPt), Math.round(avgVal - pval[repPt]));
     if (ctx.aborted) return 0;
     wTotal += survCap * (minCnt * scale) * scoreToWinProb(branchScore);
   }
@@ -2911,7 +3124,7 @@ function evaluateRootDarkFlipExpectimax(
     if (repPt > 0) {
       const branchScore = runBranch(
         revealedCode(enemy, repPt),
-        -Math.round(avgVal - PIECE_VAL[repPt])
+        -Math.round(avgVal - pval[repPt])
       );
       if (ctx.aborted) return 0;
       wTotal += survCap * (enCnt * scale) * scoreToWinProb(branchScore);
@@ -3015,7 +3228,6 @@ export function chooseAiMoveWithStats(
   const staticEval = evaluatePosition(ctx);
   ctx.contempt = staticEval > 160 ? -55 : staticEval < -160 ? 55 : 0;
   ctx.maxNodes = cfg.maxNodes;
-  ctx.deadlineMs = startMs + cfg.timeBudgetMs;
 
   // 保存根节点合法走法数组与每步最新估值（用于迭代加深排序与最终带噪选择）
   const rootMoves = new Int32Array(rootCount);
@@ -3223,9 +3435,9 @@ export function chooseAiMoveWithStats(
     prevBestMove = bestMoveOverall;
     prevBestScore = bestScoreOverall;
 
-    // 已找到必胜杀棋或已消耗超过自适应时间预算则提前结束
+    // 已找到必胜杀棋或已消耗超过自适应节点预算则提前结束（无墙钟时间限制，保证跨设备棋力一致）
     if (bestScoreOverall >= MATE_THRESHOLD) break;
-    if (performance.now() - startMs >= cfg.timeBudgetMs * softRatio) break;
+    if (ctx.nodes >= cfg.maxNodes * softRatio) break;
   }
 
   // 根据难度选择最终落子（master 为 0 噪声纯最优，easy/medium/hard 仅在精确评估过的合理候选内微调）
