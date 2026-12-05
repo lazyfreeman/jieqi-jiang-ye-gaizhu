@@ -1,6 +1,8 @@
 # 动态九宫揭棋
 
-游戏链接：https://www.bilibili.com/toy/dongtai-jiugong-jieqi/index.html
+稳定版游戏链接：https://www.bilibili.com/toy/dongtai-jiugong-jieqi/index.html
+
+测试版游戏链接：https://lazyfreeman.github.io/jieqi-jiang-ye-gaizhu
 
 相比于最常见的揭棋，这个揭棋的不同之处在于：
 
