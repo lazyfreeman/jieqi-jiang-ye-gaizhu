@@ -5,5 +5,7 @@ jieqi-log-*.txt
 training/*.so
 training/*.dll
 training/checkpoints/
+training/checkpoints_faction/
 training/datasets/
+training/datasets_faction/
 training/__pycache__/

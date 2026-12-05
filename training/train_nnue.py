@@ -173,6 +173,9 @@ def compile_and_load_c_lib(training_dir: Path, threads: Optional[int] = None) ->
     lib.clear_nnue_model.argtypes = [ctypes.c_int]
     lib.clear_nnue_model.restype = None
 
+    lib.set_game_variant.argtypes = [ctypes.c_int]
+    lib.set_game_variant.restype = None
+
     lib.generate_selfplay_batch.argtypes = [
         ctypes.c_int,
         ctypes.c_uint64,
@@ -308,16 +311,20 @@ assert np.array_equal(
 ), "Flip/Mirror commutativity check failed"
 
 
-def flip_dense_torch(dense: torch.Tensor) -> torch.Tensor:
+def flip_dense_torch(dense: torch.Tensor, is_faction: bool = False) -> torch.Tensor:
     """将稠密特征向量从 stm 视角翻转为 nstm 视角。"""
     flipped = dense.clone()
     flipped[:, 0:7] = dense[:, 7:14]
     flipped[:, 7:14] = dense[:, 0:7]
-    flipped[:, 15] = torch.where(
-        dense[:, 14] > 0.0,
-        (1.0 - dense[:, 15]).clamp(0.0, 1.0),
-        torch.zeros_like(dense[:, 15]),
-    )
+    if is_faction:
+        flipped[:, 14] = dense[:, 15]
+        flipped[:, 15] = dense[:, 14]
+    else:
+        flipped[:, 15] = torch.where(
+            dense[:, 14] > 0.0,
+            (1.0 - dense[:, 15]).clamp(0.0, 1.0),
+            torch.zeros_like(dense[:, 15]),
+        )
     flipped[:, 16] = dense[:, 17]
     flipped[:, 17] = dense[:, 16]
     flipped[:, 18] = dense[:, 19]
@@ -335,6 +342,7 @@ class JieqiNnueV2Net(nn.Module):
         h1: int = DEFAULT_H1,
         h2: int = DEFAULT_H2,
         output_scale: float = DEFAULT_OUTPUT_SCALE,
+        is_faction: bool = False,
     ) -> None:
         super().__init__()
         self.version = NNUE_VERSION
@@ -343,6 +351,7 @@ class JieqiNnueV2Net(nn.Module):
         self.h1 = h1
         self.h2 = h2
         self.output_scale = output_scale
+        self.is_faction = bool(is_faction)
 
         self.sparse_emb = nn.Embedding(sparse_dim + 1, h1, padding_idx=sparse_dim)
         self.dense_proj = nn.Linear(dense_dim, h1, bias=False)
@@ -376,7 +385,7 @@ class JieqiNnueV2Net(nn.Module):
 
     def forward(self, sparse_stm: torch.Tensor, dense_stm: torch.Tensor) -> torch.Tensor:
         sparse_nstm = self.flip_map[sparse_stm]
-        dense_nstm = flip_dense_torch(dense_stm)
+        dense_nstm = flip_dense_torch(dense_stm, is_faction=self.is_faction)
 
         h1_stm = self.sparse_emb(sparse_stm).sum(dim=1) + self.dense_proj(dense_stm) + self.b1
         h1_nstm = self.sparse_emb(sparse_nstm).sum(dim=1) + self.dense_proj(dense_nstm) + self.b1
@@ -762,6 +771,7 @@ def export_ts_weights(
     piece_values: List[int],
     meta: Dict[str, object],
     val_samples: Optional[Tuple[np.ndarray, np.ndarray]] = None,
+    variant: str = "mixed",
 ) -> None:
     w = extract_numpy_weights(model)
     w1s_b64, w1s_scale, w1s_deq = quantize_int8(w["w1_sparse"])
@@ -779,7 +789,7 @@ def export_ts_weights(
         sample_dn = rng.random((256, NNUE_DENSE_DIM)).astype(np.float32)
 
     sample_sp_nstm = FLIP_PERSPECTIVE_MAP[sample_sp]
-    sample_dn_nstm = flip_dense_torch(torch.from_numpy(sample_dn)).numpy()
+    sample_dn_nstm = flip_dense_torch(torch.from_numpy(sample_dn), is_faction=(variant == "faction")).numpy()
 
     def np_forward(w1s, w1d, b1, w2, b2, w3, b3):
         w1s_pad = np.vstack([w1s, np.zeros((1, model.h1), dtype=np.float32)])
@@ -824,48 +834,59 @@ def export_ts_weights(
         },
     }
 
-    ts_content = (
-        "/**\n"
-        " * 自动生成的动态九宫揭棋 NNUE v2 量化权重文件。\n"
-        f" * 生成时间: {meta.get('trainedAt', '')}\n"
-        f" * 训练元信息: {json.dumps(meta, ensure_ascii=False)}\n"
-        " */\n\n"
-        "export interface QuantizedNnuePayload {\n"
-        "  version: number;\n"
-        "  sparseDim: number;\n"
-        "  denseDim: number;\n"
-        "  hidden1: number;\n"
-        "  hidden2: number;\n"
-        "  outputScale: number;\n"
-        "  blendWeight: number;\n"
-        "  pieceValues?: number[];\n"
-        "  meta?: {\n"
-        "    trainedAt?: string;\n"
-        "    games?: number;\n"
-        "    epochs?: number;\n"
-        "    valLoss?: number;\n"
-        "    note?: string;\n"
-        "  };\n"
-        "  scales: {\n"
-        "    w1Sparse: number;\n"
-        "    w1Dense: number;\n"
-        "    w2: number;\n"
-        "    w3: number;\n"
-        "  };\n"
-        "  weightsB64: {\n"
-        "    w1Sparse: string;\n"
-        "    w1Dense: string;\n"
-        "    w2: string;\n"
-        "    w3: string;\n"
-        "  };\n"
-        "  biases: {\n"
-        "    b1: number[];\n"
-        "    b2: number[];\n"
-        "    b3: number;\n"
-        "  };\n"
-        "}\n\n"
-        f"export const TRAINED_NNUE_MODEL: QuantizedNnuePayload | null = {json.dumps(payload, ensure_ascii=False, indent=2)};\n"
-    )
+    if variant == "faction":
+        ts_content = (
+            "import type { QuantizedNnuePayload } from './nnueWeights';\n\n"
+            "/**\n"
+            " * 自动生成的动态九宫揭棋「阵营分洗」专属 NNUE v2 量化权重文件。\n"
+            f" * 生成时间: {meta.get('trainedAt', '')}\n"
+            f" * 训练元信息: {json.dumps(meta, ensure_ascii=False)}\n"
+            " */\n\n"
+            f"export const TRAINED_FACTION_NNUE_MODEL: QuantizedNnuePayload | null = {json.dumps(payload, ensure_ascii=False, indent=2)};\n"
+        )
+    else:
+        ts_content = (
+            "/**\n"
+            " * 自动生成的动态九宫揭棋 NNUE v2 量化权重文件。\n"
+            f" * 生成时间: {meta.get('trainedAt', '')}\n"
+            f" * 训练元信息: {json.dumps(meta, ensure_ascii=False)}\n"
+            " */\n\n"
+            "export interface QuantizedNnuePayload {\n"
+            "  version: number;\n"
+            "  sparseDim: number;\n"
+            "  denseDim: number;\n"
+            "  hidden1: number;\n"
+            "  hidden2: number;\n"
+            "  outputScale: number;\n"
+            "  blendWeight: number;\n"
+            "  pieceValues?: number[];\n"
+            "  meta?: {\n"
+            "    trainedAt?: string;\n"
+            "    games?: number;\n"
+            "    epochs?: number;\n"
+            "    valLoss?: number;\n"
+            "    note?: string;\n"
+            "  };\n"
+            "  scales: {\n"
+            "    w1Sparse: number;\n"
+            "    w1Dense: number;\n"
+            "    w2: number;\n"
+            "    w3: number;\n"
+            "  };\n"
+            "  weightsB64: {\n"
+            "    w1Sparse: string;\n"
+            "    w1Dense: string;\n"
+            "    w2: string;\n"
+            "    w3: string;\n"
+            "  };\n"
+            "  biases: {\n"
+            "    b1: number[];\n"
+            "    b2: number[];\n"
+            "    b3: number;\n"
+            "  };\n"
+            "}\n\n"
+            f"export const TRAINED_NNUE_MODEL: QuantizedNnuePayload | null = {json.dumps(payload, ensure_ascii=False, indent=2)};\n"
+        )
 
     output_ts.parent.mkdir(parents=True, exist_ok=True)
     output_ts.write_text(ts_content, encoding="utf-8")
@@ -984,7 +1005,7 @@ def run_gen_only(args: argparse.Namespace, lib: ctypes.CDLL) -> None:
         ckpt = torch.load(args.gen_model, map_location="cpu", weights_only=False)
         h1 = int(ckpt.get("h1", args.h1))
         h2 = int(ckpt.get("h2", args.h2))
-        gen_model = JieqiNnueV2Net(h1=h1, h2=h2)
+        gen_model = JieqiNnueV2Net(h1=h1, h2=h2, is_faction=(args.variant == "faction"))
         gen_model.load_state_dict(ckpt["state_dict"])
         piece_values = list(ckpt.get("piece_values", [0, 360, 255, 270, 445, 940, 490, 145]))
         load_model_into_c(lib, 0, gen_model, blend_weight, piece_values=piece_values, quantized=True)
@@ -1011,7 +1032,7 @@ def run_gen_only(args: argparse.Namespace, lib: ctypes.CDLL) -> None:
         out_path.mkdir(parents=True, exist_ok=True)
         chunk_games = args.chunk_games if args.chunk_games is not None and args.chunk_games > 0 else 2500
 
-    prefix = f"local_{src_tag}_d{depth}_part"
+    prefix = f"{'faction_' if args.variant == 'faction' else 'local_'}{src_tag}_d{depth}_part"
     next_part = 1
     if not is_single_file:
         for existing in out_path.glob(f"{prefix}*.npz"):
@@ -1102,6 +1123,7 @@ def run_gen_only(args: argparse.Namespace, lib: ctypes.CDLL) -> None:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="动态九宫揭棋 NNUE v2 迭代自对弈训练器")
+    parser.add_argument("--variant", choices=["mixed", "faction"], default="mixed", help="玩法变体：mixed（全盘混洗）或 faction（阵营分洗）")
     parser.add_argument("--preset", choices=list(PRESETS.keys()), default="long_t4")
     parser.add_argument("--generations", type=int, default=None)
     parser.add_argument("--extra-gens", type=int, default=0, help="断点续训或离线训练之后额外追加的在线自对弈代数")
@@ -1151,8 +1173,10 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
+    is_faction = args.variant == "faction"
     training_dir = Path(__file__).resolve().parent
     lib = compile_and_load_c_lib(training_dir, threads=args.threads)
+    lib.set_game_variant(1 if is_faction else 0)
 
     if args.gen_only:
         run_gen_only(args, lib)
@@ -1176,7 +1200,7 @@ def main() -> None:
 
     h1 = args.h1
     h2 = args.h2
-    best_model = JieqiNnueV2Net(h1=h1, h2=h2)
+    best_model = JieqiNnueV2Net(h1=h1, h2=h2, is_faction=is_faction)
     has_champion = False
     best_val_loss = float("inf")
     best_hc_rate = 0.0
@@ -1196,7 +1220,7 @@ def main() -> None:
         ckpt = torch.load(champ_file, map_location="cpu", weights_only=False)
         h1 = int(ckpt.get("h1", h1))
         h2 = int(ckpt.get("h2", h2))
-        best_model = JieqiNnueV2Net(h1=h1, h2=h2)
+        best_model = JieqiNnueV2Net(h1=h1, h2=h2, is_faction=is_faction)
         best_model.load_state_dict(ckpt["state_dict"])
         has_champion = True
         start_gen = int(st.get("completed_gen", 0))
@@ -1229,10 +1253,10 @@ def main() -> None:
     if args.select_blend_only:
         if not has_champion:
             raise FileNotFoundError(f"--select-blend-only 需要先存在 {champ_file} 与 {state_file}（请加 --resume）")
-        sweep_weights = [0.42, 0.50, 0.55, 0.62, 0.70, 0.80]
+        sweep_weights = [0.25, 0.35, 0.45, 0.55, 0.65, 0.75, 1.00]
         sweep_pairs = max(120, arena_pairs)
         print("=" * 72, flush=True)
-        print(f"[最终寻优] 扫描 blendWeight {sweep_weights} (每档 {sweep_pairs * 2} 局, depth={arena_depth}, pv={best_piece_values})", flush=True)
+        print(f"[最终寻优 · {args.variant}] 扫描 blendWeight {sweep_weights} (每档 {sweep_pairs * 2} 局, depth={arena_depth}, pv={best_piece_values})", flush=True)
         print("=" * 72, flush=True)
         sweep_results = []
         for idx_bw, bw in enumerate(sweep_weights):
@@ -1258,6 +1282,7 @@ def main() -> None:
 
         torch.save(
             {
+                "variant": args.variant,
                 "h1": h1,
                 "h2": h2,
                 "output_scale": best_model.output_scale,
@@ -1272,9 +1297,9 @@ def main() -> None:
             "games": total_games,
             "epochs": total_epochs,
             "valLoss": round(best_val_loss, 5),
-            "note": f"v2 opt-blend={win_bw:.2f}, gen={start_gen}, vs_handcrafted={win_rate * 100:.1f}% ({win_elo:+.1f} Elo)",
+            "note": f"v2-{args.variant} opt-blend={win_bw:.2f}, gen={start_gen}, vs_handcrafted={win_rate * 100:.1f}% ({win_elo:+.1f} Elo)",
         }
-        export_ts_weights(best_model, args.export_ts, win_bw, best_piece_values, meta, val_samples=None)
+        export_ts_weights(best_model, args.export_ts, win_bw, best_piece_values, meta, val_samples=None, variant=args.variant)
         st_cur = json.loads(state_file.read_text(encoding="utf-8"))
         st_cur["best_blend_weight"] = win_bw
         st_cur["best_hc_rate"] = win_rate
@@ -1298,7 +1323,7 @@ def main() -> None:
         next_game_id += off_games
         total_games += off_games
 
-        cand_model = JieqiNnueV2Net(h1=h1, h2=h2)
+        cand_model = JieqiNnueV2Net(h1=h1, h2=h2, is_faction=is_faction)
         if has_champion:
             cand_model.load_state_dict(best_model.state_dict())
 
@@ -1388,6 +1413,7 @@ def main() -> None:
                 best_piece_values,
                 meta,
                 val_samples=best_val_samples,
+                variant=args.variant,
             )
         else:
             print("[保留] 离线训练模型未超越上一代冠军，保留上一代权重。")
@@ -1537,7 +1563,7 @@ def main() -> None:
         all_gid = np.concatenate(buf_gid, axis=0)
         print(f"[训练集] 合并后样本总量: {len(all_sc):,} (来自最近 {len(buf_sp)} 代)")
 
-        cand_model = JieqiNnueV2Net(h1=h1, h2=h2)
+        cand_model = JieqiNnueV2Net(h1=h1, h2=h2, is_faction=is_faction)
         if has_champion:
             cand_model.load_state_dict(best_model.state_dict())
 
@@ -1629,6 +1655,7 @@ def main() -> None:
                 best_piece_values,
                 meta,
                 val_samples=best_val_samples,
+                variant=args.variant,
             )
         else:
             print("[保留] 本代未超越上一代冠军，保留上一代权重。")

@@ -194,6 +194,8 @@ def common_train_argv(args: argparse.Namespace) -> List[str]:
         f"{REMOTE_WORK}/training/train_nnue.py",
         "--preset",
         args.preset,
+        "--variant",
+        args.variant,
         "--batch-size",
         str(args.batch_size),
         "--h1",
@@ -242,6 +244,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--dry-run", action="store_true", help="仅验证打包与阶段命令拼装，不连接 Colab")
 
     # 训练超参
+    parser.add_argument("--variant", choices=["mixed", "faction"], default="mixed", help="玩法变体：mixed 或 faction")
     parser.add_argument("--preset", choices=["quick", "standard", "long_t4", "grandmaster"], default="long_t4")
     parser.add_argument("--epochs", type=int, default=45, help="首代离线数据集训练轮数（默认 45）")
     parser.add_argument("--selfplay-epochs", type=int, default=35, help="后续每代自对弈训练轮数（默认 35）")

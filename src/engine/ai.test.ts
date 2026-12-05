@@ -460,8 +460,15 @@ describe('Upgraded AI engine', () => {
     clearAiTranspositionTable();
     const resB = chooseAiMoveWithStats(stateB, 'medium', createSeededRng(7));
     expect(resA.move).not.toBeNull();
-    expect(resA.usedNnue).toBe(false);
+    expect(resA.usedNnue).toBe(true);
     expect(resA.move).toEqual(resB.move);
+    expect(resA.score).toEqual(resB.score);
+    expect(resA.nodes).toEqual(resB.nodes);
+
+    // 阵营分洗专属 NNUE 增量累加器与全量推理严格等价
+    const parity = verifyIncrementalNnueParityForTest(stateA, 24, 2026);
+    expect(parity.samples).toBeGreaterThan(15);
+    expect(parity.maxDiff).toBeLessThan(0.01);
 
     // 阵营分洗必胜盲狙：即便红方还有己方暗子（含暗帅），只要黑方仅剩 1 枚暗子且黑将未现身，红车必吃黑暗子直接赢
     const snipe = makeEmptyState('red');
@@ -473,5 +480,38 @@ describe('Upgraded AI engine', () => {
 
     const best = chooseAiMove(snipe, 'hard', createSeededRng(1));
     expect(best).toEqual({ from: { row: 5, col: 0 }, to: { row: 0, col: 0 } });
+  });
+
+  it('uses pool-aware SEE for enemy dark captures and protects hidden own king in faction variant', () => {
+    // 1. 阵营分洗 SEE：黑将已现身，黑方剩余暗子池仅剩暗兵 (145)，红车吃有根黑暗子必亏 (~145 - 940 = -795)
+    const sLow = makeEmptyState('red');
+    sLow.variant = 'faction';
+    putPiece(sLow, 1, 'red', 'king', 8, 4, true);
+    putPiece(sLow, 2, 'black', 'king', 1, 3, true);
+    putPiece(sLow, 3, 'red', 'chariot', 5, 0, true);
+    putPiece(sLow, 4, 'black', 'soldier', 5, 6, false, 'black', 'soldier');
+    putPiece(sLow, 5, 'black', 'chariot', 1, 6, true);
+    expect(evaluateSeeForTest(sLow, { row: 5, col: 0 }, { row: 5, col: 6 })).toBeLessThan(-700);
+
+    // 若黑方剩余暗子池为暗车 (940)，红兵吃无根黑暗子净赚 (+940)
+    const sHigh = makeEmptyState('red');
+    sHigh.variant = 'faction';
+    putPiece(sHigh, 1, 'red', 'king', 8, 4, true);
+    putPiece(sHigh, 2, 'black', 'king', 1, 3, true);
+    putPiece(sHigh, 3, 'red', 'soldier', 4, 4, true);
+    putPiece(sHigh, 4, 'black', 'chariot', 3, 4, false, 'black', 'soldier');
+    expect(evaluateSeeForTest(sHigh, { row: 4, col: 4 }, { row: 3, col: 4 })).toBeGreaterThanOrEqual(900);
+
+    // 2. 阵营分洗：己方仅剩最后 1 枚暗子必为红帅，禁止把它翻进敌车火力线送命
+    const kingFlip = makeEmptyState('red');
+    kingFlip.variant = 'faction';
+    putPiece(kingFlip, 1, 'black', 'king', 1, 3, true);
+    putPiece(kingFlip, 2, 'black', 'chariot', 8, 0, true); // 封锁 row 8
+    putPiece(kingFlip, 3, 'red', 'king', 9, 4, false, 'red', 'king'); // (9,4)->(8,4) 必死；(9,4)->(9,3)/(9,5) 安全
+    putPiece(kingFlip, 4, 'red', 'chariot', 5, 8, true);
+
+    const safeMove = chooseAiMove(kingFlip, 'hard', createSeededRng(3));
+    expect(safeMove).not.toBeNull();
+    expect(safeMove).not.toEqual({ from: { row: 9, col: 4 }, to: { row: 8, col: 4 } });
   });
 });

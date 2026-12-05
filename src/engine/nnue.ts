@@ -1,4 +1,6 @@
+import { TRAINED_FACTION_NNUE_MODEL } from './nnueFactionWeights';
 import { TRAINED_NNUE_MODEL, type QuantizedNnuePayload } from './nnueWeights';
+import type { GameVariant } from './types';
 
 /**
  * 棋盘与特征维度常量（与 training/jieqi_fast.c 和 training/train_nnue.py 严格位对齐）：
@@ -162,28 +164,51 @@ export function decodeNnuePayload(payload: QuantizedNnuePayload): DecodedNnueNet
   };
 }
 
-let activeNetwork: DecodedNnueNetwork | null = null;
-let defaultInitialized = false;
+let activeMixedNetwork: DecodedNnueNetwork | null = null;
+let mixedInitialized = false;
+let activeFactionNetwork: DecodedNnueNetwork | null = null;
+let factionInitialized = false;
 
-/** 获取当前已加载的 NNUE 网络（若未配置权重则返回 null） */
-export function getActiveNnue(): DecodedNnueNetwork | null {
-  if (!defaultInitialized) {
-    defaultInitialized = true;
+/** 获取当前玩法变体已加载的 NNUE 网络（若未配置权重则返回 null） */
+export function getActiveNnue(variant: GameVariant = 'mixed'): DecodedNnueNetwork | null {
+  if (variant === 'faction') {
+    if (!factionInitialized) {
+      factionInitialized = true;
+      if (TRAINED_FACTION_NNUE_MODEL) {
+        try {
+          activeFactionNetwork = decodeNnuePayload(TRAINED_FACTION_NNUE_MODEL);
+        } catch {
+          activeFactionNetwork = null;
+        }
+      }
+    }
+    return activeFactionNetwork;
+  }
+  if (!mixedInitialized) {
+    mixedInitialized = true;
     if (TRAINED_NNUE_MODEL) {
       try {
-        activeNetwork = decodeNnuePayload(TRAINED_NNUE_MODEL);
+        activeMixedNetwork = decodeNnuePayload(TRAINED_NNUE_MODEL);
       } catch {
-        activeNetwork = null;
+        activeMixedNetwork = null;
       }
     }
   }
-  return activeNetwork;
+  return activeMixedNetwork;
 }
 
-/** 运行时动态注入/切换 NNUE 权重（方便测试或热加载 Colab 导出模型） */
-export function setRuntimeNnueModel(payload: QuantizedNnuePayload | null): void {
-  defaultInitialized = true;
-  activeNetwork = payload ? decodeNnuePayload(payload) : null;
+/** 运行时动态注入/切换指定玩法变体的 NNUE 权重（方便测试或热加载导出模型） */
+export function setRuntimeNnueModel(
+  payload: QuantizedNnuePayload | null,
+  variant: GameVariant = 'mixed'
+): void {
+  if (variant === 'faction') {
+    factionInitialized = true;
+    activeFactionNetwork = payload ? decodeNnuePayload(payload) : null;
+    return;
+  }
+  mixedInitialized = true;
+  activeMixedNetwork = payload ? decodeNnuePayload(payload) : null;
 }
 
 /**
