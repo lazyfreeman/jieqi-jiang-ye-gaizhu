@@ -207,7 +207,13 @@ typedef struct {
 
 static NnueModel g_models[2] = {{0}, {0}};
 
-void set_nnue_model(
+#ifdef _WIN32
+#define JIEQI_API __declspec(dllexport)
+#else
+#define JIEQI_API
+#endif
+
+JIEQI_API void set_nnue_model(
     int slot,
     int version,
     int sparse_dim,
@@ -258,7 +264,7 @@ void set_nnue_model(
   m->b3 = b3;
 }
 
-void clear_nnue_model(int slot) {
+JIEQI_API void clear_nnue_model(int slot) {
   if (slot < 0 || slot > 1) return;
   NnueModel *m = &g_models[slot];
   free(m->w1_sparse); free(m->w1_dense); free(m->b1);
@@ -704,29 +710,33 @@ static int extract_nnue_v2_features(
   for (int sq = 0; sq < BOARD_SIZE; sq++) {
     int8_t p = ps->board[sq];
     if (p == EMPTY) continue;
-    sparse_out[cnt++] = (uint16_t)board_piece_sparse_idx(p, sq, stm);
-    if (own_ksq >= 0) {
+    if (cnt < MAX_ACTIVE_SPARSE) sparse_out[cnt++] = (uint16_t)board_piece_sparse_idx(p, sq, stm);
+    if (own_ksq >= 0 && cnt < MAX_ACTIVE_SPARSE) {
       int f = rel_king_feature_idx(p, sq, own_ksq, stm, 1);
       if (f >= 0) sparse_out[cnt++] = (uint16_t)f;
     }
-    if (en_ksq >= 0) {
+    if (en_ksq >= 0 && cnt < MAX_ACTIVE_SPARSE) {
       int f = rel_king_feature_idx(p, sq, en_ksq, stm, 0);
       if (f >= 0) sparse_out[cnt++] = (uint16_t)f;
     }
   }
 
-  if (!ps->palace_present[stm]) {
-    sparse_out[cnt++] = (uint16_t)NNUE_OWN_PALACE_OFFSET;
-  } else {
-    int norm_min_r = stm == SIDE_RED ? ps->palace_min_r[stm] : (7 - ps->palace_min_r[stm]);
-    sparse_out[cnt++] = (uint16_t)(NNUE_OWN_PALACE_OFFSET + 1 + norm_min_r * 7 + ps->palace_min_c[stm]);
+  if (cnt < MAX_ACTIVE_SPARSE) {
+    if (!ps->palace_present[stm]) {
+      sparse_out[cnt++] = (uint16_t)NNUE_OWN_PALACE_OFFSET;
+    } else {
+      int norm_min_r = stm == SIDE_RED ? ps->palace_min_r[stm] : (7 - ps->palace_min_r[stm]);
+      sparse_out[cnt++] = (uint16_t)(NNUE_OWN_PALACE_OFFSET + 1 + norm_min_r * 7 + ps->palace_min_c[stm]);
+    }
   }
 
-  if (!ps->palace_present[enemy]) {
-    sparse_out[cnt++] = (uint16_t)NNUE_ENEMY_PALACE_OFFSET;
-  } else {
-    int norm_min_r = stm == SIDE_RED ? ps->palace_min_r[enemy] : (7 - ps->palace_min_r[enemy]);
-    sparse_out[cnt++] = (uint16_t)(NNUE_ENEMY_PALACE_OFFSET + 1 + norm_min_r * 7 + ps->palace_min_c[enemy]);
+  if (cnt < MAX_ACTIVE_SPARSE) {
+    if (!ps->palace_present[enemy]) {
+      sparse_out[cnt++] = (uint16_t)NNUE_ENEMY_PALACE_OFFSET;
+    } else {
+      int norm_min_r = stm == SIDE_RED ? ps->palace_min_r[enemy] : (7 - ps->palace_min_r[enemy]);
+      sparse_out[cnt++] = (uint16_t)(NNUE_ENEMY_PALACE_OFFSET + 1 + norm_min_r * 7 + ps->palace_min_c[enemy]);
+    }
   }
 
   fill_nnue_dense(ps, stm, dense_out);
@@ -735,7 +745,7 @@ static int extract_nnue_v2_features(
 
 static void refresh_nnue_acc(PubSearch *ps, int target_ply) {
   const NnueModel *m = ps->nnue;
-  if (!m || !m->enabled) return;
+  if (!m || !m->enabled || ps->acc_ply >= MAX_PLY + 2) return;
   int h1 = m->h1;
   const float *b1 = m->b1;
   const float *w1s = m->w1_sparse;
@@ -829,7 +839,7 @@ static void push_nnue_acc_move(
     int8_t cap,
     int8_t placed) {
   const NnueModel *m = ps->nnue;
-  if (!m || !m->enabled) return;
+  if (!m || !m->enabled || ps->acc_ply >= MAX_PLY + 2) return;
 
   if (m->version == NNUE_V2_VERSION &&
       (moved == PT_KING || moved == PT_KING + 7 || cap == PT_KING || cap == PT_KING + 7)) {
@@ -2054,7 +2064,7 @@ static void apply_real_move(RealGame *g, uint16_t mv) {
  * 导出给 Python (ctypes) 的并行自对弈数据生成 & 双盲配对竞技场接口
  * ============================================================================ */
 
-int generate_selfplay_batch(
+JIEQI_API int generate_selfplay_batch(
     int num_games,
     uint64_t base_seed,
     int search_depth,
@@ -2153,7 +2163,7 @@ int generate_selfplay_batch(
   return total_written;
 }
 
-void run_arena_match(
+JIEQI_API void run_arena_match(
     int num_pairs,
     uint64_t base_seed,
     int search_depth,

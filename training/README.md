@@ -26,3 +26,27 @@
    - **跨会话续训**：保持 `USE_GOOGLE_DRIVE = True` 与 `RESUME = True`，若想在已有代数上继续加训，设置 `EXTRA_GENS = 2`（或更大）再次运行第 4 个单元格即可。
 3. 训练结束后第 5 个单元格会打印各代对纯手工引擎的 Elo 曲线与校准出的 `pieceValues`，并自动下载 `nnueWeights.ts`。
 4. 用下载的 `nnueWeights.ts` 覆盖仓库中的 [nnueWeights.ts](../src/engine/nnueWeights.ts)，运行 `npm test` 与 `npm run build` 即可生效。
+
+## 推荐：本机多核 CPU 生成数据 + `colab` CLI 直传 GPU 训练（免 GitHub / 免 Drive）
+
+免费版 Colab GPU 运行时通常只有 2 核 vCPU，自对弈生成数据较慢；若本机有多核 CPU（Windows 需安装 MSYS2/MinGW `gcc` + Python `numpy`/`torch`）并安装了 `colab` CLI，可全程在本机终端完成：
+
+1. **本机生成数据（自动分片防中断丢失，支持重复运行续攒分片）**：
+   ```powershell
+   # 用纯手工引擎在 depth=3 下生成 10,000 局（约 35 分钟，每 2,000 局自动落盘一个压缩分片）
+   python training/train_nnue.py --gen-only --depth 3 --gen-games 10000 --chunk-games 2000 --threads 10 --gen-out training/datasets
+
+   # 或用 depth=4 生成更高质量对局（5,000 局约 1.7 小时）
+   python training/train_nnue.py --gen-only --depth 4 --gen-games 5000 --chunk-games 1000 --threads 10 --gen-out training/datasets
+   ```
+   > 若想用已有模型生成数据，可额外加 `--gen-model training/checkpoints/champion.pt`。
+2. **一键直传 Colab GPU 训练并自动拉回权重**（自动打包上传代码与 `training/datasets/*.npz` → 申请 GPU → 训练评测 → 拉回 `src/engine/nnueWeights.ts` / `champion.pt` / `train_state.json` → 自动 `colab stop` 释放 GPU）：
+   ```powershell
+   python training/colab_train.py --gpu T4 --epochs 40
+   ```
+   > 常用可选参数：
+   > - `--auth oauth2`：若未配置 gcloud ADC，可走 OAuth2 登录；
+   > - `--gpu L4` / `--gpu A100`：切换更高配 GPU；
+   > - `--extra-gens 2`：离线大数据集训完后再顺手在 Colab 上继续 2 代纯 NNUE 自对弈；
+   > - `--resume`：连同本地 `training/checkpoints/champion.pt` 一起上传微调。
+3. **（备选：网页版 Colab + Google Drive）**：若更习惯网页端操作，也可将 `training/datasets/*.npz` 上传至 Google Drive 的 `MyDrive/jieqi_nnue_v2/datasets/`，打开 `training/Jieqi_NNUE_Colab.ipynb` 并勾选 `USE_LOCAL_DATASETS = True` 运行。

@@ -3,5 +3,7 @@ dist/
 bilibili-toy-bundle.zip
 jieqi-log-*.txt
 training/*.so
+training/*.dll
 training/checkpoints/
+training/datasets/
 training/__pycache__/
