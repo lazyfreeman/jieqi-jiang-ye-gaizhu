@@ -109,6 +109,25 @@ describe('棋谱紧凑编码与复盘重建 (gameRecord)', () => {
     expect(lastResignState.winner).toBe('black');
     expect(lastResignState.lastEvents[0]?.kind).toBe('win_resign');
 
+    // 人机对战玩家执黑认输时，记录应标记红方（AI）胜且完整还原认输终局
+    const pveResigned = createResignState(state, 'black');
+    const pveResignRecord = createGameRecord(initial, pveResigned, {
+      id: 'rec_pve_resign',
+      mode: 'pve',
+      difficulty: 'hard',
+      humanSide: 'black',
+      startedAt: Date.now() - 45_000,
+    });
+    expect(pveResignRecord.mode).toBe('pve');
+    expect(pveResignRecord.difficulty).toBe('hard');
+    expect(pveResignRecord.endKind).toBe('win_resign');
+    expect(pveResignRecord.resignedSide).toBe('black');
+    expect(pveResignRecord.winner).toBe('red');
+    const pveResignTimeline = replayGameRecordTimeline(pveResignRecord);
+    const lastPveResignState = pveResignTimeline[pveResignTimeline.length - 1];
+    expect(lastPveResignState.winner).toBe('red');
+    expect(lastPveResignState.lastEvents[0]?.kind).toBe('win_resign');
+
     const agreedDraw = createAgreedDrawState(state);
     const drawRecord = createGameRecord(initial, agreedDraw, {
       id: 'rec_draw',

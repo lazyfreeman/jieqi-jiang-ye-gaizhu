@@ -1513,7 +1513,7 @@ function canResign(): boolean {
   if (store.mode === 'online') {
     return store.online.status === 'connected';
   }
-  return store.mode === 'pvp';
+  return store.mode === 'pvp' || store.mode === 'pve';
 }
 
 function handleOfferDraw(): void {
@@ -1559,7 +1559,9 @@ function handleRequestResign(): void {
   const message =
     store.mode === 'online'
       ? '确定向对方认输并结束本局吗？'
-      : `确定由当前行棋方（${sideName(resigningSide)}）认输并结束本局吗？`;
+      : store.mode === 'pve'
+        ? '确定认输并结束本局人机对战吗？'
+        : `确定由当前行棋方（${sideName(resigningSide)}）认输并结束本局吗？`;
 
   store.confirmDialog = {
     kind: 'resign',
@@ -1946,7 +1948,9 @@ function executeMove(from: Coord, to: Coord, source: 'local' | 'remote' = 'local
   store.ruleWarning = getRuleWarning(next);
   clearSelection();
   store.pvpDrawOfferBy = null;
-  store.confirmDialog = null;
+  if (next.winner || next.draw || !(store.mode === 'pve' && store.confirmDialog?.kind === 'resign')) {
+    store.confirmDialog = null;
+  }
   store.lastSpawnedPalaceSide = next.lastMove?.spawnedPalaceFor ?? null;
   store.lastFlippedCoord = next.lastMove?.wasDark ? { ...to } : null;
   store.animateLastMove = true;
@@ -2824,17 +2828,17 @@ function renderCaptureStrip(position: 'top' | 'bottom', state: GameState): strin
             aria-label="提和"
             title="提议和棋"
           >提和</button>
-          <button
-            type="button"
-            class="undo-btn strip-action-btn danger"
-            data-action="request-resign"
-            ${!canResign() ? 'disabled' : ''}
-            aria-label="认输"
-            title="认输"
-          >认输</button>
         `
         : ''
       }
+        <button
+          type="button"
+          class="undo-btn strip-action-btn danger"
+          data-action="request-resign"
+          ${!canResign() ? 'disabled' : ''}
+          aria-label="认输"
+          title="认输"
+        >认输</button>
       </div>
     `
       : '';
