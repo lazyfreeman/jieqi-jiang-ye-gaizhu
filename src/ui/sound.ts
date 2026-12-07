@@ -1,9 +1,10 @@
 /**
- * 纯 Web Audio API 合成中国象棋木质音效与特殊事件音效
+ * 纯 Web Audio API 合成拟真象棋木质落子音效
  * 零外部音频资源，完美适配哔哩哔哩 Toy 静态包体积限制
  */
 class SoundManager {
   private ctx: AudioContext | null = null;
+  private noiseBuffer: AudioBuffer | null = null;
   public enabled = true;
 
   private ensureContext(): AudioContext | null {
@@ -22,162 +23,194 @@ class SoundManager {
     return this.ctx;
   }
 
-  private playWoodTap(freqStart: number, freqEnd: number, duration: number, gainPeak: number): void {
-    const ctx = this.ensureContext();
-    if (!ctx) return;
-    const now = ctx.currentTime;
+  private getNoiseBuffer(ctx: AudioContext): AudioBuffer {
+    if (this.noiseBuffer && this.noiseBuffer.sampleRate === ctx.sampleRate) {
+      return this.noiseBuffer;
+    }
+    const length = Math.floor(ctx.sampleRate * 0.3);
+    const buffer = ctx.createBuffer(1, length, ctx.sampleRate);
+    const data = buffer.getChannelData(0);
+    for (let i = 0; i < length; i++) {
+      data[i] = Math.random() * 2 - 1;
+    }
+    this.noiseBuffer = buffer;
+    return buffer;
+  }
 
-    const osc = ctx.createOscillator();
+  private playFilteredNoiseBurst(
+    ctx: AudioContext,
+    dest: AudioNode,
+    noiseBuffer: AudioBuffer,
+    startTime: number,
+    freq: number,
+    q: number,
+    gainPeak: number,
+    attackSec: number,
+    decaySec: number
+  ): void {
+    const src = ctx.createBufferSource();
+    src.buffer = noiseBuffer;
+
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'bandpass';
+    filter.frequency.setValueAtTime(freq, startTime);
+    filter.Q.setValueAtTime(q, startTime);
+
     const gain = ctx.createGain();
-    osc.type = 'triangle';
-    osc.frequency.setValueAtTime(freqStart, now);
-    osc.frequency.exponentialRampToValueAtTime(freqEnd, now + duration);
+    gain.gain.setValueAtTime(0.0001, startTime);
+    gain.gain.linearRampToValueAtTime(gainPeak, startTime + attackSec);
+    gain.gain.exponentialRampToValueAtTime(0.0001, startTime + decaySec);
 
-    gain.gain.setValueAtTime(0.001, now);
-    gain.gain.linearRampToValueAtTime(gainPeak, now + 0.008);
-    gain.gain.exponentialRampToValueAtTime(0.001, now + duration);
+    src.connect(filter);
+    filter.connect(gain);
+    gain.connect(dest);
+
+    const offset = Math.random() * 0.12;
+    src.start(startTime, offset, decaySec + 0.015);
+    src.stop(startTime + decaySec + 0.015);
+  }
+
+  private playModalTone(
+    ctx: AudioContext,
+    dest: AudioNode,
+    startTime: number,
+    freqStart: number,
+    freqEnd: number,
+    pitchDecaySec: number,
+    gainPeak: number,
+    attackSec: number,
+    decaySec: number
+  ): void {
+    const osc = ctx.createOscillator();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(freqStart, startTime);
+    osc.frequency.exponentialRampToValueAtTime(freqEnd, startTime + pitchDecaySec);
+
+    const gain = ctx.createGain();
+    gain.gain.setValueAtTime(0.0001, startTime);
+    gain.gain.linearRampToValueAtTime(gainPeak, startTime + attackSec);
+    gain.gain.exponentialRampToValueAtTime(0.0001, startTime + decaySec);
 
     osc.connect(gain);
-    gain.connect(ctx.destination);
-    osc.start(now);
-    osc.stop(now + duration + 0.01);
+    gain.connect(dest);
+
+    osc.start(startTime);
+    osc.stop(startTime + decaySec + 0.01);
   }
 
-  public playSelect(): void {
-    this.playWoodTap(520, 280, 0.055, 0.14);
-  }
-
-  public playLift(): void {
-    this.playWoodTap(440, 310, 0.042, 0.09);
-  }
-
+  /**
+   * 模拟真实木质棋子落到木质棋盘上的清脆撞击声：
+   * 1. 瞬态接触脆响（表面硬碰）
+   * 2. 硬木棋子本体共振（中高频木质敲击感）
+   * 3. 棋盘箱体共鸣（中低频沉稳闷响）
+   * 4. 极轻的二次落稳微震（圆片落盘边缘先着地再放平的自然细节）
+   */
   public playMove(): void {
-    this.playWoodTap(260, 110, 0.09, 0.28);
-  }
-
-  public playCapture(): void {
-    this.playWoodTap(320, 85, 0.13, 0.36);
-    setTimeout(() => this.playWoodTap(190, 75, 0.09, 0.22), 35);
-  }
-
-  public playBetrayal(): void {
     const ctx = this.ensureContext();
     if (!ctx) return;
-    const now = ctx.currentTime;
-    const notes = [392, 330, 262];
-    notes.forEach((freq, i) => {
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.type = 'sawtooth';
-      osc.frequency.setValueAtTime(freq, now + i * 0.075);
-      gain.gain.setValueAtTime(0.001, now + i * 0.075);
-      gain.gain.linearRampToValueAtTime(0.11, now + i * 0.075 + 0.015);
-      gain.gain.exponentialRampToValueAtTime(0.001, now + i * 0.075 + 0.12);
-      osc.connect(gain);
-      gain.connect(ctx.destination);
-      osc.start(now + i * 0.075);
-      osc.stop(now + i * 0.075 + 0.13);
-    });
-  }
 
-  public playPalaceSpawn(): void {
-    const ctx = this.ensureContext();
-    if (!ctx) return;
     const now = ctx.currentTime;
-    // 古典五声上行：宫商角徵羽
-    const notes = [261.6, 329.6, 392.0, 523.25];
-    notes.forEach((freq, i) => {
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.type = 'sine';
-      osc.frequency.setValueAtTime(freq, now + i * 0.07);
-      gain.gain.setValueAtTime(0.001, now + i * 0.07);
-      gain.gain.linearRampToValueAtTime(0.2, now + i * 0.07 + 0.02);
-      gain.gain.exponentialRampToValueAtTime(0.001, now + i * 0.07 + 0.35);
-      osc.connect(gain);
-      gain.connect(ctx.destination);
-      osc.start(now + i * 0.07);
-      osc.stop(now + i * 0.07 + 0.38);
-    });
-  }
+    const noiseBuffer = this.getNoiseBuffer(ctx);
+    const pitchVar = 0.94 + Math.random() * 0.12;
+    const gainVar = 0.92 + Math.random() * 0.14;
 
-  public playCheck(): void {
-    const ctx = this.ensureContext();
-    if (!ctx) return;
-    const now = ctx.currentTime;
-    [587.3, 440].forEach((freq, i) => {
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.type = 'triangle';
-      osc.frequency.setValueAtTime(freq, now + i * 0.1);
-      gain.gain.setValueAtTime(0.001, now + i * 0.1);
-      gain.gain.linearRampToValueAtTime(0.22, now + i * 0.1 + 0.015);
-      gain.gain.exponentialRampToValueAtTime(0.001, now + i * 0.1 + 0.18);
-      osc.connect(gain);
-      gain.connect(ctx.destination);
-      osc.start(now + i * 0.1);
-      osc.stop(now + i * 0.1 + 0.2);
-    });
-  }
+    const masterFilter = ctx.createBiquadFilter();
+    masterFilter.type = 'lowpass';
+    masterFilter.frequency.setValueAtTime(6500, now);
+    masterFilter.Q.setValueAtTime(0.7, now);
 
-  public playDraw(): void {
-    const ctx = this.ensureContext();
-    if (!ctx) return;
-    const now = ctx.currentTime;
-    // 平和收束的两音，区别于胜负的明亮上行
-    [392, 329.6].forEach((freq, i) => {
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.type = 'sine';
-      osc.frequency.setValueAtTime(freq, now + i * 0.12);
-      gain.gain.setValueAtTime(0.001, now + i * 0.12);
-      gain.gain.linearRampToValueAtTime(0.18, now + i * 0.12 + 0.02);
-      gain.gain.exponentialRampToValueAtTime(0.001, now + i * 0.12 + 0.3);
-      osc.connect(gain);
-      gain.connect(ctx.destination);
-      osc.start(now + i * 0.12);
-      osc.stop(now + i * 0.12 + 0.32);
-    });
-  }
+    const masterGain = ctx.createGain();
+    masterGain.gain.setValueAtTime(0.88 * gainVar, now);
 
-  public playWin(): void {
-    const ctx = this.ensureContext();
-    if (!ctx) return;
-    const now = ctx.currentTime;
-    const notes = [392, 523.25, 659.25, 783.99];
-    notes.forEach((freq, i) => {
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.type = 'triangle';
-      osc.frequency.setValueAtTime(freq, now + i * 0.09);
-      gain.gain.setValueAtTime(0.001, now + i * 0.09);
-      gain.gain.linearRampToValueAtTime(0.22, now + i * 0.09 + 0.02);
-      gain.gain.exponentialRampToValueAtTime(0.001, now + i * 0.09 + 0.45);
-      osc.connect(gain);
-      gain.connect(ctx.destination);
-      osc.start(now + i * 0.09);
-      osc.stop(now + i * 0.09 + 0.48);
-    });
-  }
+    masterGain.connect(masterFilter);
+    masterFilter.connect(ctx.destination);
 
-  public playLose(): void {
-    const ctx = this.ensureContext();
-    if (!ctx) return;
-    const now = ctx.currentTime;
-    const notes = [392, 329.63, 261.63];
-    notes.forEach((freq, i) => {
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.type = 'triangle';
-      osc.frequency.setValueAtTime(freq, now + i * 0.13);
-      gain.gain.setValueAtTime(0.001, now + i * 0.13);
-      gain.gain.linearRampToValueAtTime(0.18, now + i * 0.13 + 0.02);
-      gain.gain.exponentialRampToValueAtTime(0.001, now + i * 0.13 + 0.36);
-      osc.connect(gain);
-      gain.connect(ctx.destination);
-      osc.start(now + i * 0.13);
-      osc.stop(now + i * 0.13 + 0.4);
-    });
+    // 1. 接触瞬间硬脆声
+    this.playFilteredNoiseBurst(
+      ctx,
+      masterGain,
+      noiseBuffer,
+      now,
+      2950 * pitchVar,
+      1.4,
+      0.56,
+      0.0008,
+      0.011
+    );
+
+    // 2. 硬木棋子中高频木质敲击
+    this.playFilteredNoiseBurst(
+      ctx,
+      masterGain,
+      noiseBuffer,
+      now,
+      1080 * pitchVar,
+      3.2,
+      0.66,
+      0.0012,
+      0.026
+    );
+    this.playModalTone(
+      ctx,
+      masterGain,
+      now,
+      920 * pitchVar,
+      640 * pitchVar,
+      0.018,
+      0.18,
+      0.001,
+      0.02
+    );
+
+    // 3. 木质棋盘共鸣闷响
+    this.playFilteredNoiseBurst(
+      ctx,
+      masterGain,
+      noiseBuffer,
+      now,
+      340 * pitchVar,
+      2.6,
+      0.5,
+      0.002,
+      0.042
+    );
+    this.playModalTone(
+      ctx,
+      masterGain,
+      now,
+      215 * pitchVar,
+      128 * pitchVar,
+      0.038,
+      0.36,
+      0.0015,
+      0.055
+    );
+
+    // 4. 极轻的棋子放平微震
+    const settleTime = now + 0.013 + Math.random() * 0.006;
+    const settlePitch = pitchVar * 1.18;
+    this.playFilteredNoiseBurst(
+      ctx,
+      masterGain,
+      noiseBuffer,
+      settleTime,
+      3200 * settlePitch,
+      1.6,
+      0.13,
+      0.0008,
+      0.008
+    );
+    this.playFilteredNoiseBurst(
+      ctx,
+      masterGain,
+      noiseBuffer,
+      settleTime,
+      1250 * settlePitch,
+      3.4,
+      0.15,
+      0.001,
+      0.014
+    );
   }
 }
 

@@ -283,7 +283,6 @@ interface ActiveMoveAnimation {
   startedAt: number;
   durationMs: number;
   impactTriggered: boolean;
-  feedbackState: GameState;
   feedbackPlayed: boolean;
 }
 
@@ -556,7 +555,6 @@ function startOnlineMatch(
   store.online.busy = false;
   store.online.errorMessage = null;
   store.view = 'game';
-  sound.playSelect();
   render();
 }
 
@@ -606,7 +604,6 @@ function resumeOnlineMatchFromSnapshot(
   store.online.busy = false;
   store.online.errorMessage = null;
   store.view = 'game';
-  sound.playSelect();
   render();
   showToast('已重连并恢复当前对局！');
 }
@@ -650,7 +647,6 @@ function rollbackToPly(targetPly: number): void {
   store.confirmDialog = null;
   store.online.pendingOutgoing = null;
   store.online.pendingIncoming = null;
-  sound.playSelect();
   render();
 }
 
@@ -668,7 +664,6 @@ function applyResignState(resigningSide: Side): void {
   store.online.pendingOutgoing = null;
   store.online.pendingIncoming = null;
   scheduleVictoryModal(450);
-  playMoveFeedback(next);
   render();
 }
 
@@ -686,7 +681,6 @@ function applyAgreedDrawState(): void {
   store.online.pendingOutgoing = null;
   store.online.pendingIncoming = null;
   scheduleVictoryModal(450);
-  playMoveFeedback(next);
   render();
 }
 
@@ -761,7 +755,6 @@ function handleP2PMessage(msg: P2PMessage): void {
         return;
       }
       store.online.pendingIncoming = { kind: 'undo', targetPly: msg.targetPly };
-      sound.playSelect();
       render();
       break;
     }
@@ -791,7 +784,6 @@ function handleP2PMessage(msg: P2PMessage): void {
         return;
       }
       store.online.pendingIncoming = { kind: 'draw' };
-      sound.playSelect();
       render();
       break;
     }
@@ -832,7 +824,6 @@ function handleP2PMessage(msg: P2PMessage): void {
         return;
       }
       store.online.pendingIncoming = { kind: 'rematch' };
-      sound.playSelect();
       render();
       break;
     }
@@ -925,7 +916,6 @@ function createOnlineSession(role: P2PRole, intent: 'new' | 'resume'): P2PSessio
               moves,
               posKey: positionKey(store.state),
             });
-            sound.playSelect();
             render();
             showToast('已重连并恢复当前对局！');
             return;
@@ -1000,7 +990,6 @@ async function handleCreateHostOffer(): Promise<void> {
     if (onlineSession !== session) return;
     store.online.generatedCode = token;
     store.online.busy = false;
-    sound.playSelect();
     render();
   } catch (err) {
     if (onlineSession === session) {
@@ -1067,7 +1056,6 @@ async function handleJoinWithHostOffer(): Promise<void> {
     store.online.hostSide = hostSide;
     store.online.generatedCode = answerToken;
     store.online.busy = false;
-    sound.playSelect();
     render();
   } catch (err) {
     if (onlineSession === session) {
@@ -1095,7 +1083,6 @@ function handleCreateHostRoom(): void {
   store.online.busy = true;
   store.online.readyBrokers = 0;
   store.online.errorMessage = null;
-  sound.playSelect();
   render();
 
   const handle = startHostRoom({
@@ -1149,7 +1136,6 @@ function handleJoinRoomByCode(): void {
   store.online.busy = true;
   store.online.readyBrokers = 0;
   store.online.errorMessage = null;
-  sound.playSelect();
   render();
 
   const handle = startGuestRoom({
@@ -1192,7 +1178,6 @@ function handleOnlineDrawRequest(): void {
   }
   store.online.pendingOutgoing = 'draw';
   store.showMenu = false;
-  sound.playSelect();
   render();
   showToast('已向对方发出求和请求');
 }
@@ -1232,14 +1217,12 @@ function handleOfferDraw(): void {
       confirmLabel: '确认提和',
       confirmTone: 'primary',
     };
-    sound.playSelect();
     render();
     return;
   }
 
   if (store.mode === 'pvp') {
     store.pvpDrawOfferBy = store.state.turn;
-    sound.playSelect();
     render();
     showToast(`${sideName(store.state.turn)}提议和棋，请${sideName(oppositeSide(store.state.turn))}确认`);
   }
@@ -1254,7 +1237,6 @@ function handlePvpDrawRespond(accepted: boolean): void {
     showToast('双方同意和棋');
     return;
   }
-  sound.playSelect();
   render();
   showToast(`${sideName(oppositeSide(proposer))}拒绝了和棋`);
 }
@@ -1276,7 +1258,6 @@ function handleRequestResign(): void {
     confirmLabel: '确认认输',
     confirmTone: 'danger',
   };
-  sound.playSelect();
   render();
 }
 
@@ -1303,7 +1284,6 @@ function sendOnlineUndoRequest(): void {
     return;
   }
   store.online.pendingOutgoing = 'undo';
-  sound.playSelect();
   render();
   showToast('已发送悔棋请求，等待对方同意');
 }
@@ -1361,7 +1341,6 @@ function handleOnlineRematchRequest(): void {
     return;
   }
   store.online.pendingOutgoing = 'rematch';
-  sound.playSelect();
   render();
   showToast('已发送再来一局邀请，等待对方确认');
 }
@@ -1417,7 +1396,6 @@ function handleRespondIncoming(accepted: boolean): void {
       showToast('已婉拒再来一局');
     }
   }
-  sound.playSelect();
   render();
 }
 
@@ -1444,7 +1422,6 @@ function exportGameLog(): void {
   document.body.removeChild(link);
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 
-  sound.playSelect();
   showToast(`已导出日志：${filename}`);
 }
 
@@ -1464,7 +1441,6 @@ function startMode(mode: GameMode): void {
   store.showMenu = false;
   store.pvpDrawOfferBy = null;
   store.confirmDialog = null;
-  sound.playSelect();
   resetGame();
 }
 
@@ -1473,7 +1449,6 @@ function resumeGame(): void {
   store.showMenu = false;
   store.showOnlineModal = false;
   store.view = 'game';
-  sound.playSelect();
   render();
   maybeTriggerAi();
 }
@@ -1489,7 +1464,6 @@ function goHome(): void {
   store.pvpDrawOfferBy = null;
   store.confirmDialog = null;
   store.view = 'home';
-  sound.playSelect();
   render();
 }
 
@@ -1502,38 +1476,7 @@ function isHumanTurn(): boolean {
   return store.state.turn === store.humanSide;
 }
 
-function playMoveFeedback(next: GameState): void {
-  if (next.draw) {
-    sound.playDraw();
-    return;
-  }
-  if (next.winner) {
-    if ((store.mode === 'pve' || store.mode === 'online') && next.winner !== store.humanSide) {
-      sound.playLose();
-    } else {
-      sound.playWin();
-    }
-    return;
-  }
-  const hasPalace = next.lastEvents.some(
-    (e) => e.kind === 'palace_spawn_ally' || e.kind === 'palace_spawn_enemy'
-  );
-  if (hasPalace) {
-    sound.playPalaceSpawn();
-    return;
-  }
-  if (next.inCheck[next.turn]) {
-    sound.playCheck();
-    return;
-  }
-  if (next.lastMove?.betrayal) {
-    sound.playBetrayal();
-    return;
-  }
-  if (next.lastMove?.captured) {
-    sound.playCapture();
-    return;
-  }
+function playMoveFeedback(): void {
   sound.playMove();
 }
 
@@ -1566,7 +1509,7 @@ function cancelActiveMoveAnimation(flushFeedback: boolean): void {
   activeMoveAnim = null;
   if (prev && flushFeedback && !prev.feedbackPlayed) {
     prev.feedbackPlayed = true;
-    playMoveFeedback(prev.feedbackState);
+    playMoveFeedback();
   }
 }
 
@@ -1623,7 +1566,7 @@ function applyActiveMoveAnimFrame(now: number): boolean {
     anim.impactTriggered = true;
     if (!anim.feedbackPlayed) {
       anim.feedbackPlayed = true;
-      playMoveFeedback(anim.feedbackState);
+      playMoveFeedback();
     }
     const boardFrame = document.querySelector<HTMLElement>('.board-frame');
     boardFrame?.classList.remove('is-move-animating');
@@ -1761,13 +1704,11 @@ function executeMove(from: Coord, to: Coord, source: 'local' | 'remote' = 'local
       startedAt: performance.now(),
       durationMs,
       impactTriggered: false,
-      feedbackState: next,
       feedbackPlayed: false,
     };
-    sound.playLift();
     moveAnimRafId = window.requestAnimationFrame(tickMoveAnimation);
   } else {
-    playMoveFeedback(next);
+    playMoveFeedback();
   }
 
   render();
@@ -1859,7 +1800,6 @@ function handleUndo(): void {
       confirmLabel: '确认悔棋',
       confirmTone: 'primary',
     };
-    sound.playSelect();
     render();
     return;
   }
@@ -1886,7 +1826,6 @@ function handleUndo(): void {
   store.confirmDialog = null;
   store.lastSpawnedPalaceSide = null;
   store.lastFlippedCoord = null;
-  sound.playSelect();
   render();
 }
 
@@ -1913,7 +1852,6 @@ function handleCellClick(row: number, col: number): void {
           kingPos: threat.kingPos,
           attackers: threat.attackers,
         };
-        sound.playSelect();
         render();
         return;
       }
@@ -1933,7 +1871,6 @@ function handleCellClick(row: number, col: number): void {
       store.blockedTargets = blocked;
       store.inspectedThreat = null;
       refreshSelectionTargetRisks();
-      sound.playSelect();
     }
     render();
     return;
@@ -3758,7 +3695,6 @@ document.addEventListener('click', (ev) => {
       resumeGame();
       break;
     case 'enter-online':
-      sound.playSelect();
       store.showMenu = false;
       store.showVictoryModal = false;
       store.online.modalIntent = 'new';
@@ -3773,7 +3709,6 @@ document.addEventListener('click', (ev) => {
       render();
       break;
     case 'online-reconnect':
-      sound.playSelect();
       store.showMenu = false;
       store.showVictoryModal = false;
       store.online.modalIntent = hasResumableOnlineMatch() ? 'resume' : 'new';
@@ -3787,12 +3722,10 @@ document.addEventListener('click', (ev) => {
     case 'online-switch-new':
       store.online.modalIntent = 'new';
       clearOnlineHandshake(true);
-      sound.playSelect();
       render();
       break;
     case 'close-online':
       store.showOnlineModal = false;
-      sound.playSelect();
       render();
       break;
     case 'online-method-room':
@@ -3802,7 +3735,6 @@ document.addEventListener('click', (ev) => {
         }
         store.online.method = 'room';
         store.online.errorMessage = null;
-        sound.playSelect();
         render();
       }
       break;
@@ -3813,7 +3745,6 @@ document.addEventListener('click', (ev) => {
         }
         store.online.method = 'manual';
         store.online.errorMessage = null;
-        sound.playSelect();
         render();
       }
       break;
@@ -3824,7 +3755,6 @@ document.addEventListener('click', (ev) => {
         }
         store.online.tab = 'host';
         store.online.errorMessage = null;
-        sound.playSelect();
         render();
       }
       break;
@@ -3835,28 +3765,23 @@ document.addEventListener('click', (ev) => {
         }
         store.online.tab = 'guest';
         store.online.errorMessage = null;
-        sound.playSelect();
         render();
       }
       break;
     case 'online-host-side-red':
       store.online.hostSideChoice = 'red';
-      sound.playSelect();
       render();
       break;
     case 'online-host-side-black':
       store.online.hostSideChoice = 'black';
-      sound.playSelect();
       render();
       break;
     case 'online-host-variant-mixed':
       store.online.hostVariantChoice = 'mixed';
-      sound.playSelect();
       render();
       break;
     case 'online-host-variant-faction':
       store.online.hostVariantChoice = 'faction';
-      sound.playSelect();
       render();
       break;
     case 'online-create-room':
@@ -3868,7 +3793,6 @@ document.addEventListener('click', (ev) => {
     case 'online-copy-room':
       if (store.online.roomCode) {
         void copyTextToClipboard(store.online.roomCode).then((ok) => {
-          sound.playSelect();
           showToast(ok ? `房间号 ${store.online.roomCode} 已复制` : '自动复制失败，请手动抄录房间号');
         });
       }
@@ -3881,7 +3805,6 @@ document.addEventListener('click', (ev) => {
             store.online.hostVariantChoice === 'faction' ? ' · 阵营分洗' : '';
           const inviteText = `来下「动态九宫揭棋${inviteVariantLabel}」！房间号：${store.online.roomCode}\n点击直接加入：${url}`;
           void copyTextToClipboard(inviteText).then((ok) => {
-            sound.playSelect();
             showToast(ok ? '邀请链接已复制，快发给好友吧' : '自动复制失败，请手动复制房间号');
           });
         }
@@ -3899,7 +3822,6 @@ document.addEventListener('click', (ev) => {
     case 'online-copy-code':
       if (store.online.generatedCode) {
         void copyTextToClipboard(store.online.generatedCode).then((ok) => {
-          sound.playSelect();
           showToast(ok ? '口令已复制到剪贴板' : '自动复制失败，请长按口令框全选复制');
         });
       }
@@ -3911,7 +3833,6 @@ document.addEventListener('click', (ev) => {
       } else {
         resetOnlineSession(true, true);
       }
-      sound.playSelect();
       render();
       break;
     case 'offer-draw':
@@ -3925,7 +3846,6 @@ document.addEventListener('click', (ev) => {
       break;
     case 'confirm-cancel':
       store.confirmDialog = null;
-      sound.playSelect();
       render();
       break;
     case 'pvp-draw-accept':
@@ -3954,7 +3874,6 @@ document.addEventListener('click', (ev) => {
       break;
     case 'toggle-menu':
       store.showMenu = !store.showMenu;
-      sound.playSelect();
       render();
       break;
     case 'close-menu':
@@ -3973,7 +3892,6 @@ document.addEventListener('click', (ev) => {
       if (store.variant !== 'mixed') {
         store.variant = 'mixed';
         saveGameVariant('mixed');
-        sound.playSelect();
         render();
       }
       break;
@@ -3981,7 +3899,6 @@ document.addEventListener('click', (ev) => {
       if (store.variant !== 'faction') {
         store.variant = 'faction';
         saveGameVariant('faction');
-        sound.playSelect();
         render();
       }
       break;
@@ -3990,7 +3907,6 @@ document.addEventListener('click', (ev) => {
       if (store.variant !== 'mixed' || getGameVariant(store.state) !== 'mixed') {
         store.variant = 'mixed';
         saveGameVariant('mixed');
-        sound.playSelect();
         resetGame();
       } else {
         render();
@@ -4001,7 +3917,6 @@ document.addEventListener('click', (ev) => {
       if (store.variant !== 'faction' || getGameVariant(store.state) !== 'faction') {
         store.variant = 'faction';
         saveGameVariant('faction');
-        sound.playSelect();
         resetGame();
       } else {
         render();
@@ -4030,12 +3945,10 @@ document.addEventListener('click', (ev) => {
       break;
     case 'home-side-red':
       store.pveSide = 'red';
-      sound.playSelect();
       render();
       break;
     case 'home-side-black':
       store.pveSide = 'black';
-      sound.playSelect();
       render();
       break;
     case 'side-red':
@@ -4044,7 +3957,6 @@ document.addEventListener('click', (ev) => {
         store.pveSide = 'red';
         store.humanSide = 'red';
         store.flippedView = false;
-        sound.playSelect();
         resetGame();
       } else {
         render();
@@ -4056,7 +3968,6 @@ document.addEventListener('click', (ev) => {
         store.pveSide = 'black';
         store.humanSide = 'black';
         store.flippedView = true;
-        sound.playSelect();
         resetGame();
       } else {
         render();
@@ -4064,34 +3975,28 @@ document.addEventListener('click', (ev) => {
       break;
     case 'diff-easy':
       store.difficulty = 'easy';
-      sound.playSelect();
       render();
       break;
     case 'diff-medium':
       store.difficulty = 'medium';
-      sound.playSelect();
       render();
       break;
     case 'diff-hard':
       store.difficulty = 'hard';
-      sound.playSelect();
       render();
       break;
     case 'diff-master':
       store.difficulty = 'master';
-      sound.playSelect();
       render();
       break;
     case 'toggle-capture-hint':
       store.captureHintEnabled = !store.captureHintEnabled;
       saveCaptureHintEnabled(store.captureHintEnabled);
       refreshSelectionTargetRisks();
-      sound.playSelect();
       render();
       break;
     case 'toggle-sound':
       sound.enabled = !sound.enabled;
-      if (sound.enabled) sound.playSelect();
       render();
       break;
     case 'open-rules':
@@ -4114,7 +4019,6 @@ document.addEventListener('click', (ev) => {
     case 'flip-view':
       store.showMenu = false;
       store.flippedView = !store.flippedView;
-      sound.playSelect();
       render();
       break;
     case 'restart':
