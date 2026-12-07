@@ -45,8 +45,6 @@ export interface GameRecordSummary {
   draw: boolean;
   endKind?: GameEventKind;
   endReason: string;
-  /** 本地状态标记：是否已同步到哔哩哔哩云存档（仅本地缓存使用，不强制依赖云端） */
-  synced?: boolean;
 }
 
 export interface GameRecord extends GameRecordSummary {
@@ -345,22 +343,12 @@ export function toGameRecordSummary(record: GameRecordSummary): GameRecordSummar
   };
   if (record.difficulty) summary.difficulty = record.difficulty;
   if (record.endKind) summary.endKind = record.endKind;
-  if (record.synced !== undefined) summary.synced = record.synced;
   return summary;
 }
 
-/**
- * 去除本地临时字段，用于写入云端存储（减小字节数）
- */
-export function stripLocalSummaryFields(summary: GameRecordSummary): GameRecordSummary {
-  const clean = toGameRecordSummary(summary);
-  delete clean.synced;
-  return clean;
-}
-
-export function stripLocalRecordFields(record: GameRecord): GameRecord {
+export function serializeGameRecord(record: GameRecord): GameRecord {
   const clean: GameRecord = {
-    ...stripLocalSummaryFields(record),
+    ...toGameRecordSummary(record),
     init: record.init,
     mv: record.mv,
   };
@@ -410,9 +398,6 @@ export function parseGameRecordSummary(raw: unknown): GameRecordSummary | null {
   }
   if (typeof obj.endKind === 'string' && obj.endKind.length > 0) {
     summary.endKind = obj.endKind as GameEventKind;
-  }
-  if (typeof obj.synced === 'boolean') {
-    summary.synced = obj.synced;
   }
 
   return summary;

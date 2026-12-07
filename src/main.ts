@@ -7,7 +7,6 @@ import {
   type MoveCaptureRisk,
   type ThreatenedPieceInfo,
 } from './engine/captureHint';
-import { buildGameLogFilename, buildGameLogText } from './engine/gameLog';
 import {
   applyMove,
   BOARD_COLS,
@@ -70,7 +69,6 @@ import { sound } from './ui/sound';
 import { gameRecordRepo } from './storage/bilibiliCloud';
 import {
   createGameRecord,
-  exportGameRecordAsLogText,
   formatRecordMetaLine,
   formatRecordOutcome,
   formatRecordTimestamp,
@@ -88,7 +86,7 @@ interface RecordsStoreState {
   showModal: boolean;
   filter: RecordFilterMode;
   loadingDetailId: string | null;
-  lastAutoSaveStatus: 'idle' | 'saving' | 'saved_cloud' | 'saved_local' | 'error';
+  lastAutoSaveStatus: 'idle' | 'saving' | 'saved_cloud' | 'info' | 'error';
   lastAutoSaveMessage: string | null;
   lastSavedRecordId: string | null;
   lastSavedSignature: string | null;
@@ -570,24 +568,24 @@ function buildCurrentRecordSignature(state: GameState): string {
   ].join('|');
 }
 
-function formatSaveOutcomeMessage(
-  result: { syncedToCloud: boolean; status: string },
-  prefix: string
-): { kind: RecordsStoreState['lastAutoSaveStatus']; message: string } {
+function formatSaveOutcomeMessage(result: {
+  syncedToCloud: boolean;
+  status: string;
+}): { kind: RecordsStoreState['lastAutoSaveStatus']; message: string | null } {
   if (result.syncedToCloud) {
-    return { kind: 'saved_cloud', message: `${prefix}至哔哩哔哩云存档` };
+    return { kind: 'saved_cloud', message: '已自动保存至哔哩哔哩云存档' };
   }
   switch (result.status) {
-    case 'local_only':
-      return { kind: 'saved_local', message: `${prefix}至本地棋谱` };
     case 'preview_readonly':
-      return { kind: 'saved_local', message: `预览模式：${prefix}至本地棋谱` };
+      return { kind: 'info', message: '预览模式不支持写入云存档，正式上线后自动保存' };
     case 'not_logged_in':
-      return { kind: 'saved_local', message: `未登录 B站：${prefix}至本地棋谱` };
+      return { kind: 'info', message: '未登录哔哩哔哩账号，本局未写入云存档' };
     case 'rate_limited':
-      return { kind: 'error', message: `云存档请求繁忙，${prefix}至本地` };
+      return { kind: 'error', message: '云存档请求过于频繁，请稍后再试' };
+    case 'unavailable':
+      return { kind: 'idle', message: null };
     default:
-      return { kind: 'saved_local', message: `云存档暂不可用，${prefix}至本地` };
+      return { kind: 'error', message: '云存档保存失败，请稍后重试' };
   }
 }
 
@@ -608,52 +606,18 @@ function autoSaveFinishedGameIfNeeded(state: GameState): void {
 
   store.records.lastSavedSignature = signature;
   store.records.lastSavedRecordId = record.id;
-  store.records.lastAutoSaveStatus = 'saving';
-  store.records.lastAutoSaveMessage = '正在保存棋谱…';
+  const env = gameRecordRepo.getStatusSnapshot().env;
+  if (env === 'toy') {
+    store.records.lastAutoSaveStatus = 'saving';
+    store.records.lastAutoSaveMessage = '正在自动保存棋谱至云存档…';
+  }
 
   void gameRecordRepo.saveRecord(record).then((res) => {
     if (store.records.lastSavedRecordId !== record.id) return;
-    const formatted = formatSaveOutcomeMessage(res, '已自动保存');
+    const formatted = formatSaveOutcomeMessage(res);
     store.records.lastAutoSaveStatus = formatted.kind;
     store.records.lastAutoSaveMessage = formatted.message;
     render();
-  });
-}
-
-function saveCurrentGameManually(): void {
-  if (store.state.moveCount <= 0) {
-    showToast('当前尚未走子，暂无需保存棋谱');
-    return;
-  }
-
-  const signature = buildCurrentRecordSignature(store.state);
-  const existingId =
-    store.records.lastSavedSignature === signature && store.records.lastSavedRecordId
-      ? store.records.lastSavedRecordId
-      : undefined;
-
-  const record = createGameRecord(store.initialState, store.state, {
-    id: existingId,
-    mode: store.mode,
-    difficulty: store.difficulty,
-    humanSide: store.humanSide,
-    startedAt: store.gameStartedAt,
-    endedAt: Date.now(),
-  });
-
-  store.records.lastSavedSignature = signature;
-  store.records.lastSavedRecordId = record.id;
-  store.records.lastAutoSaveStatus = 'saving';
-  store.records.lastAutoSaveMessage = '正在保存棋谱…';
-  render();
-
-  void gameRecordRepo.saveRecord(record).then((res) => {
-    const formatted = formatSaveOutcomeMessage(res, '棋谱已保存');
-    if (store.records.lastSavedRecordId === record.id) {
-      store.records.lastAutoSaveStatus = formatted.kind;
-      store.records.lastAutoSaveMessage = formatted.message;
-    }
-    showToast(formatted.message);
   });
 }
 
@@ -820,40 +784,6 @@ function handleReplayCurrentGame(): void {
   enterReplayView(record, 'game', false);
 }
 
-function downloadTextFile(filename: string, content: string): void {
-  const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = filename;
-  link.style.display = 'none';
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
-
-function handleExportRecordById(recordId: string): void {
-  if (store.records.loadingDetailId) return;
-  store.records.loadingDetailId = recordId;
-  render();
-  void gameRecordRepo.loadRecordDetail(recordId).then((record) => {
-    store.records.loadingDetailId = null;
-    render();
-    if (!record) {
-      showToast('无法加载该局棋谱以导出');
-      return;
-    }
-    try {
-      const { filename, content } = exportGameRecordAsLogText(record);
-      downloadTextFile(filename, content);
-      showToast(`已导出棋谱：${filename}`);
-    } catch {
-      showToast('导出棋谱失败');
-    }
-  });
-}
-
 function handleRequestDeleteRecord(recordId: string): void {
   const target = gameRecordRepo.getCachedSummaries().find((item) => item.id === recordId);
   const titleText = target ? formatRecordTitle(target) : '该局棋谱';
@@ -861,7 +791,7 @@ function handleRequestDeleteRecord(recordId: string): void {
     kind: 'delete_record',
     recordId,
     title: '删除棋谱',
-    message: `确定删除「${titleText}」的棋谱记录吗？若已同步至哔哩哔哩云存档，云端记录也将一并移除。`,
+    message: `确定从哔哩哔哩云存档中删除「${titleText}」的棋谱记录吗？删除后不可恢复。`,
     confirmLabel: '确认删除',
     confirmTone: 'danger',
   };
@@ -1104,7 +1034,7 @@ function handleP2PMessage(msg: P2PMessage): void {
       if (!legal.some((m) => m.row === msg.to.row && m.col === msg.to.col)) {
         store.online.desynced = true;
         render();
-        showToast('收到不合法的远端走子，建议导出日志');
+        showToast('收到不合法的远端走子，建议重新开局');
         return;
       }
       if (store.online.pendingOutgoing === 'undo') {
@@ -1114,7 +1044,7 @@ function handleP2PMessage(msg: P2PMessage): void {
       if (positionKey(store.state) !== msg.posKey) {
         store.online.desynced = true;
         render();
-        showToast('检测到双方局面哈希不一致，建议导出日志');
+        showToast('检测到双方局面哈希不一致，建议重新开局');
       }
       break;
     }
@@ -1678,11 +1608,8 @@ function handleConfirmDialogAccept(): void {
     const { recordId } = dialog;
     render();
     void gameRecordRepo.deleteRecord(recordId).then((res) => {
-      showToast(
-        res.deletedFromCloud
-          ? '已删除该局棋谱（已同步至云存档）'
-          : '已从本地删除该局棋谱'
-      );
+      const snap = gameRecordRepo.getStatusSnapshot();
+      showToast(res.deletedFromCloud ? '已从云存档删除该局棋谱' : snap.message);
     });
     return;
   }
@@ -1791,22 +1718,6 @@ function handleRespondIncoming(accepted: boolean): void {
     }
   }
   render();
-}
-
-function exportGameLog(): void {
-  const now = new Date();
-  const filename = buildGameLogFilename(store.state, now);
-  const content = buildGameLogText(store.initialState, store.state, {
-    mode: store.mode,
-    variant: getGameVariant(store.state),
-    difficulty: store.difficulty,
-    humanSide: store.humanSide,
-    startedAt: store.gameStartedAt,
-    exportedAt: now.toISOString(),
-  });
-
-  downloadTextFile(filename, content);
-  showToast(`已导出日志：${filename}`);
 }
 
 function startMode(mode: GameMode): void {
@@ -2991,9 +2902,7 @@ function renderActionMenu(state: GameState): string {
         <div class="action-menu-divider"></div>
         <button type="button" class="action-menu-item" role="menuitem" data-action="toggle-capture-hint">${store.captureHintEnabled ? '吃子提示：开' : '吃子提示：关'}</button>
         <button type="button" class="action-menu-item" role="menuitem" data-action="toggle-sound">${sound.enabled ? '音效：开' : '音效：关'}</button>
-        <button type="button" class="action-menu-item" role="menuitem" data-action="save-record" ${state.moveCount > 0 ? '' : 'disabled'}>保存当前棋谱</button>
         <button type="button" class="action-menu-item" role="menuitem" data-action="open-records">历史棋谱</button>
-        <button type="button" class="action-menu-item" role="menuitem" data-action="export-log">导出对局日志</button>
         <button type="button" class="action-menu-item" role="menuitem" data-action="open-rules">玩法规则</button>
         <div class="action-menu-divider"></div>
         <button type="button" class="action-menu-item" role="menuitem" data-action="online-disconnect">断开联机</button>
@@ -3046,9 +2955,7 @@ function renderActionMenu(state: GameState): string {
     }
       <button type="button" class="action-menu-item" role="menuitem" data-action="toggle-capture-hint">${store.captureHintEnabled ? '吃子提示：开' : '吃子提示：关'}</button>
       <button type="button" class="action-menu-item" role="menuitem" data-action="toggle-sound">${sound.enabled ? '音效：开' : '音效：关'}</button>
-      <button type="button" class="action-menu-item" role="menuitem" data-action="save-record" ${state.moveCount > 0 ? '' : 'disabled'}>保存当前棋谱</button>
       <button type="button" class="action-menu-item" role="menuitem" data-action="open-records">历史棋谱</button>
-      <button type="button" class="action-menu-item" role="menuitem" data-action="export-log">导出对局日志</button>
       <div class="action-menu-divider"></div>
       <button type="button" class="action-menu-item" role="menuitem" data-action="open-rules">玩法规则</button>
       <button type="button" class="action-menu-item" role="menuitem" data-action="go-home">返回首页</button>
@@ -3201,7 +3108,6 @@ function renderVictoryModal(state: GameState): string {
         <div class="modal-actions">
           <button type="button" class="icon-btn subtle" data-action="go-home">返回首页</button>
           ${state.moveCount > 0 ? `<button type="button" class="icon-btn" data-action="replay-current">复盘本局</button>` : ''}
-          <button type="button" class="icon-btn" data-action="export-log">导出日志</button>
           <button type="button" class="icon-btn" data-action="close-victory">查看棋盘</button>
           ${onlineActionHtml}
         </div>
@@ -3694,19 +3600,15 @@ function renderHomeView(): string {
 function renderHomeRecordsBanner(): string {
   const summaries = gameRecordRepo.getCachedSummaries();
   const snap = gameRecordRepo.getStatusSnapshot();
-  const countText = summaries.length > 0 ? `已收录 ${summaries.length} 局` : '暂无对局记录';
+  const countText = summaries.length > 0 ? `已自动记录 ${summaries.length} 局` : '完局自动记录';
   const envTag =
-    snap.env === 'toy'
-      ? snap.status === 'synced'
-        ? 'B站云存档'
-        : snap.status === 'syncing'
-          ? '云端同步中'
-          : snap.status === 'not_logged_in'
-            ? '未登录B站'
-            : 'B站云存档'
-      : snap.env === 'toy_preview'
-        ? '预览模式'
-        : '本地存档';
+    snap.status === 'syncing'
+      ? '云端加载中'
+      : snap.status === 'not_logged_in'
+        ? '未登录B站'
+        : snap.env === 'toy_preview'
+          ? '预览只读'
+          : 'B站云存档';
   const badgeTone =
     snap.env === 'toy' && snap.status === 'synced'
       ? 'cloud'
@@ -3771,7 +3673,7 @@ function renderRecordsModal(): string {
       ? `
         <div class="records-empty">
           <div class="records-empty-title">${allSummaries.length === 0 ? '还没有对局棋谱' : '该分类下暂无棋谱'}</div>
-          <p class="records-empty-desc">完成任意对局后将自动记录棋谱，也可在对局菜单中随时手动保存。</p>
+          <p class="records-empty-desc">完成任意对局后将自动保存棋谱至哔哩哔哩云存档。</p>
         </div>
       `
       : filtered
@@ -3781,12 +3683,6 @@ function renderRecordsModal(): string {
           const metaLine = formatRecordMetaLine(item);
           const timeText = formatRecordTimestamp(item.endedAt);
           const isLoading = store.records.loadingDetailId === item.id;
-          const syncTagHtml =
-            snap.env === 'local_only'
-              ? ''
-              : item.synced
-                ? `<span class="record-sync-tag synced" title="已同步至哔哩哔哩云存档">云存档</span>`
-                : `<span class="record-sync-tag pending" title="仅保存在本地，可点击右上角同步">本地</span>`;
           return `
             <article class="record-item" data-record-id="${escapeHtml(item.id)}">
               <div class="record-item-main" role="button" tabindex="0" data-action="replay-record" data-record-id="${escapeHtml(item.id)}">
@@ -3794,7 +3690,6 @@ function renderRecordsModal(): string {
                 <div class="record-item-info">
                   <div class="record-item-head">
                     <span class="record-item-title">${escapeHtml(title)}</span>
-                    ${syncTagHtml}
                   </div>
                   <div class="record-item-meta">${escapeHtml(metaLine)}</div>
                   <div class="record-item-time">${escapeHtml(timeText)}</div>
@@ -3808,20 +3703,16 @@ function renderRecordsModal(): string {
                   data-record-id="${escapeHtml(item.id)}"
                   ${isLoading ? 'disabled' : ''}
                 >${isLoading ? '加载中…' : '复盘'}</button>
-                <button
-                  type="button"
-                  class="icon-btn record-btn"
-                  data-action="export-record"
-                  data-record-id="${escapeHtml(item.id)}"
-                  ${isLoading ? 'disabled' : ''}
-                >导出</button>
-                <button
-                  type="button"
-                  class="icon-btn subtle record-btn record-btn-del"
-                  data-action="delete-record"
-                  data-record-id="${escapeHtml(item.id)}"
-                  aria-label="删除该局棋谱"
-                >删除</button>
+                ${snap.env === 'toy'
+                  ? `<button
+                      type="button"
+                      class="icon-btn subtle record-btn record-btn-del"
+                      data-action="delete-record"
+                      data-record-id="${escapeHtml(item.id)}"
+                      aria-label="删除该局棋谱"
+                    >删除</button>`
+                  : ''
+                }
               </div>
             </article>
           `;
@@ -3837,8 +3728,8 @@ function renderRecordsModal(): string {
             <span class="records-stats-sub">${statsText}</span>
           </div>
           <div class="records-header-actions">
-            ${snap.env !== 'local_only'
-              ? `<button type="button" class="icon-btn record-sync-btn" data-action="sync-records" ${snap.status === 'syncing' ? 'disabled' : ''}>${snap.status === 'syncing' ? '同步中…' : '同步云存档'}</button>`
+            ${snap.env !== 'unavailable'
+              ? `<button type="button" class="icon-btn record-sync-btn" data-action="refresh-records" ${snap.status === 'syncing' ? 'disabled' : ''}>${snap.status === 'syncing' ? '刷新中…' : '刷新'}</button>`
               : ''
             }
             <button type="button" class="icon-btn subtle online-close-btn" data-action="close-records">关闭</button>
@@ -3868,27 +3759,33 @@ function renderReplayPieceHtml(piece: Piece, state: GameState, revealDark: boole
     state.lastMove?.to.row === piece.row && state.lastMove?.to.col === piece.col;
 
   if (!piece.revealed) {
+    if (revealDark) {
+      const cls = [
+        'piece',
+        'revealed',
+        `owner-${piece.owner}`,
+        `type-${piece.type}`,
+        'xray-dark',
+        isLastTo ? 'last-moved-piece' : '',
+      ]
+        .filter(Boolean)
+        .join(' ');
+      const ariaLabel = `${piece.slotSide === 'red' ? '红' : '黑'}方暗子（实为${piece.owner === 'red' ? '红' : '黑'}${PIECE_LABELS[piece.owner][piece.type]}）`;
+      return `
+        <div class="${cls}" aria-label="${ariaLabel}">
+          <span class="piece-char">${PIECE_LABELS[piece.owner][piece.type]}</span>
+        </div>
+      `;
+    }
     const cls = [
       'piece',
       'dark',
       `slot-${piece.slotSide}`,
       isLastTo ? 'last-moved-piece' : '',
-      revealDark ? `xray-reveal xray-owner-${piece.owner}` : '',
     ]
       .filter(Boolean)
       .join(' ');
-    const ariaLabel = revealDark
-      ? `${piece.slotSide === 'red' ? '红' : '黑'}方暗子（实为${piece.owner === 'red' ? '红' : '黑'}${PIECE_LABELS[piece.owner][piece.type]}）`
-      : piece.slotSide === 'red'
-        ? '红方暗子'
-        : '黑方暗子';
-    if (revealDark) {
-      return `
-        <div class="${cls}" aria-label="${ariaLabel}">
-          <span class="piece-xray-char">${PIECE_LABELS[piece.owner][piece.type]}</span>
-        </div>
-      `;
-    }
+    const ariaLabel = piece.slotSide === 'red' ? '红方暗子' : '黑方暗子';
     return `<div class="${cls}" aria-label="${ariaLabel}"></div>`;
   }
 
@@ -4164,12 +4061,6 @@ function renderReplayView(replay: ReplayStoreState): string {
         <section class="replay-controls" aria-label="棋谱复盘控制栏">
           <div class="replay-step-info">
             <span class="replay-step-text">${escapeHtml(stepDesc)}</span>
-            <button
-              type="button"
-              class="replay-export-link"
-              data-action="replay-export-current"
-              title="导出完整文本棋谱"
-            >导出</button>
           </div>
           <div class="replay-slider-row">
             <input
@@ -4373,7 +4264,7 @@ function renderOnlineBanner(): string {
   if (o.desynced) {
     return `
       <div class="online-banner tone-warn" role="status" aria-live="polite">
-        <span class="online-banner-text">双方局面校验不一致，建议导出日志并重新开局</span>
+        <span class="online-banner-text">双方局面校验不一致，建议重新开局</span>
       </div>
     `;
   }
@@ -4967,14 +4858,6 @@ document.addEventListener('click', (ev) => {
     case 'restart':
       resetGame();
       break;
-    case 'export-log':
-      store.showMenu = false;
-      exportGameLog();
-      break;
-    case 'save-record':
-      store.showMenu = false;
-      saveCurrentGameManually();
-      break;
     case 'open-records':
       openRecordsModal();
       break;
@@ -4982,8 +4865,8 @@ document.addEventListener('click', (ev) => {
       store.records.showModal = false;
       render();
       break;
-    case 'sync-records':
-      void gameRecordRepo.syncNow().then(() => {
+    case 'refresh-records':
+      void gameRecordRepo.refreshFromCloud().then(() => {
         const snap = gameRecordRepo.getStatusSnapshot();
         showToast(snap.message);
       });
@@ -5008,13 +4891,6 @@ document.addEventListener('click', (ev) => {
       const recordId = actionEl.dataset.recordId;
       if (recordId) {
         handleOpenRecordReplay(recordId);
-      }
-      break;
-    }
-    case 'export-record': {
-      const recordId = actionEl.dataset.recordId;
-      if (recordId) {
-        handleExportRecordById(recordId);
       }
       break;
     }
@@ -5085,17 +4961,6 @@ document.addEventListener('click', (ev) => {
       }
       break;
     }
-    case 'replay-export-current':
-      if (store.replay) {
-        try {
-          const { filename, content } = exportGameRecordAsLogText(store.replay.record);
-          downloadTextFile(filename, content);
-          showToast(`已导出棋谱：${filename}`);
-        } catch {
-          showToast('导出棋谱失败');
-        }
-      }
-      break;
   }
 });
 

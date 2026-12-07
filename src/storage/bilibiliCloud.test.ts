@@ -9,25 +9,8 @@ import {
   isNotLoggedInError,
   isRateLimitError,
   type BilibiliToyCloudApi,
-  type StorageLike,
 } from './bilibiliCloud';
 import { createGameRecord, type GameRecord } from './gameRecord';
-
-class MemoryStorage implements StorageLike {
-  private map = new Map<string, string>();
-
-  getItem(key: string): string | null {
-    return this.map.has(key) ? this.map.get(key)! : null;
-  }
-
-  setItem(key: string, value: string): void {
-    this.map.set(key, value);
-  }
-
-  removeItem(key: string): void {
-    this.map.delete(key);
-  }
-}
 
 function createMockToyCloud() {
   const store = new Map<string, string>();
@@ -91,11 +74,9 @@ describe('哔哩哔哩云存档棋谱仓库 (bilibiliCloud)', () => {
 
   it('在 B站 Toy 环境下保存棋谱会以单次批量 setCloudStorage 写入索引与详情', async () => {
     const cloud = createMockToyCloud();
-    const local = new MemoryStorage();
     const repo = new GameRecordRepository({
       toyApi: cloud.api,
       envMode: 'toy',
-      localStorage: local,
       sleep: async () => {},
     });
 
@@ -104,9 +85,8 @@ describe('哔哩哔哩云存档棋谱仓库 (bilibiliCloud)', () => {
 
     const rec = makeSampleRecord('rec_1', 1_700_000_001_000);
     const res = await repo.saveRecord(rec);
-    expect(res).toEqual({ savedLocally: true, syncedToCloud: true, status: 'synced' });
+    expect(res).toEqual({ syncedToCloud: true, status: 'synced' });
 
-    // 单次批量写入包含索引键与棋谱详情键
     expect(cloud.setCalls).toHaveLength(1);
     expect(Object.keys(cloud.setCalls[0]).sort()).toEqual(
       [CLOUD_INDEX_KEY, cloudRecordKey('rec_1')].sort()
@@ -115,32 +95,27 @@ describe('哔哩哔哩云存档棋谱仓库 (bilibiliCloud)', () => {
     const summaries = repo.getCachedSummaries();
     expect(summaries).toHaveLength(1);
     expect(summaries[0].id).toBe('rec_1');
-    expect(summaries[0].synced).toBe(true);
   });
 
-  it('跨设备场景：新设备可从 B站云存档拉取列表并按需加载棋谱详情，二次读取命中本地缓存', async () => {
+  it('跨设备场景：新设备可从 B站云存档拉取列表并按需加载棋谱详情，二次读取命中内存缓存', async () => {
     const cloud = createMockToyCloud();
     const deviceA = new GameRecordRepository({
       toyApi: cloud.api,
       envMode: 'toy',
-      localStorage: new MemoryStorage(),
       sleep: async () => {},
     });
     await deviceA.loadIndex();
     const rec = makeSampleRecord('rec_cross', 1_700_000_010_000, 42);
     await deviceA.saveRecord(rec);
 
-    // 设备 B 拥有全新空白 localStorage
     const deviceB = new GameRecordRepository({
       toyApi: cloud.api,
       envMode: 'toy',
-      localStorage: new MemoryStorage(),
       sleep: async () => {},
     });
     const listB = await deviceB.loadIndex();
     expect(listB).toHaveLength(1);
     expect(listB[0].id).toBe('rec_cross');
-    expect(listB[0].synced).toBe(true);
 
     const getCountBeforeDetail = cloud.getCalls.length;
     const detail1 = await deviceB.loadRecordDetail('rec_cross');
@@ -149,34 +124,30 @@ describe('哔哩哔哩云存档棋谱仓库 (bilibiliCloud)', () => {
     expect(detail1!.mv).toBe(rec.mv);
     expect(cloud.getCalls.length).toBe(getCountBeforeDetail + 1);
 
-    // 再次加载直接走本地缓存，不额外请求云端
+    // 再次读取命中内存缓存，不再请求云端
     const detail2 = await deviceB.loadRecordDetail('rec_cross');
     expect(detail2?.id).toBe('rec_cross');
     expect(cloud.getCalls.length).toBe(getCountBeforeDetail + 1);
   });
 
-  it('多端防覆盖：新设备在未曾拉取索引前直接保存新局，会先合并云端已有棋谱而非覆写', async () => {
+  it('多端防覆盖：新设备在未拉取索引前直接保存新局，会先合并云端已有棋谱而非覆写', async () => {
     const cloud = createMockToyCloud();
     const deviceA = new GameRecordRepository({
       toyApi: cloud.api,
       envMode: 'toy',
-      localStorage: new MemoryStorage(),
       sleep: async () => {},
     });
     await deviceA.loadIndex();
     await deviceA.saveRecord(makeSampleRecord('rec_a', 1_700_000_001_000, 1));
 
-    // 设备 B 未调用 loadIndex() 直接保存 rec_b
     const deviceB = new GameRecordRepository({
       toyApi: cloud.api,
       envMode: 'toy',
-      localStorage: new MemoryStorage(),
       sleep: async () => {},
     });
     await deviceB.saveRecord(makeSampleRecord('rec_b', 1_700_000_002_000, 2));
 
-    const summariesB = deviceB.getCachedSummaries();
-    expect(summariesB.map((s) => s.id)).toEqual(['rec_b', 'rec_a']);
+    expect(deviceB.getCachedSummaries().map((s) => s.id)).toEqual(['rec_b', 'rec_a']);
   });
 
   it('超过上限时自动淘汰最旧棋谱并调用 removeCloudStorage 清理旧云端键', async () => {
@@ -184,7 +155,6 @@ describe('哔哩哔哩云存档棋谱仓库 (bilibiliCloud)', () => {
     const repo = new GameRecordRepository({
       toyApi: cloud.api,
       envMode: 'toy',
-      localStorage: new MemoryStorage(),
       maxRecords: 2,
       sleep: async () => {},
     });
@@ -194,7 +164,6 @@ describe('哔哩哔哩云存档棋谱仓库 (bilibiliCloud)', () => {
     await repo.saveRecord(makeSampleRecord('rec_mid', 1_700_000_002_000, 2));
     await repo.saveRecord(makeSampleRecord('rec_new', 1_700_000_003_000, 3));
 
-    // 等待微任务队列中的异步旧键清理完成
     await Promise.resolve();
 
     expect(repo.getCachedSummaries().map((s) => s.id)).toEqual(['rec_new', 'rec_mid']);
@@ -218,7 +187,6 @@ describe('哔哩哔哩云存档棋谱仓库 (bilibiliCloud)', () => {
     const repo = new GameRecordRepository({
       toyApi: cloud.api,
       envMode: 'toy',
-      localStorage: new MemoryStorage(),
       backoffBaseMs: 100,
       maxRateLimitRetries: 2,
       sleep: async (ms) => {
@@ -233,25 +201,16 @@ describe('哔哩哔哩云存档棋谱仓库 (bilibiliCloud)', () => {
     expect(delays).toEqual([100, 200]);
   });
 
-  it('未登录 B站 (-101) 时快速降级到本地存档且不重试，并可后续手动同步', async () => {
+  it('未登录 B站 (-101) 时快速返回未登录状态且不触发重试', async () => {
     const delays: number[] = [];
     const cloud = createMockToyCloud();
-    let loggedIn = false;
-    const origGet = cloud.api.getCloudStorage;
-    const origSet = cloud.api.setCloudStorage;
-    cloud.api.getCloudStorage = vi.fn(async (keys?: string[]) => {
-      if (!loggedIn) throw { type: 'not_logged_in', code: TOY_NOT_LOGGED_IN_CODE };
-      return origGet(keys);
-    });
-    cloud.api.setCloudStorage = vi.fn(async (items: Record<string, string>) => {
-      if (!loggedIn) throw { type: 'not_logged_in', code: TOY_NOT_LOGGED_IN_CODE };
-      return origSet(items);
+    cloud.api.getCloudStorage = vi.fn(async () => {
+      throw { type: 'not_logged_in', code: TOY_NOT_LOGGED_IN_CODE };
     });
 
     const repo = new GameRecordRepository({
       toyApi: cloud.api,
       envMode: 'toy',
-      localStorage: new MemoryStorage(),
       backoffBaseMs: 100,
       sleep: async (ms) => {
         delays.push(ms);
@@ -259,24 +218,16 @@ describe('哔哩哔哩云存档棋谱仓库 (bilibiliCloud)', () => {
     });
 
     const res = await repo.saveRecord(makeSampleRecord('rec_guest', 1_700_000_006_000));
-    expect(res).toEqual({ savedLocally: true, syncedToCloud: false, status: 'not_logged_in' });
+    expect(res).toEqual({ syncedToCloud: false, status: 'not_logged_in' });
     expect(delays).toEqual([]);
-    expect(repo.getCachedSummaries()[0].synced).toBe(false);
-
-    // 登录后手动点击同步，批量补传未同步记录
-    loggedIn = true;
-    const syncedList = await repo.syncNow();
-    expect(syncedList).toHaveLength(1);
-    expect(syncedList[0].synced).toBe(true);
-    expect(cloud.store.has(cloudRecordKey('rec_guest'))).toBe(true);
+    expect(repo.getCachedSummaries()).toHaveLength(0);
   });
 
-  it('预览模式允许读取云存档，但写入仅落本地而不触发预览写错误', async () => {
+  it('预览模式允许读取云存档，不执行写入且返回只读状态', async () => {
     const cloud = createMockToyCloud();
     const repo = new GameRecordRepository({
       toyApi: cloud.api,
       envMode: 'toy_preview',
-      localStorage: new MemoryStorage(),
       sleep: async () => {},
     });
 
@@ -284,38 +235,32 @@ describe('哔哩哔哩云存档棋谱仓库 (bilibiliCloud)', () => {
     expect(cloud.getCalls).toHaveLength(1);
 
     const res = await repo.saveRecord(makeSampleRecord('rec_preview', 1_700_000_007_000));
-    expect(res).toEqual({ savedLocally: true, syncedToCloud: false, status: 'preview_readonly' });
+    expect(res).toEqual({ syncedToCloud: false, status: 'preview_readonly' });
     expect(cloud.setCalls).toHaveLength(0);
-    expect(repo.getCachedSummaries()).toHaveLength(1);
   });
 
-  it('非 B站 Toy 环境降级为纯本地存档，支持增查删完整闭环', async () => {
-    const local = new MemoryStorage();
+  it('非 B站 Toy 环境返回 unavailable 且不抛异常', async () => {
     const repo = new GameRecordRepository({
       toyApi: null,
-      envMode: 'local_only',
-      localStorage: local,
+      envMode: 'unavailable',
     });
 
-    const rec = makeSampleRecord('rec_local', 1_700_000_008_000);
-    const saveRes = await repo.saveRecord(rec);
-    expect(saveRes).toEqual({ savedLocally: true, syncedToCloud: false, status: 'local_only' });
-    expect(repo.getCachedSummaries()).toHaveLength(1);
-
-    const loaded = await repo.loadRecordDetail('rec_local');
-    expect(loaded?.id).toBe('rec_local');
-
-    const delRes = await repo.deleteRecord('rec_local');
-    expect(delRes).toEqual({ deletedFromCloud: false, status: 'local_only' });
-    expect(repo.getCachedSummaries()).toHaveLength(0);
+    expect(await repo.loadIndex()).toEqual([]);
+    expect(await repo.saveRecord(makeSampleRecord('rec_unavail', 1_700_000_008_000))).toEqual({
+      syncedToCloud: false,
+      status: 'unavailable',
+    });
+    expect(await repo.deleteRecord('rec_unavail')).toEqual({
+      deletedFromCloud: false,
+      status: 'unavailable',
+    });
   });
 
-  it('删除棋谱会同步更新云端索引并移除对应详情键', async () => {
+  it('删除棋谱会同步更新云端索引并移除对应详情键，手动刷新可拉取最新列表', async () => {
     const cloud = createMockToyCloud();
     const repo = new GameRecordRepository({
       toyApi: cloud.api,
       envMode: 'toy',
-      localStorage: new MemoryStorage(),
       sleep: async () => {},
     });
     await repo.loadIndex();
@@ -326,5 +271,8 @@ describe('哔哩哔哩云存档棋谱仓库 (bilibiliCloud)', () => {
     expect(delRes).toEqual({ deletedFromCloud: true, status: 'synced' });
     expect(repo.getCachedSummaries()).toHaveLength(0);
     expect(cloud.store.has(cloudRecordKey('rec_del'))).toBe(false);
+
+    const refreshed = await repo.refreshFromCloud();
+    expect(refreshed).toEqual([]);
   });
 });

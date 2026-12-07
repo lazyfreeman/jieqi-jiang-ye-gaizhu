@@ -1,8 +1,7 @@
 import {
   parseGameRecord,
   parseGameRecordSummary,
-  stripLocalRecordFields,
-  stripLocalSummaryFields,
+  serializeGameRecord,
   toGameRecordSummary,
   type GameRecord,
   type GameRecordSummary,
@@ -33,16 +32,16 @@ declare global {
   }
 }
 
-export type CloudEnvMode = 'toy' | 'toy_preview' | 'local_only';
+export type CloudEnvMode = 'toy' | 'toy_preview' | 'unavailable';
 
 export type CloudSyncStatus =
   | 'idle'
   | 'syncing'
   | 'synced'
-  | 'local_only'
   | 'preview_readonly'
   | 'not_logged_in'
   | 'rate_limited'
+  | 'unavailable'
   | 'error';
 
 export interface CloudStatusSnapshot {
@@ -50,13 +49,6 @@ export interface CloudStatusSnapshot {
   status: CloudSyncStatus;
   message: string;
   lastSyncedAt: number | null;
-  unsyncedCount: number;
-}
-
-export interface StorageLike {
-  getItem(key: string): string | null;
-  setItem(key: string, value: string): void;
-  removeItem(key: string): void;
 }
 
 export interface GameRecordRepositoryOptions {
@@ -64,8 +56,6 @@ export interface GameRecordRepositoryOptions {
   toyApi?: BilibiliToyCloudApi | null;
   /** 注入环境模式（主要用于单元测试；缺省自动检测） */
   envMode?: CloudEnvMode;
-  /** 注入本地存储（缺省使用 window.localStorage） */
-  localStorage?: StorageLike | null;
   /** 最大保留棋谱条数，默认 30 */
   maxRecords?: number;
   /** 限流退避重试基础等待毫秒数，默认 800 */
@@ -78,21 +68,14 @@ export interface GameRecordRepositoryOptions {
 
 export const CLOUD_INDEX_KEY = 'jieqi_rec_idx';
 export const CLOUD_RECORD_KEY_PREFIX = 'jieqi_rec_';
-export const LOCAL_INDEX_KEY = 'jieqi_local_rec_idx_v1';
-export const LOCAL_RECORD_KEY_PREFIX = 'jieqi_local_rec_v1_';
 export const DEFAULT_MAX_RECORDS = 30;
 /** 哔哩哔哩 Toy 平台云存储 / 排行榜共享额度限流错误码 */
 export const TOY_RATE_LIMIT_ERROR_CODE = 307044;
 /** 哔哩哔哩未登录业务码 */
 export const TOY_NOT_LOGGED_IN_CODE = -101;
-const MAX_BATCH_UPLOAD_EXTRAS = 6;
 
 export function cloudRecordKey(id: string): string {
   return `${CLOUD_RECORD_KEY_PREFIX}${id}`;
-}
-
-function localRecordKey(id: string): string {
-  return `${LOCAL_RECORD_KEY_PREFIX}${id}`;
 }
 
 export function isRateLimitError(err: unknown): boolean {
@@ -153,19 +136,19 @@ export function detectToyCloudEnvironment(): {
   api: BilibiliToyCloudApi | null;
 } {
   if (typeof window === 'undefined') {
-    return { env: 'local_only', api: null };
+    return { env: 'unavailable', api: null };
   }
   const api = hasValidToyCloudApi(window.toy) ? window.toy : null;
   if (!api) {
-    return { env: 'local_only', api: null };
+    return { env: 'unavailable', api: null };
   }
 
   // toy-sdk.js 的云存储通过 iframe -> parent postMessage RPC 通信；
-  // 若不在容器 iframe 内且无 __TOY_META__，直接走本地模式，避免 10s 握手超时
+  // 若不在容器 iframe 内且无 __TOY_META__，避免 10s 握手超时
   const inContainer =
     isRunningInIframe() || (typeof window.__TOY_META__ === 'object' && window.__TOY_META__ !== null);
   if (!inContainer) {
-    return { env: 'local_only', api: null };
+    return { env: 'unavailable', api: null };
   }
 
   const pathname = window.location?.pathname ?? '';
@@ -176,15 +159,6 @@ export function detectToyCloudEnvironment(): {
   return { env: 'toy', api };
 }
 
-function getDefaultLocalStorage(): StorageLike | null {
-  if (typeof window === 'undefined') return null;
-  try {
-    return window.localStorage;
-  } catch {
-    return null;
-  }
-}
-
 function sortSummariesNewestFirst(list: GameRecordSummary[]): GameRecordSummary[] {
   return [...list].sort((a, b) => {
     if (b.endedAt !== a.endedAt) return b.endedAt - a.endedAt;
@@ -193,7 +167,7 @@ function sortSummariesNewestFirst(list: GameRecordSummary[]): GameRecordSummary[
   });
 }
 
-function parseIndexJson(raw: string | undefined | null, markSynced?: boolean): GameRecordSummary[] {
+function parseIndexJson(raw: string | undefined | null): GameRecordSummary[] {
   if (!raw) return [];
   try {
     const parsed = JSON.parse(raw) as unknown;
@@ -205,11 +179,7 @@ function parseIndexJson(raw: string | undefined | null, markSynced?: boolean): G
     const results: GameRecordSummary[] = [];
     for (let i = 0; i < arr.length; i++) {
       const item = parseGameRecordSummary(arr[i]);
-      if (!item) continue;
-      if (markSynced !== undefined) {
-        item.synced = markSynced;
-      }
-      results.push(item);
+      if (item) results.push(item);
     }
     return sortSummariesNewestFirst(results);
   } catch {
@@ -218,17 +188,12 @@ function parseIndexJson(raw: string | undefined | null, markSynced?: boolean): G
 }
 
 function serializeCloudIndex(summaries: GameRecordSummary[]): string {
-  return JSON.stringify(summaries.map(stripLocalSummaryFields));
-}
-
-function serializeLocalIndex(summaries: GameRecordSummary[]): string {
   return JSON.stringify(summaries.map(toGameRecordSummary));
 }
 
 export class GameRecordRepository {
   private readonly injectedApi?: BilibiliToyCloudApi | null;
   private readonly injectedEnv?: CloudEnvMode;
-  private readonly storage: StorageLike | null;
   private readonly maxRecords: number;
   private readonly backoffBaseMs: number;
   private readonly maxRateLimitRetries: number;
@@ -236,7 +201,6 @@ export class GameRecordRepository {
 
   private indexCache: GameRecordSummary[] = [];
   private detailCache = new Map<string, GameRecord>();
-  private hasLoadedLocal = false;
   private hasLoadedCloud = false;
   private cloudLoadInFlight: Promise<GameRecordSummary[]> | null = null;
   private status: CloudSyncStatus = 'idle';
@@ -247,8 +211,6 @@ export class GameRecordRepository {
   constructor(options: GameRecordRepositoryOptions = {}) {
     this.injectedApi = options.toyApi;
     this.injectedEnv = options.envMode;
-    this.storage =
-      options.localStorage !== undefined ? options.localStorage : getDefaultLocalStorage();
     this.maxRecords = Math.max(1, options.maxRecords ?? DEFAULT_MAX_RECORDS);
     this.backoffBaseMs = Math.max(0, options.backoffBaseMs ?? 800);
     this.maxRateLimitRetries = Math.max(0, options.maxRateLimitRetries ?? 2);
@@ -275,71 +237,10 @@ export class GameRecordRepository {
   private resolveEnv(): { env: CloudEnvMode; api: BilibiliToyCloudApi | null } {
     if (this.injectedApi !== undefined || this.injectedEnv !== undefined) {
       const api = this.injectedApi ?? null;
-      const env = this.injectedEnv ?? (api ? 'toy' : 'local_only');
+      const env = this.injectedEnv ?? (api ? 'toy' : 'unavailable');
       return { env, api };
     }
     return detectToyCloudEnvironment();
-  }
-
-  private ensureLocalLoaded(): void {
-    if (this.hasLoadedLocal) return;
-    this.hasLoadedLocal = true;
-    if (!this.storage) {
-      this.indexCache = [];
-      return;
-    }
-    try {
-      const raw = this.storage.getItem(LOCAL_INDEX_KEY);
-      this.indexCache = parseIndexJson(raw).slice(0, this.maxRecords);
-    } catch {
-      this.indexCache = [];
-    }
-  }
-
-  private persistLocalIndex(): void {
-    if (!this.storage) return;
-    try {
-      this.storage.setItem(LOCAL_INDEX_KEY, serializeLocalIndex(this.indexCache));
-    } catch {
-      // 忽略隐私模式或配额异常
-    }
-  }
-
-  private persistLocalDetail(record: GameRecord): void {
-    this.detailCache.set(record.id, record);
-    if (!this.storage) return;
-    try {
-      this.storage.setItem(localRecordKey(record.id), JSON.stringify(record));
-    } catch {
-      // 忽略本地配额异常
-    }
-  }
-
-  private readLocalDetail(id: string): GameRecord | null {
-    const cached = this.detailCache.get(id);
-    if (cached) return cached;
-    if (!this.storage) return null;
-    try {
-      const raw = this.storage.getItem(localRecordKey(id));
-      if (!raw) return null;
-      const parsed = parseGameRecord(JSON.parse(raw) as unknown);
-      if (parsed) {
-        this.detailCache.set(id, parsed);
-      }
-      return parsed;
-    } catch {
-      return null;
-    }
-  }
-
-  private removeLocalDetail(id: string): void {
-    this.detailCache.delete(id);
-    if (!this.storage) return;
-    try {
-      this.storage.removeItem(localRecordKey(id));
-    } catch {
-      // ignore
-    }
   }
 
   private updateStatus(status: CloudSyncStatus, message: string): void {
@@ -349,7 +250,7 @@ export class GameRecordRepository {
   }
 
   /**
-   * 指数退避包装（使用递归而非 for/while 循环，既符合官方 307044 退避规范，又避免静态工具误报循环调用）
+   * 指数退避包装（使用递归而非 for/while 循环，符合官方 307044 退避规范且避免静态扫描误报）
    */
   private executeWithBackoff<T>(operation: () => Promise<T>, attemptIndex = 0): Promise<T> {
     return operation().catch((error: unknown) => {
@@ -369,34 +270,30 @@ export class GameRecordRepository {
       return 'rate_limited';
     }
     if (isNotLoggedInError(error)) {
-      this.updateStatus('not_logged_in', '未登录哔哩哔哩账号，棋谱仅保存在本地');
+      this.updateStatus('not_logged_in', '请登录哔哩哔哩账号以使用云存档');
       return 'not_logged_in';
     }
     if (isPreviewWriteRejectedError(error)) {
-      this.updateStatus('preview_readonly', '预览模式不支持写入云存档，已暂存本地');
+      this.updateStatus('preview_readonly', '预览模式不支持写入云存档，正式上线后自动保存');
       return 'preview_readonly';
     }
-    this.updateStatus('error', `${actionLabel}失败，棋谱已保存在本地`);
+    this.updateStatus('error', `${actionLabel}失败，请稍后重试`);
     return 'error';
   }
 
   getCachedSummaries(): GameRecordSummary[] {
-    this.ensureLocalLoaded();
     return this.indexCache.map(toGameRecordSummary);
   }
 
   getStatusSnapshot(): CloudStatusSnapshot {
-    this.ensureLocalLoaded();
     const { env } = this.resolveEnv();
-    const unsyncedCount = this.indexCache.filter((item) => item.synced !== true).length;
 
-    if (env === 'local_only') {
+    if (env === 'unavailable') {
       return {
         env,
-        status: 'local_only',
-        message: '本地存档模式（在 B站 Toy 中游玩自动同步云存档）',
+        status: 'unavailable',
+        message: '请在哔哩哔哩 Toy 中游玩以使用云存档',
         lastSyncedAt: this.lastSyncedAt,
-        unsyncedCount,
       };
     }
 
@@ -404,17 +301,14 @@ export class GameRecordRepository {
       return {
         env,
         status: 'preview_readonly',
-        message: '预览模式（云存档只读，新对局暂存本地）',
+        message: '预览模式（云存档只读，正式上线后自动保存）',
         lastSyncedAt: this.lastSyncedAt,
-        unsyncedCount,
       };
     }
 
     const defaultMsg =
       this.status === 'synced'
-        ? unsyncedCount > 0
-          ? `B站云存档已连接（${unsyncedCount} 局待同步）`
-          : '已连接哔哩哔哩云存档'
+        ? '已连接哔哩哔哩云存档'
         : this.status === 'syncing'
           ? '正在同步哔哩哔哩云存档…'
           : '哔哩哔哩云存档';
@@ -424,47 +318,17 @@ export class GameRecordRepository {
       status: this.status,
       message: this.statusMessage || defaultMsg,
       lastSyncedAt: this.lastSyncedAt,
-      unsyncedCount,
     };
   }
 
-  private mergeSummaries(
-    cloudList: GameRecordSummary[],
-    localList: GameRecordSummary[]
-  ): { merged: GameRecordSummary[]; evictedIds: string[] } {
-    const byId = new Map<string, GameRecordSummary>();
-
-    for (let i = 0; i < localList.length; i++) {
-      const item = toGameRecordSummary(localList[i]);
-      byId.set(item.id, item);
-    }
-
-    for (let i = 0; i < cloudList.length; i++) {
-      const cloudItem = toGameRecordSummary(cloudList[i]);
-      cloudItem.synced = true;
-      const existing = byId.get(cloudItem.id);
-      if (!existing || cloudItem.endedAt >= existing.endedAt) {
-        byId.set(cloudItem.id, cloudItem);
-      } else {
-        existing.synced = true;
-      }
-    }
-
-    const sorted = sortSummariesNewestFirst(Array.from(byId.values()));
-    const kept = sorted.slice(0, this.maxRecords);
-    const evictedIds = sorted.slice(this.maxRecords).map((item) => item.id);
-    return { merged: kept, evictedIds };
-  }
-
   /**
-   * 拉取棋谱索引（首次自动拉取一次云端索引，后续默认使用内存/本地缓存，不轮询）
+   * 拉取云端棋谱索引（首次自动拉取一次，后续复用内存缓存，不轮询；传 forceCloud 可手动刷新）
    */
   async loadIndex(options: { forceCloud?: boolean } = {}): Promise<GameRecordSummary[]> {
-    this.ensureLocalLoaded();
     const { env, api } = this.resolveEnv();
 
-    if (env === 'local_only' || !api) {
-      this.updateStatus('local_only', '本地存档模式（在 B站 Toy 中游玩自动同步云存档）');
+    if (env === 'unavailable' || !api) {
+      this.updateStatus('unavailable', '请在哔哩哔哩 Toy 中游玩以使用云存档');
       return this.getCachedSummaries();
     }
 
@@ -476,23 +340,24 @@ export class GameRecordRepository {
       return this.cloudLoadInFlight;
     }
 
-    this.updateStatus('syncing', '正在同步哔哩哔哩云存档…');
+    this.updateStatus('syncing', '正在加载哔哩哔哩云存档…');
 
     const task = this.executeWithBackoff(() => api.getCloudStorage([CLOUD_INDEX_KEY]))
       .then((res) => {
-        const cloudList = parseIndexJson(res?.[CLOUD_INDEX_KEY], true);
-        const { merged, evictedIds } = this.mergeSummaries(cloudList, this.indexCache);
-        this.indexCache = merged;
-        for (let i = 0; i < evictedIds.length; i++) {
-          this.removeLocalDetail(evictedIds[i]);
+        const cloudList = parseIndexJson(res?.[CLOUD_INDEX_KEY]).slice(0, this.maxRecords);
+        this.indexCache = cloudList;
+        const validIds = new Set(cloudList.map((item) => item.id));
+        for (const cachedId of Array.from(this.detailCache.keys())) {
+          if (!validIds.has(cachedId)) {
+            this.detailCache.delete(cachedId);
+          }
         }
-        this.persistLocalIndex();
         this.hasLoadedCloud = true;
         this.lastSyncedAt = Date.now();
         if (env === 'toy_preview') {
-          this.updateStatus('preview_readonly', '预览模式（已读取云存档，新对局暂存本地）');
+          this.updateStatus('preview_readonly', '预览模式（云存档只读，正式上线后自动保存）');
         } else {
-          this.updateStatus('synced', '已同步哔哩哔哩云存档');
+          this.updateStatus('synced', '已连接哔哩哔哩云存档');
         }
         return this.getCachedSummaries();
       })
@@ -508,131 +373,89 @@ export class GameRecordRepository {
     return task;
   }
 
+  private purgeCachedDetails(ids: string[]): void {
+    for (let i = 0; i < ids.length; i++) {
+      this.detailCache.delete(ids[i]);
+    }
+  }
+
+  private scheduleEvictedCloudCleanup(api: BilibiliToyCloudApi, evictedKeys: string[]): void {
+    if (evictedKeys.length === 0) return;
+    void this.executeWithBackoff(() => api.removeCloudStorage(evictedKeys)).catch(() => {
+      // 清理超限旧键失败不影响本次保存
+    });
+  }
+
   /**
-   * 保存一局棋谱（先落本地缓存；首次写入云端前会先拉取一次云端索引合并，防止多端覆盖）
+   * 自动保存一局已结束棋谱到哔哩哔哩云存档（单次批量写入索引与详情，首次写入前先拉取云端索引防止多端覆盖）
    */
   async saveRecord(record: GameRecord): Promise<{
-    savedLocally: boolean;
     syncedToCloud: boolean;
     status: CloudSyncStatus;
   }> {
-    this.ensureLocalLoaded();
     const { env, api } = this.resolveEnv();
 
-    const localRecord: GameRecord = {
-      ...record,
-      synced: false,
-    };
-    const summary = toGameRecordSummary(localRecord);
-
-    // 先即时落本地，确保不丢数据
-    const withoutSameInitial = this.indexCache.filter((item) => item.id !== summary.id);
-    const initialSorted = sortSummariesNewestFirst([summary, ...withoutSameInitial]);
-    const initialKept = initialSorted.slice(0, this.maxRecords);
-    const initialEvicted = initialSorted.slice(this.maxRecords).map((item) => item.id);
-
-    this.indexCache = initialKept;
-    this.persistLocalDetail(localRecord);
-    for (let i = 0; i < initialEvicted.length; i++) {
-      this.removeLocalDetail(initialEvicted[i]);
-    }
-    this.persistLocalIndex();
-    this.notify();
-
-    if (env === 'local_only' || !api) {
-      this.updateStatus('local_only', '棋谱已保存到本地');
-      return { savedLocally: true, syncedToCloud: false, status: 'local_only' };
+    if (env === 'unavailable' || !api) {
+      this.updateStatus('unavailable', '请在哔哩哔哩 Toy 中游玩以使用云存档');
+      return { syncedToCloud: false, status: 'unavailable' };
     }
 
     if (env === 'toy_preview') {
-      this.updateStatus('preview_readonly', '预览模式不支持写入云存档，棋谱已暂存本地');
-      return { savedLocally: true, syncedToCloud: false, status: 'preview_readonly' };
+      this.updateStatus('preview_readonly', '预览模式不支持写入云存档，正式上线后自动保存');
+      return { syncedToCloud: false, status: 'preview_readonly' };
     }
 
-    // 多端防覆盖：若尚未读取过云端索引，先拉取一次云端索引与本地合并
-    let evictedIds = [...initialEvicted];
-    if (!this.hasLoadedCloud) {
-      try {
-        const res = await this.executeWithBackoff(() => api.getCloudStorage([CLOUD_INDEX_KEY]));
-        const cloudList = parseIndexJson(res?.[CLOUD_INDEX_KEY], true);
-        const { merged, evictedIds: mergeEvicted } = this.mergeSummaries(cloudList, this.indexCache);
-        this.indexCache = merged;
-        for (let i = 0; i < mergeEvicted.length; i++) {
-          this.removeLocalDetail(mergeEvicted[i]);
-        }
-        evictedIds = Array.from(new Set([...evictedIds, ...mergeEvicted]));
-        this.persistLocalIndex();
-        this.hasLoadedCloud = true;
-      } catch (error: unknown) {
-        // 拉取云端索引失败时不贸然覆写云端索引，保留本地待同步状态
-        const failedStatus = this.handleCloudError(error, '同步云存档');
-        return { savedLocally: true, syncedToCloud: false, status: failedStatus };
-      }
-    }
-
-    // 打包单次批量写入：最新索引 + 当前棋谱 + 顺带补传少量未同步本地棋谱
-    const batchItems: Record<string, string> = {};
-    const batchRecordIds: string[] = [record.id];
-    batchItems[cloudRecordKey(record.id)] = JSON.stringify(stripLocalRecordFields(record));
-
-    let extraCount = 0;
-    for (let i = 0; i < this.indexCache.length && extraCount < MAX_BATCH_UPLOAD_EXTRAS; i++) {
-      const item = this.indexCache[i];
-      if (item.id === record.id || item.synced === true) continue;
-      const detail = this.readLocalDetail(item.id);
-      if (!detail) continue;
-      batchItems[cloudRecordKey(item.id)] = JSON.stringify(stripLocalRecordFields(detail));
-      batchRecordIds.push(item.id);
-      extraCount++;
-    }
-    batchItems[CLOUD_INDEX_KEY] = serializeCloudIndex(this.indexCache);
-
-    this.updateStatus('syncing', '正在保存棋谱到哔哩哔哩云存档…');
+    this.updateStatus('syncing', '正在自动保存棋谱至哔哩哔哩云存档…');
 
     try {
+      // 多端防覆盖：若本会话尚未读取过云端索引，先拉取一次再合并
+      let baseIndex = this.indexCache;
+      if (!this.hasLoadedCloud) {
+        const res = await this.executeWithBackoff(() => api.getCloudStorage([CLOUD_INDEX_KEY]));
+        baseIndex = parseIndexJson(res?.[CLOUD_INDEX_KEY]);
+        this.hasLoadedCloud = true;
+      }
+
+      const cleanRecord = serializeGameRecord(record);
+      const summary = toGameRecordSummary(cleanRecord);
+      const withoutSame = baseIndex.filter((item) => item.id !== summary.id);
+      const nextSorted = sortSummariesNewestFirst([summary, ...withoutSame]);
+      const kept = nextSorted.slice(0, this.maxRecords);
+      const evictedIds = nextSorted.slice(this.maxRecords).map((item) => item.id);
+
+      const batchItems: Record<string, string> = {
+        [CLOUD_INDEX_KEY]: serializeCloudIndex(kept),
+        [cloudRecordKey(cleanRecord.id)]: JSON.stringify(cleanRecord),
+      };
+
       await this.executeWithBackoff(() => api.setCloudStorage(batchItems));
 
-      const uploadedSet = new Set(batchRecordIds);
-      this.indexCache = this.indexCache.map((item) =>
-        uploadedSet.has(item.id) ? { ...item, synced: true } : item
-      );
-      for (let i = 0; i < batchRecordIds.length; i++) {
-        const id = batchRecordIds[i];
-        const detail = this.readLocalDetail(id);
-        if (detail) {
-          this.persistLocalDetail({ ...detail, synced: true });
-        }
-      }
-      this.persistLocalIndex();
-      this.hasLoadedCloud = true;
+      this.indexCache = kept;
+      this.detailCache.set(cleanRecord.id, cleanRecord);
+      this.purgeCachedDetails(evictedIds);
       this.lastSyncedAt = Date.now();
-      this.updateStatus('synced', '棋谱已同步至哔哩哔哩云存档');
+      this.updateStatus('synced', '已自动保存至哔哩哔哩云存档');
 
-      // 淘汰超限旧棋谱的云端详情（单次批量 removeCloudStorage，失败不影响本次保存）
       if (evictedIds.length > 0) {
-        const evictedKeys = evictedIds.map(cloudRecordKey);
-        void this.executeWithBackoff(() => api.removeCloudStorage(evictedKeys)).catch(() => {
-          // 旧键清理失败可安全忽略
-        });
+        this.scheduleEvictedCloudCleanup(api, evictedIds.map(cloudRecordKey));
       }
 
-      return { savedLocally: true, syncedToCloud: true, status: 'synced' };
+      return { syncedToCloud: true, status: 'synced' };
     } catch (error: unknown) {
       const failedStatus = this.handleCloudError(error, '保存云存档');
-      return { savedLocally: true, syncedToCloud: false, status: failedStatus };
+      return { syncedToCloud: false, status: failedStatus };
     }
   }
 
   /**
-   * 加载某局完整棋谱（优先内存与本地缓存；跨设备云端棋谱按需拉取一次并缓存）
+   * 按需加载某局完整棋谱（命中内存缓存时 0 请求；否则单次 getCloudStorage 拉取并缓存）
    */
   async loadRecordDetail(id: string): Promise<GameRecord | null> {
-    this.ensureLocalLoaded();
-    const local = this.readLocalDetail(id);
-    if (local) return local;
+    const cached = this.detailCache.get(id);
+    if (cached) return cached;
 
     const { env, api } = this.resolveEnv();
-    if (env === 'local_only' || !api) {
+    if (env === 'unavailable' || !api) {
       return null;
     }
 
@@ -644,7 +467,9 @@ export class GameRecordRepository {
       if (!raw) {
         this.updateStatus(
           env === 'toy_preview' ? 'preview_readonly' : 'synced',
-          env === 'toy_preview' ? '预览模式（云存档只读）' : '已同步哔哩哔哩云存档'
+          env === 'toy_preview'
+            ? '预览模式（云存档只读，正式上线后自动保存）'
+            : '已连接哔哩哔哩云存档'
         );
         return null;
       }
@@ -653,12 +478,13 @@ export class GameRecordRepository {
         this.updateStatus('error', '云端棋谱数据格式异常');
         return null;
       }
-      parsed.synced = true;
-      this.persistLocalDetail(parsed);
+      this.detailCache.set(id, parsed);
       this.lastSyncedAt = Date.now();
       this.updateStatus(
         env === 'toy_preview' ? 'preview_readonly' : 'synced',
-        env === 'toy_preview' ? '预览模式（云存档只读）' : '已从哔哩哔哩云存档加载棋谱'
+        env === 'toy_preview'
+          ? '预览模式（云存档只读，正式上线后自动保存）'
+          : '已连接哔哩哔哩云存档'
       );
       return parsed;
     } catch (error: unknown) {
@@ -668,41 +494,35 @@ export class GameRecordRepository {
   }
 
   /**
-   * 删除某局棋谱（同时移除本地缓存并更新云端索引与详情键）
+   * 从哔哩哔哩云存档删除某局棋谱
    */
   async deleteRecord(id: string): Promise<{ deletedFromCloud: boolean; status: CloudSyncStatus }> {
-    this.ensureLocalLoaded();
-    this.indexCache = this.indexCache.filter((item) => item.id !== id);
-    this.removeLocalDetail(id);
-    this.persistLocalIndex();
-    this.notify();
-
     const { env, api } = this.resolveEnv();
-    if (env === 'local_only' || !api) {
-      this.updateStatus('local_only', '已从本地删除棋谱');
-      return { deletedFromCloud: false, status: 'local_only' };
+    if (env === 'unavailable' || !api) {
+      this.updateStatus('unavailable', '请在哔哩哔哩 Toy 中游玩以使用云存档');
+      return { deletedFromCloud: false, status: 'unavailable' };
     }
     if (env === 'toy_preview') {
-      this.updateStatus('preview_readonly', '预览模式不支持修改云存档，已从本地移除');
+      this.updateStatus('preview_readonly', '预览模式不支持修改云存档');
       return { deletedFromCloud: false, status: 'preview_readonly' };
     }
 
     this.updateStatus('syncing', '正在从哔哩哔哩云存档删除…');
     try {
+      let baseIndex = this.indexCache;
       if (!this.hasLoadedCloud) {
         const res = await this.executeWithBackoff(() => api.getCloudStorage([CLOUD_INDEX_KEY]));
-        const cloudList = parseIndexJson(res?.[CLOUD_INDEX_KEY], true).filter(
-          (item) => item.id !== id
-        );
-        const { merged } = this.mergeSummaries(cloudList, this.indexCache);
-        this.indexCache = merged.filter((item) => item.id !== id);
-        this.persistLocalIndex();
+        baseIndex = parseIndexJson(res?.[CLOUD_INDEX_KEY]);
         this.hasLoadedCloud = true;
       }
+      const nextIndex = baseIndex.filter((item) => item.id !== id);
       await this.executeWithBackoff(() =>
-        api.setCloudStorage({ [CLOUD_INDEX_KEY]: serializeCloudIndex(this.indexCache) })
+        api.setCloudStorage({ [CLOUD_INDEX_KEY]: serializeCloudIndex(nextIndex) })
       );
       await this.executeWithBackoff(() => api.removeCloudStorage([cloudRecordKey(id)]));
+
+      this.indexCache = nextIndex;
+      this.detailCache.delete(id);
       this.lastSyncedAt = Date.now();
       this.updateStatus('synced', '已从哔哩哔哩云存档删除');
       return { deletedFromCloud: true, status: 'synced' };
@@ -713,70 +533,10 @@ export class GameRecordRepository {
   }
 
   /**
-   * 用户手动点击「同步云存档」：拉取云端最新索引并批量补传本地未同步棋谱
+   * 用户手动点击刷新云存档列表
    */
-  async syncNow(): Promise<GameRecordSummary[]> {
-    this.ensureLocalLoaded();
-    const { env, api } = this.resolveEnv();
-    if (env === 'local_only' || !api) {
-      this.updateStatus('local_only', '本地存档模式（在 B站 Toy 中游玩自动同步云存档）');
-      return this.getCachedSummaries();
-    }
-
-    this.updateStatus('syncing', '正在同步哔哩哔哩云存档…');
-    try {
-      const res = await this.executeWithBackoff(() => api.getCloudStorage([CLOUD_INDEX_KEY]));
-      const cloudList = parseIndexJson(res?.[CLOUD_INDEX_KEY], true);
-      const { merged, evictedIds } = this.mergeSummaries(cloudList, this.indexCache);
-      this.indexCache = merged;
-      for (let i = 0; i < evictedIds.length; i++) {
-        this.removeLocalDetail(evictedIds[i]);
-      }
-
-      if (env === 'toy_preview') {
-        this.persistLocalIndex();
-        this.hasLoadedCloud = true;
-        this.lastSyncedAt = Date.now();
-        this.updateStatus('preview_readonly', '预览模式（已刷新云存档，写入暂存本地）');
-        return this.getCachedSummaries();
-      }
-
-      const unsyncedItems = this.indexCache.filter((item) => item.synced !== true);
-      if (unsyncedItems.length > 0) {
-        const batchItems: Record<string, string> = {};
-        const uploadedIds: string[] = [];
-        for (let i = 0; i < unsyncedItems.length && uploadedIds.length < MAX_BATCH_UPLOAD_EXTRAS + 2; i++) {
-          const item = unsyncedItems[i];
-          const detail = this.readLocalDetail(item.id);
-          if (!detail) continue;
-          batchItems[cloudRecordKey(item.id)] = JSON.stringify(stripLocalRecordFields(detail));
-          uploadedIds.push(item.id);
-        }
-        batchItems[CLOUD_INDEX_KEY] = serializeCloudIndex(this.indexCache);
-        await this.executeWithBackoff(() => api.setCloudStorage(batchItems));
-
-        const uploadedSet = new Set(uploadedIds);
-        this.indexCache = this.indexCache.map((item) =>
-          uploadedSet.has(item.id) ? { ...item, synced: true } : item
-        );
-        for (let i = 0; i < uploadedIds.length; i++) {
-          const id = uploadedIds[i];
-          const detail = this.readLocalDetail(id);
-          if (detail) {
-            this.persistLocalDetail({ ...detail, synced: true });
-          }
-        }
-      }
-
-      this.persistLocalIndex();
-      this.hasLoadedCloud = true;
-      this.lastSyncedAt = Date.now();
-      this.updateStatus('synced', '已与哔哩哔哩云存档同步');
-      return this.getCachedSummaries();
-    } catch (error: unknown) {
-      this.handleCloudError(error, '同步云存档');
-      return this.getCachedSummaries();
-    }
+  async refreshFromCloud(): Promise<GameRecordSummary[]> {
+    return this.loadIndex({ forceCloud: true });
   }
 }
 
