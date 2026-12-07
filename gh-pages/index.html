@@ -1,0 +1,209 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, viewport-fit=cover"
+    />
+    <meta name="theme-color" content="#ede4d3" />
+    <title>动态九宫揭棋 · 请前往哔哩哔哩 Toy</title>
+    <style>
+      :root {
+        --bg-paper-top: #f4eee2;
+        --bg-paper-bottom: #e6dac4;
+        --surface-ivory: rgba(252, 249, 242, 0.96);
+        --border-warm: rgba(116, 86, 54, 0.18);
+        --border-warm-strong: rgba(116, 86, 54, 0.32);
+        --shadow-card: 0 14px 36px rgba(64, 43, 22, 0.12);
+        --ink-main: #2b221a;
+        --ink-secondary: #6b5a4a;
+        --ink-muted: #988674;
+        --red-ink: #b52b22;
+        --black-ink: #243547;
+        --amber-deep: #8a5019;
+        --amber-mid: #a46524;
+        --amber-border: #c9914b;
+        --font-serif: 'STKaiti', 'KaiTi', 'Kaiti SC', 'Songti SC', 'SimSun', serif;
+        --font-sans: -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', sans-serif;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        min-height: 100%;
+        font-family: var(--font-sans);
+        color: var(--ink-main);
+        background:
+          radial-gradient(circle at 50% 0%, rgba(255, 253, 248, 0.7) 0%, transparent 55%),
+          linear-gradient(180deg, var(--bg-paper-top) 0%, var(--bg-paper-bottom) 100%);
+      }
+
+      body {
+        min-height: 100dvh;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 20px 16px;
+      }
+
+      .card {
+        width: 100%;
+        max-width: 460px;
+        padding: 32px 24px 28px;
+        border-radius: 20px;
+        background: var(--surface-ivory);
+        border: 1px solid var(--border-warm-strong);
+        box-shadow: var(--shadow-card);
+        text-align: center;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 16px;
+      }
+
+      .emblem {
+        display: inline-flex;
+        align-items: center;
+        gap: 10px;
+        padding: 6px 14px;
+        border-radius: 999px;
+        background: #fffdf8;
+        border: 1px solid var(--border-warm);
+      }
+
+      .piece {
+        position: relative;
+        width: 36px;
+        height: 36px;
+        border-radius: 50%;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        font-family: var(--font-serif);
+        font-size: 19px;
+        font-weight: 700;
+        background: radial-gradient(circle at 32% 28%, #fffdf8 0%, #f5e8ce 58%, #e0c798 100%);
+        border: 1.5px solid #b5894f;
+        box-shadow: 0 3px 8px rgba(64, 43, 22, 0.16);
+      }
+
+      .piece.red {
+        color: var(--red-ink);
+      }
+
+      .piece.black {
+        color: var(--black-ink);
+      }
+
+      .piece.dark {
+        width: 32px;
+        height: 32px;
+        background: radial-gradient(circle at 32% 26%, #b48556 0%, #8a5d35 55%, #664122 100%);
+        border: 2px solid #724b28;
+      }
+
+      .piece.dark::after {
+        content: '';
+        position: absolute;
+        inset: 22%;
+        border-radius: 50%;
+        border: 1px solid rgba(255, 232, 196, 0.28);
+      }
+
+      h1 {
+        margin: 0;
+        font-family: var(--font-serif);
+        font-size: 30px;
+        letter-spacing: 2px;
+        color: var(--ink-main);
+      }
+
+      .desc {
+        margin: 0;
+        font-size: 15px;
+        line-height: 1.7;
+        color: var(--ink-secondary);
+      }
+
+      .cta {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 100%;
+        padding: 12px 18px;
+        border-radius: 12px;
+        text-decoration: none;
+        font-size: 15px;
+        font-weight: 700;
+        color: #fffaf2;
+        background: linear-gradient(135deg, var(--amber-mid), var(--amber-deep));
+        border: 1px solid var(--amber-border);
+        box-shadow: 0 4px 12px rgba(138, 80, 25, 0.24);
+        transition: transform 0.12s ease, background 0.16s ease;
+      }
+
+      .cta:hover {
+        background: linear-gradient(135deg, #b3712c, #95571c);
+      }
+
+      .cta:active {
+        transform: scale(0.98);
+      }
+
+      .link-box {
+        width: 100%;
+        padding: 10px 12px;
+        border-radius: 10px;
+        background: rgba(116, 86, 54, 0.06);
+        border: 1px solid var(--border-warm);
+        font-size: 12.5px;
+        line-height: 1.5;
+        word-break: break-all;
+      }
+
+      .link-box a {
+        color: var(--amber-deep);
+        text-decoration: none;
+      }
+
+      .link-box a:hover {
+        text-decoration: underline;
+      }
+    </style>
+  </head>
+  <body>
+    <main class="card">
+      <div class="emblem" aria-hidden="true">
+        <span class="piece red">帅</span>
+        <span class="piece dark"></span>
+        <span class="piece black">将</span>
+      </div>
+      <h1>动态九宫揭棋</h1>
+      <p class="desc">
+        本页面已停止提供试玩服务。<br />
+        请前往<strong>哔哩哔哩 Toy</strong> 游玩最新版本（支持云存档棋谱记录与复盘）：
+      </p>
+      <a
+        class="cta"
+        href="https://www.bilibili.com/toy/dongtai-jiugong-jieqi/index.html"
+        rel="noopener noreferrer"
+      >
+        前往哔哩哔哩 Toy 游玩 →
+      </a>
+      <div class="link-box">
+        <a
+          href="https://www.bilibili.com/toy/dongtai-jiugong-jieqi/index.html"
+          rel="noopener noreferrer"
+        >
+          https://www.bilibili.com/toy/dongtai-jiugong-jieqi/index.html
+        </a>
+      </div>
+    </main>
+  </body>
+</html>
