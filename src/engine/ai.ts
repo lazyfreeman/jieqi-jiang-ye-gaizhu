@@ -18,6 +18,8 @@ import {
   BOARD_ROWS,
   getGameVariant,
   getRemainingHiddenPool,
+  getRuleWarning,
+  oppositeSide,
   REPETITION_LIMIT,
 } from './rules';
 import type { AiDifficulty, Coord, GameState, Palace, PieceType } from './types';
@@ -461,6 +463,7 @@ interface SearchUndo {
   prevHiddenTotal: number;
   prevHiddenRed: number;
   prevHiddenBlack: number;
+  prevQuietStart: number;
   prevQuietLen: number;
   prevAccPly: number;
 }
@@ -496,12 +499,15 @@ interface SearchContext {
   /** 阵营分洗模式：每方非将暗子均价（用于 SEE、招法排序与静态搜索） */
   factionDarkNonKingVal: [number, number];
 
-  // 重复局面跟踪（仅跟踪最近一次无吃无翻序列的哈希与将军记录）
+  // 重复局面跟踪（栈式切片 [quietStart .. quietLen - 1]，支持翻子/吃子/空着回溯绝不破坏父层历史）
   quietHashLo: Uint32Array;
   quietHashHi: Uint32Array;
   quietMover: Uint8Array;
   quietGaveCheck: Uint8Array;
+  quietHasTrueChase: Uint8Array;
+  quietStart: number;
   quietLen: number;
+  rootSide: number;
 
   // 搜索缓冲（每层独立切片，零分配）
   moveBuf: Int32Array;
@@ -669,19 +675,20 @@ function buildSearchContext(state: GameState): SearchContext {
     blackNonKingCount > 0 ? Math.round(blackNonKingValueSum / blackNonKingCount) : 260,
   ];
 
-  // 重建最近一段静默走法序列的公开哈希，用于精准规避长将判负与三次重复
-  const MAX_QUIET = 160;
+  // 重建最近一段静默走法序列的公开哈希，用于精准规避长将/一将一捉判负与三次重复
+  const MAX_QUIET = 256;
   const quietHashLo = new Uint32Array(MAX_QUIET);
   const quietHashHi = new Uint32Array(MAX_QUIET);
   const quietMover = new Uint8Array(MAX_QUIET);
   const quietGaveCheck = new Uint8Array(MAX_QUIET);
+  const quietHasTrueChase = new Uint8Array(MAX_QUIET);
   let quietLen = 0;
 
   // 若历史记录存在且当前段有静默走法，反向还原该静默段所有局面的 Zobrist 哈希
   const totalPlies = state.history.length;
   const progressPly = Math.min(Math.max(0, state.lastProgressPly ?? 0), totalPlies);
   const quietPlies = totalPlies - progressPly;
-  if (quietPlies > 0 && quietPlies + MAX_PLY < MAX_QUIET) {
+  if (quietPlies > 0 && quietPlies + MAX_PLY + 8 < MAX_QUIET) {
     // 反向回推静默段（静默段内全部是明子无吃子移动，完全可逆且零暗子泄漏）
     const tmpBoard = board.slice();
     let curLo = hashLo;
@@ -723,6 +730,7 @@ function buildSearchContext(state: GameState): SearchContext {
           const rec = state.history[progressPly + i - 1];
           quietMover[i] = rec.moverSide === 'red' ? SIDE_RED : SIDE_BLACK;
           quietGaveCheck[i] = rec.gaveCheck ? 1 : 0;
+          quietHasTrueChase[i] = rec.trueChaseTargets && rec.trueChaseTargets.length > 0 ? 1 : 0;
         }
       }
       quietLen = quietPlies + 1;
@@ -747,6 +755,7 @@ function buildSearchContext(state: GameState): SearchContext {
     prevHiddenTotal: 0,
     prevHiddenRed: 0,
     prevHiddenBlack: 0,
+    prevQuietStart: 0,
     prevQuietLen: 1,
     prevAccPly: 0,
   }));
@@ -771,7 +780,10 @@ function buildSearchContext(state: GameState): SearchContext {
     quietHashHi,
     quietMover,
     quietGaveCheck,
+    quietHasTrueChase,
+    quietStart: 0,
     quietLen,
+    rootSide: turn,
     moveBuf: new Int32Array((MAX_PLY + 2) * MAX_MOVES),
     scoreBuf: new Int32Array((MAX_PLY + 2) * MAX_MOVES),
     quietTriedBuf: new Int32Array((MAX_PLY + 2) * MAX_MOVES),
@@ -1777,6 +1789,113 @@ function evaluateDarkMoveRisk(
   };
 }
 
+const CHASE_TIER = new Int16Array([0, 10000, 220, 220, 450, 900, 450, 120]);
+
+/**
+ * 快速真捉检测（与 rules.ts getTrueChaseTargetIds 一致，仅使用公开明子信息）：
+ * 检测刚落子的己方明子（不含将/帅）是否对某敌方非将明子构成低捉高或捉无根子的合法威胁。
+ */
+function pieceHasTrueChase(ctx: SearchContext, mover: number, sq: number): boolean {
+  const board = ctx.board;
+  const code = board[sq];
+  if (!isRevealed(code)) return false;
+  const pt = moveTypeOf(code);
+  if (pt === PT_KING) return false;
+  const enemy = 1 - mover;
+  const attackerTier = CHASE_TIER[pt];
+  const r = (sq / 9) | 0;
+  const c = sq - r * 9;
+
+  const checkTarget = (capSq: number): boolean => {
+    const targetCode = board[capSq];
+    if (!isRevealed(targetCode) || apparentSideOf(targetCode) !== enemy) return false;
+    const tPt = moveTypeOf(targetCode);
+    if (tPt === PT_KING) return false;
+    if (leavesOwnKingInCheck(ctx, mover, sq, capSq)) return false;
+    if (attackerTier < CHASE_TIER[tPt]) return true;
+    board[sq] = EMPTY;
+    board[capSq] = code;
+    const defended = isSquareAttacked(ctx, capSq, enemy);
+    board[sq] = code;
+    board[capSq] = targetCode;
+    return !defended;
+  };
+
+  if (pt === PT_CHARIOT || pt === PT_CANNON) {
+    for (let d = 0; d < 4; d++) {
+      const dr = ORTHO_DR[d];
+      const dc = ORTHO_DC[d];
+      let nr = r + dr;
+      let nc = c + dc;
+      let jumped = false;
+      while (nr >= 0 && nr < 10 && nc >= 0 && nc < 9) {
+        const nSq = nr * 9 + nc;
+        if (board[nSq] !== EMPTY) {
+          if (pt === PT_CHARIOT) {
+            if (checkTarget(nSq)) return true;
+            break;
+          }
+          if (!jumped) {
+            jumped = true;
+          } else {
+            if (checkTarget(nSq)) return true;
+            break;
+          }
+        }
+        nr += dr;
+        nc += dc;
+      }
+    }
+    return false;
+  }
+
+  if (pt === PT_HORSE) {
+    for (let i = 0; i < 8; i++) {
+      const nr = r + HORSE_MOVE_DR[i];
+      const nc = c + HORSE_MOVE_DC[i];
+      if (nr < 0 || nr >= 10 || nc < 0 || nc >= 9) continue;
+      const legSq = (r + HORSE_MOVE_LEG_DR[i]) * 9 + (c + HORSE_MOVE_LEG_DC[i]);
+      if (board[legSq] !== EMPTY) continue;
+      if (checkTarget(nr * 9 + nc)) return true;
+    }
+    return false;
+  }
+
+  if (pt === PT_ADVISOR) {
+    for (let i = 0; i < 4; i++) {
+      const nr = r + DIAG_DR[i];
+      const nc = c + DIAG_DC[i];
+      if (nr < 0 || nr >= 10 || nc < 0 || nc >= 9) continue;
+      if (checkTarget(nr * 9 + nc)) return true;
+    }
+    return false;
+  }
+
+  if (pt === PT_ELEPHANT) {
+    for (let i = 0; i < 4; i++) {
+      const dr = DIAG_DR[i];
+      const dc = DIAG_DC[i];
+      const nr = r + dr * 2;
+      const nc = c + dc * 2;
+      if (nr < 0 || nr >= 10 || nc < 0 || nc >= 9) continue;
+      if (board[(r + dr) * 9 + (c + dc)] !== EMPTY) continue;
+      if (checkTarget(nr * 9 + nc)) return true;
+    }
+    return false;
+  }
+
+  // PT_SOLDIER
+  const fwd = mover === SIDE_RED ? -1 : 1;
+  const fr = r + fwd;
+  if (fr >= 0 && fr < 10 && checkTarget(fr * 9 + c)) return true;
+  const crossed = mover === SIDE_RED ? r <= 4 : r >= 5;
+  if (crossed) {
+    if (c > 0 && checkTarget(sq - 1)) return true;
+    if (c < 8 && checkTarget(sq + 1)) return true;
+  }
+  return false;
+}
+
 // ============================================================================
 // 就地 Make / Unmake 走子（零 GC，同步维护 Zobrist 与静默重复队列）
 // ============================================================================
@@ -1811,6 +1930,7 @@ function makeSearchMove(
   u.prevHiddenTotal = ctx.hiddenTotal;
   u.prevHiddenRed = ctx.hiddenBySide[SIDE_RED];
   u.prevHiddenBlack = ctx.hiddenBySide[SIDE_BLACK];
+  u.prevQuietStart = ctx.quietStart;
   u.prevQuietLen = ctx.quietLen;
   u.prevAccPly = ctx.nnueAccPly;
 
@@ -1888,12 +2008,13 @@ function makeSearchMove(
     }
   }
 
-  // 3. 静默明子走法的三次重复 & 长将判负检测
+  // 3. 静默明子走法的三次重复 & 长将 / 一将一捉判负检测（栈式切片绝不覆写父层历史）
   if (terminalWinner < 0 && isRevealed(movedCode) && capturedCode === EMPTY) {
     const gaveCheck = isInCheck(ctx, enemy);
+    const hasTrueChase = !gaveCheck && pieceHasTrueChase(ctx, mover, toSq);
     let firstIdx = -1;
     let occ = 0;
-    for (let i = 0; i < ctx.quietLen; i++) {
+    for (let i = ctx.quietStart; i < ctx.quietLen; i++) {
       if (ctx.quietHashLo[i] === hashLo && ctx.quietHashHi[i] === hashHi) {
         if (firstIdx < 0) firstIdx = i;
         occ++;
@@ -1902,44 +2023,54 @@ function makeSearchMove(
 
     if (firstIdx >= 0) {
       const newOcc = occ + 1;
-      // 统计循环内红黑各自是否每步都在将军
+      // 统计循环内红黑各自是否每步都将军，或构成一将一捉（每步为将或真捉且至少一将）
       let redMoves = 0;
-      let redAllCheck = true;
+      let redCheckMoves = 0;
+      let redAttackMoves = 0;
       let blackMoves = 0;
-      let blackAllCheck = true;
+      let blackCheckMoves = 0;
+      let blackAttackMoves = 0;
 
       for (let i = firstIdx + 1; i < ctx.quietLen; i++) {
+        const isChk = ctx.quietGaveCheck[i] !== 0;
+        const isAtk = isChk || ctx.quietHasTrueChase[i] !== 0;
         if (ctx.quietMover[i] === SIDE_RED) {
           redMoves++;
-          if (!ctx.quietGaveCheck[i]) redAllCheck = false;
+          if (isChk) redCheckMoves++;
+          if (isAtk) redAttackMoves++;
         } else {
           blackMoves++;
-          if (!ctx.quietGaveCheck[i]) blackAllCheck = false;
+          if (isChk) blackCheckMoves++;
+          if (isAtk) blackAttackMoves++;
         }
       }
+      const curIsAtk = gaveCheck || hasTrueChase;
       if (mover === SIDE_RED) {
         redMoves++;
-        if (!gaveCheck) redAllCheck = false;
+        if (gaveCheck) redCheckMoves++;
+        if (curIsAtk) redAttackMoves++;
       } else {
         blackMoves++;
-        if (!gaveCheck) blackAllCheck = false;
+        if (gaveCheck) blackCheckMoves++;
+        if (curIsAtk) blackAttackMoves++;
       }
 
+      const rPerp = redMoves > 0 && redCheckMoves > 0 && redAttackMoves === redMoves;
+      const bPerp = blackMoves > 0 && blackCheckMoves > 0 && blackAttackMoves === blackMoves;
+
       if (newOcc >= REPETITION_LIMIT) {
-        const rCheck = redMoves > 0 && redAllCheck;
-        const bCheck = blackMoves > 0 && blackAllCheck;
-        if (rCheck && bCheck) {
+        if (rPerp && bPerp) {
           terminalDraw = true;
-        } else if (rCheck) {
+        } else if (rPerp) {
           if (mover === SIDE_RED) terminalWinner = SIDE_BLACK;
-        } else if (bCheck) {
+        } else if (bPerp) {
           if (mover === SIDE_BLACK) terminalWinner = SIDE_RED;
         } else {
           terminalDraw = true;
         }
-      } else if (newOcc === REPETITION_LIMIT - 1 && gaveCheck) {
-        const moverAllCheck = mover === SIDE_RED ? redMoves > 0 && redAllCheck : blackMoves > 0 && blackAllCheck;
-        if (moverAllCheck) {
+      } else if (newOcc === REPETITION_LIMIT - 1 && curIsAtk) {
+        const moverPerp = mover === SIDE_RED ? rPerp : bPerp;
+        if (moverPerp) {
           repCheckWarnPenalty = -360;
         }
       }
@@ -1951,11 +2082,21 @@ function makeSearchMove(
       ctx.quietHashHi[q] = hashHi;
       ctx.quietMover[q] = mover;
       ctx.quietGaveCheck[q] = gaveCheck ? 1 : 0;
+      ctx.quietHasTrueChase[q] = hasTrueChase ? 1 : 0;
       ctx.quietLen = q + 1;
     }
   } else {
-    // 发生翻子或吃子，重置静默队列起点（绝不可能回到历史局面）
-    ctx.quietLen = 0;
+    // 发生翻子或吃子：开启新静默段（只推进 quietStart 栈底，绝不覆写 [0..prevQuietLen-1] 父层历史！）
+    ctx.quietStart = ctx.quietLen;
+    if (ctx.quietLen < ctx.quietHashLo.length) {
+      const q = ctx.quietLen;
+      ctx.quietHashLo[q] = hashLo;
+      ctx.quietHashHi[q] = hashHi;
+      ctx.quietMover[q] = mover;
+      ctx.quietGaveCheck[q] = 0;
+      ctx.quietHasTrueChase[q] = 0;
+      ctx.quietLen = q + 1;
+    }
   }
 
   return { terminalWinner, terminalDraw, repCheckWarnPenalty, risk };
@@ -1972,6 +2113,7 @@ function unmakeSearchMove(ctx: SearchContext, ply: number): void {
   ctx.hiddenTotal = u.prevHiddenTotal;
   ctx.hiddenBySide[SIDE_RED] = u.prevHiddenRed;
   ctx.hiddenBySide[SIDE_BLACK] = u.prevHiddenBlack;
+  ctx.quietStart = u.prevQuietStart;
   ctx.quietLen = u.prevQuietLen;
   ctx.nnueAccPly = u.prevAccPly;
   ctx.turn = 1 - ctx.turn;
@@ -2950,7 +3092,7 @@ function quiescence(
     if (res.terminalWinner >= 0) {
       score = res.terminalWinner === side ? MATE_SCORE - ply - 1 : -(MATE_SCORE - ply - 1);
     } else if (res.terminalDraw) {
-      score = ctx.contempt;
+      score = side === ctx.rootSide ? ctx.contempt : -ctx.contempt;
     } else {
       const delta = res.risk.expectedDelta + res.repCheckWarnPenalty;
       const pWin = res.risk.pWin;
@@ -3023,13 +3165,14 @@ function search(
   // 1. 查询置换表（仅在非静默重复敏感节点上使用直接截断）
   const ttIdx = ctx.hashLo & TT_MASK;
   let ttMove = 0;
+  const quietSpan = ctx.quietLen - ctx.quietStart;
   if (
     ttFlag[ttIdx] !== TT_EMPTY &&
     ttKeyLo[ttIdx] === ctx.hashLo &&
     ttKeyHi[ttIdx] === ctx.hashHi
   ) {
     ttMove = ttBestMove[ttIdx];
-    if (!isPv && ctx.quietLen <= 2 && ttDepth[ttIdx] >= depth) {
+    if (!isPv && quietSpan <= 2 && ttDepth[ttIdx] >= depth) {
       let sc = ttScore[ttIdx];
       if (sc > MATE_THRESHOLD) sc -= ply;
       else if (sc < -MATE_THRESHOLD) sc += ply;
@@ -3069,11 +3212,12 @@ function search(
     if (ownNonKing >= 3) {
       const prevHashLo = ctx.hashLo;
       const prevHashHi = ctx.hashHi;
+      const prevQuietStart = ctx.quietStart;
       const prevQuietLen = ctx.quietLen;
       ctx.turn = 1 - side;
       ctx.hashLo = (ctx.hashLo ^ ZOBRIST_SIDE_LO) >>> 0;
       ctx.hashHi = (ctx.hashHi ^ ZOBRIST_SIDE_HI) >>> 0;
-      ctx.quietLen = 0;
+      ctx.quietStart = ctx.quietLen;
 
       const R = depth >= 6 ? 3 : 2;
       const nullScore = -search(ctx, depth - 1 - R, -beta, -beta + 1, ply + 1, false, qMaxDepth, 0);
@@ -3081,6 +3225,7 @@ function search(
       ctx.turn = side;
       ctx.hashLo = prevHashLo;
       ctx.hashHi = prevHashHi;
+      ctx.quietStart = prevQuietStart;
       ctx.quietLen = prevQuietLen;
 
       if (ctx.aborted) return 0;
@@ -3133,7 +3278,7 @@ function search(
     if (res.terminalWinner >= 0) {
       score = res.terminalWinner === side ? MATE_SCORE - ply - 1 : -(MATE_SCORE - ply - 1);
     } else if (res.terminalDraw) {
-      score = ctx.contempt;
+      score = side === ctx.rootSide ? ctx.contempt : -ctx.contempt;
     } else {
       const givesCheck = isInCheck(ctx, enemy);
       const delta = res.risk.expectedDelta + res.repCheckWarnPenalty;
@@ -3240,10 +3385,12 @@ function search(
     }
   }
 
-  // 写入置换表
-  const flag =
-    bestScore <= origAlpha ? TT_UPPER : bestScore >= beta ? TT_LOWER : TT_EXACT;
-  ttStore(ctx.hashLo, ctx.hashHi, depth, bestScore, flag, bestMove, ply);
+  // 写入置换表（静默重复敏感段不写入路径相关分数，避免污染非重复分支）
+  if (quietSpan <= 2) {
+    const flag =
+      bestScore <= origAlpha ? TT_UPPER : bestScore >= beta ? TT_LOWER : TT_EXACT;
+    ttStore(ctx.hashLo, ctx.hashHi, depth, bestScore, flag, bestMove, ply);
+  }
 
   return bestScore;
 }
@@ -3817,10 +3964,37 @@ export function chooseAiMoveWithStats(
   const cfg = DIFFICULTY_CONFIG[difficulty] ?? DIFFICULTY_CONFIG.medium;
   bumpTtGeneration();
 
-  // 根据当前静态优劣势动态设置和棋藐视因子（contempt）：大优避和、大劣求和
+  // 根据当前静态优劣势与剩余暗子数动态设置和棋藐视因子（contempt）：
+  // - 优势或盘面仍有大量暗子（可战空间充足）时主动避和；
+  // - 仅在大劣时将和棋视为中性 0 分（绝不设正值以免放弃翻盘走法）。
   const staticEval = evaluatePosition(ctx);
-  ctx.contempt = staticEval > 160 ? -55 : staticEval < -160 ? 55 : 0;
+  if (staticEval > 120) {
+    ctx.contempt = -100;
+  } else if (staticEval < -380) {
+    ctx.contempt = 0;
+  } else if (ctx.hiddenTotal >= 12) {
+    ctx.contempt = -100;
+  } else if (ctx.hiddenTotal >= 6) {
+    ctx.contempt = -50;
+  } else {
+    ctx.contempt = -15;
+  }
   ctx.maxNodes = cfg.maxNodes;
+
+  // 根节点规则级硬兜底：直接调用公开信息的 getRuleWarning 精确识别立刻触发己方长将/一将一捉判负的走法，
+  // 确保任意难度、任意深度预算下都绝不走出自杀式违规重复步。
+  const rootWarning = getRuleWarning(state);
+  const rootPerpetualLossMoves = new Set<number>();
+  if (rootWarning?.urgency === 'imminent') {
+    const opponentSide = oppositeSide(state.turn);
+    for (const tm of rootWarning.triggerMoves) {
+      if (tm.kind === 'lose_perpetual_check' && tm.winner === opponentSide) {
+        rootPerpetualLossMoves.add(
+          encodeMove(tm.from.row * 9 + tm.from.col, tm.to.row * 9 + tm.to.col)
+        );
+      }
+    }
+  }
 
   // 保存根节点合法走法数组与每步最新估值（用于迭代加深排序与最终带噪选择）
   const rootMoves = new Int32Array(rootCount);
@@ -3876,7 +4050,9 @@ export function chooseAiMoveWithStats(
 
         let score: number;
         let failedLow = false;
-        if (res.terminalWinner >= 0) {
+        if (rootPerpetualLossMoves.has(mv)) {
+          score = -(MATE_SCORE - 1);
+        } else if (res.terminalWinner >= 0) {
           score = res.terminalWinner === side ? MATE_SCORE - 1 : -(MATE_SCORE - 1);
         } else if (res.terminalDraw) {
           score = ctx.contempt;

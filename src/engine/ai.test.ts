@@ -24,12 +24,13 @@ import {
   BOARD_COLS,
   BOARD_ROWS,
   computeDynamicPalace,
+  createInitialState,
   createInitialStateFromSeed,
   createSeededRng,
   getAllLegalMoves,
   positionKey,
 } from './rules';
-import type { GameState, Piece, PieceType, Side } from './types';
+import type { Coord, GameState, Piece, PieceType, Side } from './types';
 
 function makeEmptyState(turn: Side = 'red'): GameState {
   const board: (Piece | null)[][] = Array.from({ length: BOARD_ROWS }, () =>
@@ -514,4 +515,104 @@ describe('Upgraded AI engine', () => {
     expect(safeMove).not.toBeNull();
     expect(safeMove).not.toEqual({ from: { row: 9, col: 4 }, to: { row: 8, col: 4 } });
   });
+
+  it('never commits perpetual-check suicide when dark pieces are present (quiet stack intact across flips/NMP)', () => {
+    for (const variant of ['mixed', 'faction'] as const) {
+      const rng = createSeededRng(202);
+      let gs = createInitialState(rng, variant);
+      const all: Piece[] = [];
+      for (let r = 0; r < 10; r++) {
+        for (let c = 0; c < 9; c++) {
+          if (gs.board[r][c]) all.push(gs.board[r][c]!);
+        }
+      }
+      const redKing = all.find((p) => p.owner === 'red' && p.type === 'king')!;
+      const blackRook = all.find((p) => p.owner === 'black' && p.type === 'chariot')!;
+      const redHorse = all.find((p) => p.owner === 'red' && p.type === 'horse')!;
+      gs.board[redKing.row][redKing.col] = null;
+      gs.board[blackRook.row][blackRook.col] = null;
+      if (gs.board[redHorse.row][redHorse.col] === redHorse) gs.board[redHorse.row][redHorse.col] = null;
+      for (let c = 0; c < 9; c++) {
+        gs.board[4][c] = null;
+        gs.board[5][c] = null;
+      }
+      gs.board[0][1] = null;
+      gs.board[2][1] = null;
+      gs.board[7][1] = null;
+      gs.board[9][1] = null;
+      gs.board[6][6] = null;
+
+      redKing.row = 5; redKing.col = 1; redKing.revealed = true;
+      blackRook.row = 4; blackRook.col = 7; blackRook.revealed = true;
+      redHorse.row = 6; redHorse.col = 6; redHorse.revealed = true;
+      gs.board[5][1] = redKing;
+      gs.board[4][7] = blackRook;
+      gs.board[6][6] = redHorse;
+      gs.palaces.red = computeDynamicPalace(5, 1);
+      gs.turn = 'black';
+      gs.positionKeys = [positionKey(gs)];
+      gs.lastProgressPly = 0;
+
+      const seq: Array<[Coord, Coord]> = [
+        [{ row: 4, col: 7 }, { row: 5, col: 7 }],
+        [{ row: 5, col: 1 }, { row: 4, col: 1 }],
+        [{ row: 5, col: 7 }, { row: 4, col: 7 }],
+        [{ row: 4, col: 1 }, { row: 5, col: 1 }],
+        [{ row: 4, col: 7 }, { row: 5, col: 7 }],
+        [{ row: 5, col: 1 }, { row: 4, col: 1 }],
+        [{ row: 5, col: 7 }, { row: 4, col: 7 }],
+        [{ row: 4, col: 1 }, { row: 5, col: 1 }],
+      ];
+      for (const [from, to] of seq) {
+        gs = applyMove(gs, from, to);
+      }
+
+      for (const diff of ['easy', 'medium', 'hard', 'master'] as const) {
+        clearAiTranspositionTable();
+        const mv = chooseAiMove(gs, diff, createSeededRng(7));
+        expect(mv).not.toBeNull();
+        const after = applyMove(gs, mv!.from, mv!.to);
+        expect(after.winner).not.toBe('red');
+      }
+    }
+  }, 15000);
+
+  it('avoids check-and-chase (一将一捉) repetition and continues playing when dark pieces remain', () => {
+    const gs = makeEmptyState('red');
+    gs.palaces.red = computeDynamicPalace(6, 7);
+    gs.palaces.black = computeDynamicPalace(4, 6);
+    putPiece(gs, 11, 'red', 'king', 6, 7, true);
+    putPiece(gs, 15, 'black', 'king', 4, 6, true);
+    putPiece(gs, 20, 'black', 'elephant', 6, 6, false, 'red', 'soldier');
+    putPiece(gs, 26, 'black', 'chariot', 2, 5, true);
+    putPiece(gs, 27, 'red', 'cannon', 8, 4, true);
+    putPiece(gs, 22, 'red', 'soldier', 7, 1, false, 'red', 'cannon');
+    putPiece(gs, 18, 'red', 'chariot', 6, 2, false, 'red', 'soldier');
+    putPiece(gs, 14, 'black', 'advisor', 3, 4, false, 'black', 'soldier');
+    gs.positionKeys = [positionKey(gs)];
+
+    let cur = gs;
+    const seq: Array<[Coord, Coord]> = [
+      [{ row: 8, col: 4 }, { row: 8, col: 6 }],
+      [{ row: 4, col: 6 }, { row: 4, col: 5 }],
+      [{ row: 8, col: 6 }, { row: 8, col: 5 }],
+      [{ row: 4, col: 5 }, { row: 4, col: 6 }],
+      [{ row: 8, col: 5 }, { row: 8, col: 6 }],
+      [{ row: 4, col: 6 }, { row: 4, col: 5 }],
+      [{ row: 8, col: 6 }, { row: 8, col: 5 }],
+      [{ row: 4, col: 5 }, { row: 4, col: 6 }],
+    ];
+    for (const [from, to] of seq) {
+      cur = applyMove(cur, from, to);
+    }
+
+    for (const diff of ['easy', 'medium', 'hard', 'master'] as const) {
+      clearAiTranspositionTable();
+      const mv = chooseAiMove(cur, diff, createSeededRng(11));
+      expect(mv).not.toBeNull();
+      const after = applyMove(cur, mv!.from, mv!.to);
+      expect(after.winner).not.toBe('black');
+      expect(after.draw).toBe(false);
+    }
+  }, 15000);
 });

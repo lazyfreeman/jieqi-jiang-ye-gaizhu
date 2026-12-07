@@ -862,6 +862,17 @@ export function getAllLegalMoves(
   return result;
 }
 
+/** 用于判定「真捉」的兵种子力层级（车 > 炮/马 > 仕/相 > 兵） */
+const CHASE_MATERIAL_TIER: Record<PieceType, number> = {
+  king: 10000,
+  chariot: 900,
+  cannon: 450,
+  horse: 450,
+  advisor: 220,
+  elephant: 220,
+  soldier: 120,
+};
+
 /**
  * 轻量“捉子威胁”检测：只统计刚走动的那枚棋子在落点能合法吃到的敌方棋子。
  * 仅使用公开信息（暗子按初始半场归属判断敌我），不读取暗子真实身份；明将不计入“捉”（那是将军）。
@@ -880,10 +891,53 @@ function getChaseTargetIds(state: GameState, piece: Piece): number[] {
   return Array.from(ids);
 }
 
+/**
+ * 真捉检测（仅用于判定「一将一捉」禁止着法，严格只使用公开明子信息）：
+ * 刚走动的己方明子（不含将/帅）对敌方已翻出的非将明子构成实质子力威胁：
+ * - 低子力捉高子力（如炮/马捉车、兵/仕/相捉车炮马），或
+ * - 吃掉目标后该格不受敌方保护（捉无根明子）。
+ */
+function getTrueChaseTargetIds(state: GameState, piece: Piece): number[] {
+  if (!piece.revealed || piece.type === 'king') return [];
+  const side = piece.owner;
+  const enemy = oppositeSide(side);
+  const attackerTier = CHASE_MATERIAL_TIER[piece.type];
+  const ids = new Set<number>();
+  const board = state.board;
+
+  for (const to of getLegalMovesForPiece(state, piece)) {
+    const target = board[to.row][to.col];
+    if (!target || !target.revealed || target.owner !== enemy || target.type === 'king') {
+      continue;
+    }
+    if (attackerTier < CHASE_MATERIAL_TIER[target.type]) {
+      ids.add(target.id);
+      continue;
+    }
+    // 同级或高捉低：模拟吃子落点后检测是否受敌方保护（无根即为真捉）
+    const origRow = piece.row;
+    const origCol = piece.col;
+    board[origRow][origCol] = null;
+    board[to.row][to.col] = piece;
+    piece.row = to.row;
+    piece.col = to.col;
+    const defended = isSquareAttackedBySide(state, to.row, to.col, enemy);
+    piece.row = origRow;
+    piece.col = origCol;
+    board[origRow][origCol] = piece;
+    board[to.row][to.col] = target;
+    if (!defended) {
+      ids.add(target.id);
+    }
+  }
+  return Array.from(ids);
+}
+
 interface CycleMove {
   moverSide: Side;
   gaveCheck: boolean;
   chaseTargets: number[];
+  trueChaseTargets: number[];
 }
 
 interface RepetitionOutcome {
@@ -892,49 +946,70 @@ interface RepetitionOutcome {
   kind: RepetitionRuleKind;
   reason: string;
   chaseActor?: string;
+  perpetualLabel?: '长将' | '一将一捉';
 }
 
 /** 求一组走法中“每一步都威胁到的同一敌方棋子”，没有则返回 null */
-function commonChaseTarget(moves: CycleMove[]): number | null {
-  if (moves.length === 0) return null;
-  let common = new Set(moves[0].chaseTargets);
-  for (let i = 1; i < moves.length && common.size > 0; i++) {
-    const next = new Set(moves[i].chaseTargets);
+function commonTargetId(lists: number[][]): number | null {
+  if (lists.length === 0) return null;
+  let common = new Set(lists[0]);
+  for (let i = 1; i < lists.length && common.size > 0; i++) {
+    const next = new Set(lists[i]);
     common = new Set(Array.from(common).filter((id) => next.has(id)));
   }
   if (common.size === 0) return null;
   return Array.from(common)[0];
 }
 
-/** 根据重复循环内的走法序列判定重复类型（长将 / 长捉 / 普通重复） */
+function commonChaseTarget(moves: CycleMove[]): number | null {
+  return commonTargetId(moves.map((m) => m.chaseTargets));
+}
+
+function isCheckAndChase(moves: CycleMove[]): boolean {
+  if (moves.length < 2) return false;
+  const checkMoves = moves.filter((m) => m.gaveCheck);
+  const nonCheckMoves = moves.filter((m) => !m.gaveCheck);
+  if (checkMoves.length === 0 || nonCheckMoves.length === 0) return false;
+  return commonTargetId(nonCheckMoves.map((m) => m.trueChaseTargets)) !== null;
+}
+
+/** 根据重复循环内的走法序列判定重复类型（长将 / 一将一捉 / 长捉 / 普通重复） */
 function classifyRepetitionCycle(cycleMoves: CycleMove[]): RepetitionOutcome {
   const redMoves = cycleMoves.filter((move) => move.moverSide === 'red');
   const blackMoves = cycleMoves.filter((move) => move.moverSide === 'black');
   const redAllCheck = redMoves.length > 0 && redMoves.every((move) => move.gaveCheck);
   const blackAllCheck = blackMoves.length > 0 && blackMoves.every((move) => move.gaveCheck);
+  const redCheckAndChase = !redAllCheck && isCheckAndChase(redMoves);
+  const blackCheckAndChase = !blackAllCheck && isCheckAndChase(blackMoves);
+  const redPerpetualAttack = redAllCheck || redCheckAndChase;
+  const blackPerpetualAttack = blackAllCheck || blackCheckAndChase;
 
-  if (redAllCheck && blackAllCheck) {
+  if (redPerpetualAttack && blackPerpetualAttack) {
     return {
       winner: null,
       draw: true,
       kind: 'draw_perpetual_check',
-      reason: '双方长将不变，判和。',
+      reason: redAllCheck && blackAllCheck ? '双方长将不变，判和。' : '双方长打不变，判和。',
     };
   }
-  if (redAllCheck) {
+  if (redPerpetualAttack) {
+    const label: '长将' | '一将一捉' = redAllCheck ? '长将' : '一将一捉';
     return {
       winner: 'black',
       draw: false,
       kind: 'lose_perpetual_check',
-      reason: '红方长将不变，判红方负！',
+      reason: `红方${label}不变，判红方负！`,
+      perpetualLabel: label,
     };
   }
-  if (blackAllCheck) {
+  if (blackPerpetualAttack) {
+    const label: '长将' | '一将一捉' = blackAllCheck ? '长将' : '一将一捉';
     return {
       winner: 'red',
       draw: false,
       kind: 'lose_perpetual_check',
-      reason: '黑方长将不变，判黑方负！',
+      reason: `黑方${label}不变，判黑方负！`,
+      perpetualLabel: label,
     };
   }
 
@@ -966,7 +1041,7 @@ function classifyRepetitionCycle(cycleMoves: CycleMove[]): RepetitionOutcome {
 
 /**
  * 重复局面裁决：
- * - 循环内一方每步都将军 → 仅在长将方自己走出构成重复的一步时判长将方负（不在应将方回合直接判负，给长将方变着机会）；双方都长将 → 判和。
+ * - 循环内一方每步都将军，或一将一捉（将与真捉同一敌方明子交替）→ 仅在违规方自己走出构成重复的一步时判违规方负（不在防守方回合直接判负，给违规方变着机会）；双方都长打 → 判和。
  * - 一方每步都威胁同一敌子 → 长捉判和；双方都长捉 → 判和。
  * - 其余重复（长兑/长拦/长跟/普通循环）→ 判和。
  */
@@ -990,6 +1065,7 @@ function adjudicateRepetition(
     moverSide: move.moverSide,
     gaveCheck: move.gaveCheck,
     chaseTargets: move.chaseTargets,
+    trueChaseTargets: move.trueChaseTargets ?? [],
   }));
   cycleMoves.push(currentMove);
 
@@ -1082,15 +1158,22 @@ export function getRuleWarning(state: GameState): RuleWarning | null {
       const firstEvent = sim.lastEvents[0];
       if ((sim.winner || sim.draw) && isRepetitionRuleKind(firstEvent?.kind)) {
         let chaseActor: string | undefined;
-        if (firstEvent.kind === 'draw_perpetual_chase') {
+        let perpetualLabel: '长将' | '一将一捉' | undefined;
+        if (
+          firstEvent.kind === 'draw_perpetual_chase' ||
+          firstEvent.kind === 'lose_perpetual_check'
+        ) {
           const firstIdx = keyFirstIndex.get(candidateKey) ?? 0;
-          chaseActor = classifyRepetitionCycle(
+          const classified = classifyRepetitionCycle(
             sim.history.slice(firstIdx).map((m) => ({
               moverSide: m.moverSide,
               gaveCheck: m.gaveCheck,
               chaseTargets: m.chaseTargets,
+              trueChaseTargets: m.trueChaseTargets ?? [],
             }))
-          ).chaseActor;
+          );
+          chaseActor = classified.chaseActor;
+          perpetualLabel = classified.perpetualLabel;
         }
         triggerMoves.push({
           from: move.from,
@@ -1099,6 +1182,7 @@ export function getRuleWarning(state: GameState): RuleWarning | null {
           winner: sim.winner,
           reason: sim.winReason ?? sim.drawReason ?? firstEvent.detail,
           chaseActor,
+          perpetualLabel,
         });
       }
     }
@@ -1127,6 +1211,7 @@ export function getRuleWarning(state: GameState): RuleWarning | null {
       losingSide: primary.winner ? oppositeSide(primary.winner) : null,
       repetitionCount: REPETITION_LIMIT - 1,
       chaseActor: primary.chaseActor,
+      perpetualLabel: primary.perpetualLabel,
       triggerMoves,
     };
   }
@@ -1153,6 +1238,7 @@ export function getRuleWarning(state: GameState): RuleWarning | null {
         moverSide: move.moverSide,
         gaveCheck: move.gaveCheck,
         chaseTargets: move.chaseTargets,
+        trueChaseTargets: move.trueChaseTargets ?? [],
       }));
       const outcome =
         cycleMoves.length > 0
@@ -1170,6 +1256,7 @@ export function getRuleWarning(state: GameState): RuleWarning | null {
         losingSide: outcome.winner ? oppositeSide(outcome.winner) : null,
         repetitionCount: currentCount,
         chaseActor: outcome.chaseActor,
+        perpetualLabel: outcome.perpetualLabel,
         triggerMoves: [],
       };
     }
@@ -1447,6 +1534,7 @@ export function applyMove(state: GameState, from: Coord, to: Coord): GameState {
 
   const gaveCheck = next.inCheck[nextTurn];
   let chaseTargets: number[] = [];
+  let trueChaseTargets: number[] = [];
   let repetitionOutcome: RepetitionOutcome | null = null;
 
   // 记录局面键；手工构造的测试局面首次走子时补上初始键
@@ -1461,11 +1549,13 @@ export function applyMove(state: GameState, from: Coord, to: Coord): GameState {
 
   if (!next.winner) {
     chaseTargets = betrayal ? [] : getChaseTargetIds(next, piece);
+    trueChaseTargets = betrayal || gaveCheck ? [] : getTrueChaseTargetIds(next, piece);
 
     repetitionOutcome = adjudicateRepetition(next, {
       moverSide,
       gaveCheck,
       chaseTargets,
+      trueChaseTargets,
     });
     if (repetitionOutcome) {
       if (repetitionOutcome.winner) {
@@ -1475,10 +1565,11 @@ export function applyMove(state: GameState, from: Coord, to: Coord): GameState {
         next.draw = true;
         next.drawReason = repetitionOutcome.reason;
       }
+      const perpLabel = repetitionOutcome.perpetualLabel ?? '长将';
       events.unshift({
         kind: repetitionOutcome.kind,
         title: repetitionOutcome.winner
-          ? `${sideName(oppositeSide(repetitionOutcome.winner))}长将判负！`
+          ? `${sideName(oppositeSide(repetitionOutcome.winner))}${perpLabel}判负！`
           : '和棋',
         detail: repetitionOutcome.reason,
         tone: repetitionOutcome.winner ? 'danger' : 'info',
@@ -1530,7 +1621,7 @@ export function applyMove(state: GameState, from: Coord, to: Coord): GameState {
   } else if (next.draw) {
     notation += ' [和棋]';
   } else if (repetitionOutcome?.kind === 'lose_perpetual_check') {
-    notation += ' [长将判负]';
+    notation += ` [${repetitionOutcome.perpetualLabel ?? '长将'}判负]`;
   } else if (next.inCheck[nextTurn]) {
     notation += ' [将军]';
   }
@@ -1551,6 +1642,7 @@ export function applyMove(state: GameState, from: Coord, to: Coord): GameState {
     flyingGeneral: isFlyingGeneral,
     gaveCheck,
     chaseTargets,
+    trueChaseTargets,
     notation,
   };
 

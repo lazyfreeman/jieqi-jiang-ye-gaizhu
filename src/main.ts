@@ -2684,7 +2684,7 @@ function renderRulesModal(): string {
             <li><strong>应将与将死</strong>：明将现身后不可送将、被将须应将；绝杀将死或困毙立即判负。</li>
             <li><strong>暗将盲狙与误杀</strong>：吃掉敌方暗将直接获胜；全盘混洗模式下若误吃己方暗帅/暗将直接判负（阵营分洗模式无己方卧底且不可吃己方暗子）。</li>
             <li><strong>飞将照面</strong>：双将现身后同行或同列无阻隔即构成照将，不可主动走成该局面。</li>
-            <li><strong>重复与自然限着</strong>：同局面三次出现时，长将判负（双方长将判和），长捉与普通重复判和；连续 60 回合无吃翻判和。</li>
+            <li><strong>重复与自然限着</strong>：同局面三次出现时，长将或一将一捉判负（双方长打判和），长捉与普通重复判和；连续 60 回合无吃翻判和。</li>
           </ul>
         </details>
         <div class="modal-actions">
@@ -2711,10 +2711,12 @@ function getShortResultReason(state: GameState): string {
       return state.winner === 'red' ? '误吃己将' : '误吃己帅';
     case 'win_no_moves':
       return '困毙';
-    case 'lose_perpetual_check':
-      return state.winner ? `${sideName(oppositeSide(state.winner))}长将判负` : '长将判负';
+    case 'lose_perpetual_check': {
+      const label = state.winReason?.includes('一将一捉') ? '一将一捉' : '长将';
+      return state.winner ? `${sideName(oppositeSide(state.winner))}${label}判负` : `${label}判负`;
+    }
     case 'draw_perpetual_check':
-      return '双方长将';
+      return state.drawReason?.includes('长打') ? '双方长打' : '双方长将';
     case 'draw_perpetual_chase':
       return '长捉不变';
     case 'draw_repetition':
@@ -3303,15 +3305,17 @@ function getRuleWarningCopy(
       case 'lose_perpetual_check': {
         const loser = warning.losingSide ?? state.turn;
         const loserLabel = actorLabel(loser);
+        const perpLabel = warning.perpetualLabel ?? '长将';
+        const actionDesc = perpLabel === '一将一捉' ? '重复一将一捉' : '重复将军';
         if (loser === state.turn) {
           return {
-            tag: '长将警告',
-            text: `本步若继续重复将军，将立即判${loserLabel}负`,
+            tag: `${perpLabel}警告`,
+            text: `本步若继续${actionDesc}，将立即判${loserLabel}负`,
           };
         }
         return {
-          tag: '长将警告',
-          text: `${loserLabel}长将已达上限，本步重复将判${loserLabel}负`,
+          tag: `${perpLabel}警告`,
+          text: `${loserLabel}${perpLabel}已达上限，本步重复将判${loserLabel}负`,
         };
       }
       case 'draw_perpetual_check':
@@ -3342,9 +3346,11 @@ function getRuleWarningCopy(
     case 'lose_perpetual_check': {
       const loser = warning.losingSide ?? state.turn;
       const loserLabel = actorLabel(loser);
+      const perpLabel = warning.perpetualLabel ?? '长将';
+      const actionDesc = perpLabel === '一将一捉' ? '一将一捉' : '重复将军';
       return {
-        tag: '长将预警',
-        text: `${loserLabel}已重复将军 ${count}/${REPETITION_LIMIT} 次，继续重复将判${loserLabel}负`,
+        tag: `${perpLabel}预警`,
+        text: `${loserLabel}已${actionDesc} ${count}/${REPETITION_LIMIT} 次，继续重复将判${loserLabel}负`,
       };
     }
     case 'draw_perpetual_check':

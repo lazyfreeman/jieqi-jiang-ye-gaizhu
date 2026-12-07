@@ -1086,13 +1086,81 @@ describe('动态九宫揭棋 核心规则引擎', () => {
       s = applyMove(s, from, to);
     }
 
-    // 三种难度下 AI 都必须避开 (4,4)->(2,5) 这步长将判负走法
-    for (const diff of ['easy', 'medium', 'hard'] as const) {
+    // 四种难度下 AI 都必须避开 (4,4)->(2,5) 这步长将判负走法
+    for (const diff of ['easy', 'medium', 'hard', 'master'] as const) {
       const mv = chooseAiMove(s, diff, () => 0.5);
       expect(mv).not.toBeNull();
       const after = applyMove(s, mv!.from, mv!.to);
       expect(after.winner).toBeNull();
     }
+  });
+
+  it('一将一捉判负：一方将与真捉同一敌方明子交替三次重复时判违规方负而非判和', () => {
+    // 复现 m23 对局核心结构：红炮在 (8,6) 隔暗子 (6,6) 将军黑将 (4,6)，黑将躲到 (4,5) 后红炮平 (8,5) 隔黑将捉无根黑车 (2,5)
+    const state = createEmptyState('red');
+    state.palaces.red = computeDynamicPalace(6, 7);
+    state.palaces.black = computeDynamicPalace(4, 6);
+    putPiece(state, { id: 11, row: 6, col: 7, owner: 'red', type: 'king', revealed: true });
+    putPiece(state, { id: 15, row: 4, col: 6, owner: 'black', type: 'king', revealed: true });
+    putPiece(state, { id: 20, row: 6, col: 6, owner: 'black', type: 'elephant', slotSide: 'red', slotType: 'soldier', revealed: false });
+    putPiece(state, { id: 26, row: 2, col: 5, owner: 'black', type: 'chariot', revealed: true });
+    putPiece(state, { id: 27, row: 8, col: 4, owner: 'red', type: 'cannon', revealed: true });
+
+    const seq: Array<[Coord, Coord]> = [
+      [{ row: 8, col: 4 }, { row: 8, col: 6 }], // #1 红炮将军 (P1 第1次)
+      [{ row: 4, col: 6 }, { row: 4, col: 5 }], // #2 黑将唯一应将
+      [{ row: 8, col: 6 }, { row: 8, col: 5 }], // #3 红炮真捉黑车
+      [{ row: 4, col: 5 }, { row: 4, col: 6 }], // #4 黑将撤架解捉
+      [{ row: 8, col: 5 }, { row: 8, col: 6 }], // #5 红炮将军 (P1 第2次)
+      [{ row: 4, col: 6 }, { row: 4, col: 5 }], // #6 黑将唯一应将
+      [{ row: 8, col: 6 }, { row: 8, col: 5 }], // #7 红炮真捉黑车
+      [{ row: 4, col: 5 }, { row: 4, col: 6 }], // #8 黑将撤架解捉
+    ];
+
+    let s = state;
+    for (let i = 0; i < seq.length; i++) {
+      s = applyMove(s, seq[i][0], seq[i][1]);
+      expect(s.winner).toBeNull();
+      expect(s.draw).toBe(false);
+      if (i === 4) {
+        const upcoming = getRuleWarning(s);
+        expect(upcoming?.kind).toBe('lose_perpetual_check');
+        expect(upcoming?.urgency).toBe('upcoming');
+        expect(upcoming?.perpetualLabel).toBe('一将一捉');
+        expect(upcoming?.losingSide).toBe('red');
+      }
+    }
+
+    // 第 9 步轮到红方前应弹出紧急一将一捉警告，精确标出 (8,5)->(8,6)
+    const imminent = getRuleWarning(s);
+    expect(imminent?.kind).toBe('lose_perpetual_check');
+    expect(imminent?.urgency).toBe('imminent');
+    expect(imminent?.perpetualLabel).toBe('一将一捉');
+    expect(imminent?.losingSide).toBe('red');
+    expect(imminent?.triggerMoves).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          from: { row: 8, col: 5 },
+          to: { row: 8, col: 6 },
+          kind: 'lose_perpetual_check',
+          perpetualLabel: '一将一捉',
+          winner: 'black',
+        }),
+      ])
+    );
+
+    // 若红方坚持继续一将一捉，判红方负而非判和
+    const persisted = applyMove(s, { row: 8, col: 5 }, { row: 8, col: 6 });
+    expect(persisted.draw).toBe(false);
+    expect(persisted.winner).toBe('black');
+    expect(persisted.winReason).toContain('一将一捉');
+    expect(persisted.lastMove?.notation).toContain('[一将一捉判负]');
+
+    // 若红方变招（如平炮到 (8,4)），对局正常继续
+    const varied = applyMove(s, { row: 8, col: 5 }, { row: 8, col: 4 });
+    expect(varied.winner).toBeNull();
+    expect(varied.draw).toBe(false);
+    expect(getRuleWarning(varied)).toBeNull();
   });
 
   it('允许吃己方半场暗子（明子、暗子、炮翻山均可），但仍不可吃己方明子', () => {

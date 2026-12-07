@@ -100,6 +100,8 @@ export interface MoveRecord {
   gaveCheck: boolean;
   /** 本步走完后，走子方刚走动的棋子能合法吃到的敌方棋子 id（用于长捉判定，不含明将） */
   chaseTargets: number[];
+  /** 本步走完后，刚走动的己方明子对敌方明子构成的真捉目标 id（用于一将一捉判定，绝不读取暗子身份） */
+  trueChaseTargets?: number[];
   notation: string;
 }
 
@@ -141,6 +143,7 @@ export interface RepetitionTriggerMove {
   winner: Side | null;
   reason: string;
   chaseActor?: string;
+  perpetualLabel?: '长将' | '一将一捉';
 }
 
 export interface RuleWarning {
@@ -155,6 +158,8 @@ export interface RuleWarning {
   repetitionCount?: number;
   /** 长捉预警时的长捉方描述（如 '红方长捉' / '黑方长捉' / '双方长捉'） */
   chaseActor?: string;
+  /** 长将 / 一将一捉判负预警的具体违规类型标签 */
+  perpetualLabel?: '长将' | '一将一捉';
   /** 自然限着预警时距离判和还剩多少步（ply） */
   remainingPlies?: number;
   /** 当前轮走方所有走完就会立刻触发重复局面裁决的合法走法（用于棋盘落点标记） */
