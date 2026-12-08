@@ -3593,7 +3593,6 @@ function renderHomeView(): string {
       ${renderHomeRecordsBanner()}
 
       <footer class="home-footer">
-        <button type="button" class="icon-btn" data-action="open-records">历史棋谱</button>
         <button type="button" class="icon-btn" data-action="open-rules">玩法规则</button>
         <button type="button" class="icon-btn" data-action="toggle-sound">${sound.enabled ? '音效: 开' : '音效: 关'}</button>
       </footer>
