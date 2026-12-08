@@ -1,3 +1,4 @@
+import type { AiDifficulty, GameEventKind, GameMode, GameVariant, Side } from '../engine/types';
 import {
   parseGameRecord,
   parseGameRecordSummary,
@@ -67,15 +68,56 @@ export interface GameRecordRepositoryOptions {
 }
 
 export const CLOUD_INDEX_KEY = 'jieqi_rec_idx';
+export const CLOUD_INDEX_SHARD_PREFIX = 'jieqi_rec_idx_';
 export const CLOUD_RECORD_KEY_PREFIX = 'jieqi_rec_';
 export const DEFAULT_MAX_RECORDS = 30;
+/**
+ * 单个云存储 KV 项（key + value 的 UTF-8 字节总长度）安全上限。
+ * B站/小游戏云存储单条 KV 上限通常为 1024 字节 (1KB)，留出余量避免超限拒写。
+ */
+export const MAX_CLOUD_KV_BYTES = 900;
 /** 哔哩哔哩 Toy 平台云存储 / 排行榜共享额度限流错误码 */
 export const TOY_RATE_LIMIT_ERROR_CODE = 307044;
 /** 哔哩哔哩未登录业务码 */
 export const TOY_NOT_LOGGED_IN_CODE = -101;
 
+export function cloudIndexShardKey(shardIndex: number): string {
+  return shardIndex <= 0 ? CLOUD_INDEX_KEY : `${CLOUD_INDEX_SHARD_PREFIX}${shardIndex}`;
+}
+
 export function cloudRecordKey(id: string): string {
   return `${CLOUD_RECORD_KEY_PREFIX}${id}`;
+}
+
+export function cloudRecordChunkKey(id: string, chunkIndex: number): string {
+  return chunkIndex <= 0 ? cloudRecordKey(id) : `${CLOUD_RECORD_KEY_PREFIX}${id}_${chunkIndex}`;
+}
+
+const utf8Encoder = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
+
+export function utf8ByteLength(text: string): number {
+  if (utf8Encoder) {
+    return utf8Encoder.encode(text).length;
+  }
+  let bytes = 0;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code <= 0x7f) {
+      bytes += 1;
+    } else if (code <= 0x7ff) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+      bytes += 4;
+      i++;
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
+export function cloudKvByteLength(key: string, value: string): number {
+  return utf8ByteLength(key) + utf8ByteLength(value);
 }
 
 export function isRateLimitError(err: unknown): boolean {
@@ -167,28 +209,349 @@ function sortSummariesNewestFirst(list: GameRecordSummary[]): GameRecordSummary[
   });
 }
 
-function parseIndexJson(raw: string | undefined | null): GameRecordSummary[] {
-  if (!raw) return [];
-  try {
-    const parsed = JSON.parse(raw) as unknown;
-    const arr = Array.isArray(parsed)
-      ? parsed
-      : parsed && typeof parsed === 'object' && Array.isArray((parsed as { items?: unknown }).items)
-        ? (parsed as { items: unknown[] }).items
-        : [];
-    const results: GameRecordSummary[] = [];
-    for (let i = 0; i < arr.length; i++) {
-      const item = parseGameRecordSummary(arr[i]);
-      if (item) results.push(item);
-    }
-    return sortSummariesNewestFirst(results);
-  } catch {
-    return [];
+const COMPACT_MODES: readonly GameMode[] = ['pve', 'pvp', 'online'];
+const COMPACT_VARIANTS: readonly GameVariant[] = ['mixed', 'faction'];
+const COMPACT_DIFFICULTIES: readonly AiDifficulty[] = ['easy', 'medium', 'hard', 'master'];
+const COMPACT_END_KINDS: readonly GameEventKind[] = [
+  'win_checkmate',
+  'win_exposed_king',
+  'win_capture_king',
+  'win_blind_king',
+  'win_flying_general',
+  'lose_self_king',
+  'win_no_moves',
+  'lose_perpetual_check',
+  'draw_perpetual_check',
+  'draw_perpetual_chase',
+  'draw_repetition',
+  'draw_natural_limit',
+  'win_resign',
+  'draw_agreed',
+];
+
+function defaultEndReasonForCompact(
+  endKind: GameEventKind | undefined,
+  winner: Side | null,
+  draw: boolean
+): string | null {
+  switch (endKind) {
+    case 'win_checkmate':
+      return '绝杀';
+    case 'win_exposed_king':
+      return '一步斩首';
+    case 'win_capture_king':
+      return winner === 'red' ? '吃将' : '吃帅';
+    case 'win_blind_king':
+      return winner === 'red' ? '盲吃暗将' : '盲吃暗帅';
+    case 'win_flying_general':
+      return '飞将照面';
+    case 'lose_self_king':
+      return winner === 'red' ? '误吃己将' : '误吃己帅';
+    case 'win_no_moves':
+      return '困毙';
+    case 'draw_perpetual_chase':
+      return '长捉不变';
+    case 'draw_repetition':
+      return '三次重复';
+    case 'draw_natural_limit':
+      return '自然限着';
+    case 'win_resign':
+      return '认输';
+    case 'draw_agreed':
+      return '协议和棋';
+    default:
+      if (!endKind && !winner && !draw) return '进行中';
+      return null;
   }
 }
 
-function serializeCloudIndex(summaries: GameRecordSummary[]): string {
-  return JSON.stringify(summaries.map(toGameRecordSummary));
+type CompactSummaryTuple = Array<string | number>;
+
+function encodeCompactSummaryTuple(
+  summary: GameRecordSummary,
+  detailChunkCount = 1
+): CompactSummaryTuple {
+  const modeCode = COMPACT_MODES.indexOf(summary.mode);
+  const variantCode = COMPACT_VARIANTS.indexOf(summary.variant);
+  const diffCode = summary.difficulty ? COMPACT_DIFFICULTIES.indexOf(summary.difficulty) : -1;
+  const humanCode = summary.humanSide === 'black' ? 1 : 0;
+  const startedMs = Math.max(0, Math.floor(summary.startedAt || 0));
+  const endedMs = Math.max(0, Math.floor(summary.endedAt || 0));
+  const startB36 = startedMs.toString(36);
+  const deltaMs = endedMs - startedMs;
+  const deltaB36 = deltaMs >= 0 ? deltaMs.toString(36) : `-${Math.abs(deltaMs).toString(36)}`;
+  const winnerCode = summary.winner === 'red' ? 1 : summary.winner === 'black' ? 2 : 0;
+  const drawCode = summary.draw ? 1 : 0;
+  const kindIdx = summary.endKind ? COMPACT_END_KINDS.indexOf(summary.endKind) : -1;
+  const endKindCode: number | string =
+    kindIdx >= 0 ? kindIdx : summary.endKind ? summary.endKind : -1;
+
+  const defaultReason = defaultEndReasonForCompact(summary.endKind, summary.winner, summary.draw);
+  const customReason =
+    defaultReason !== null && summary.endReason === defaultReason ? '' : summary.endReason;
+
+  const tuple: CompactSummaryTuple = [
+    summary.id,
+    modeCode >= 0 ? modeCode : 0,
+    variantCode >= 0 ? variantCode : 0,
+    diffCode,
+    humanCode,
+    startB36,
+    deltaB36,
+    summary.moveCount,
+    winnerCode,
+    drawCode,
+    endKindCode,
+  ];
+
+  const chunks = Math.max(1, Math.floor(detailChunkCount));
+  if (chunks > 1) {
+    tuple.push(customReason, chunks);
+  } else if (customReason.length > 0) {
+    tuple.push(customReason);
+  }
+  return tuple;
+}
+
+function parseBase36Signed(raw: unknown): number | null {
+  if (typeof raw === 'number' && Number.isFinite(raw)) return Math.floor(raw);
+  if (typeof raw !== 'string' || raw.length === 0) return null;
+  const neg = raw.startsWith('-');
+  const body = neg ? raw.slice(1) : raw;
+  if (!/^[0-9a-z]+$/i.test(body)) return null;
+  const val = parseInt(body, 36);
+  if (!Number.isFinite(val)) return null;
+  return neg ? -val : val;
+}
+
+function decodeCompactSummaryTuple(
+  raw: unknown
+): { summary: GameRecordSummary; detailChunkCount: number } | null {
+  if (!Array.isArray(raw) || raw.length < 11) return null;
+  const id = raw[0];
+  if (typeof id !== 'string' || !/^[a-zA-Z0-9_-]{1,64}$/.test(id)) return null;
+
+  const mode = COMPACT_MODES[Number(raw[1])];
+  if (!mode) return null;
+  const variant: GameVariant = COMPACT_VARIANTS[Number(raw[2])] ?? 'mixed';
+  const diffIdx = Number(raw[3]);
+  const difficulty =
+    Number.isInteger(diffIdx) && diffIdx >= 0 ? COMPACT_DIFFICULTIES[diffIdx] : undefined;
+  const humanSide: Side = Number(raw[4]) === 1 ? 'black' : 'red';
+  const startedAt = parseBase36Signed(raw[5]);
+  const deltaMs = parseBase36Signed(raw[6]);
+  if (startedAt === null || deltaMs === null) return null;
+  const endedAt = Math.max(0, startedAt + deltaMs);
+  const moveCount =
+    typeof raw[7] === 'number' && Number.isInteger(raw[7]) && raw[7] >= 0 ? raw[7] : 0;
+  const winnerCode = Number(raw[8]);
+  const winner: Side | null = winnerCode === 1 ? 'red' : winnerCode === 2 ? 'black' : null;
+  const draw = Number(raw[9]) === 1;
+
+  let endKind: GameEventKind | undefined;
+  const rawKind = raw[10];
+  if (typeof rawKind === 'number' && Number.isInteger(rawKind) && rawKind >= 0) {
+    endKind = COMPACT_END_KINDS[rawKind];
+  } else if (typeof rawKind === 'string' && rawKind.length > 0) {
+    endKind = rawKind as GameEventKind;
+  }
+
+  const rawReason = typeof raw[11] === 'string' ? raw[11] : '';
+  const defaultReason = defaultEndReasonForCompact(endKind, winner, draw);
+  const endReason = rawReason.length > 0 ? rawReason : (defaultReason ?? '');
+
+  const rawChunks = raw[12];
+  const detailChunkCount =
+    typeof rawChunks === 'number' && Number.isInteger(rawChunks) && rawChunks > 1 ? rawChunks : 1;
+
+  const summary: GameRecordSummary = {
+    id,
+    v: 1,
+    mode,
+    variant,
+    humanSide,
+    startedAt,
+    endedAt,
+    moveCount,
+    winner,
+    draw,
+    endReason,
+  };
+  if (difficulty) summary.difficulty = difficulty;
+  if (endKind) summary.endKind = endKind;
+  return { summary, detailChunkCount };
+}
+
+function parseSummaryListEntries(
+  entries: unknown[],
+  outSummaries: GameRecordSummary[],
+  outChunkCounts: Map<string, number>
+): void {
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    if (Array.isArray(entry)) {
+      const decoded = decodeCompactSummaryTuple(entry);
+      if (decoded) {
+        outSummaries.push(decoded.summary);
+        if (decoded.detailChunkCount > 1) {
+          outChunkCounts.set(decoded.summary.id, decoded.detailChunkCount);
+        }
+      }
+    } else {
+      const legacy = parseGameRecordSummary(entry);
+      if (legacy) {
+        outSummaries.push(legacy);
+      }
+    }
+  }
+}
+
+function dedupeAndSortSummaries(list: GameRecordSummary[]): GameRecordSummary[] {
+  const map = new Map<string, GameRecordSummary>();
+  for (let i = 0; i < list.length; i++) {
+    const item = list[i];
+    const prev = map.get(item.id);
+    if (!prev || item.endedAt >= prev.endedAt) {
+      map.set(item.id, item);
+    }
+  }
+  return sortSummariesNewestFirst(Array.from(map.values()));
+}
+
+/**
+ * 将棋谱索引编码为紧凑 v2 格式，并按单条 KV ≤ MAX_CLOUD_KV_BYTES 自动分片。
+ */
+export function serializeCloudIndexShards(
+  summaries: GameRecordSummary[],
+  detailChunkCounts: ReadonlyMap<string, number> = new Map(),
+  maxKvBytes = MAX_CLOUD_KV_BYTES
+): { items: Record<string, string>; shardCount: number } {
+  const cleanList = summaries.map(toGameRecordSummary);
+  if (cleanList.length === 0) {
+    return {
+      items: { [CLOUD_INDEX_KEY]: JSON.stringify({ v: 2, s: 1, i: [] }) },
+      shardCount: 1,
+    };
+  }
+
+  const tuples = cleanList.map((s) =>
+    encodeCompactSummaryTuple(s, detailChunkCounts.get(s.id) ?? 1)
+  );
+
+  // 为分片 0 预留 2 位分片数占位符（s 最大 99）
+  const shard0PrefixBytes =
+    utf8ByteLength(CLOUD_INDEX_KEY) + utf8ByteLength('{"v":2,"s":99,"i":[]}');
+
+  const shards: CompactSummaryTuple[][] = [];
+  let curShard: CompactSummaryTuple[] = [];
+  let curBytes = shard0PrefixBytes;
+
+  for (let i = 0; i < tuples.length; i++) {
+    const tuple = tuples[i];
+    const tupleBytes = utf8ByteLength(JSON.stringify(tuple));
+    const addedBytes = curShard.length === 0 ? tupleBytes : tupleBytes + 1; // 逗号占 1 字节
+
+    if (curShard.length > 0 && curBytes + addedBytes > maxKvBytes) {
+      shards.push(curShard);
+      const nextKey = cloudIndexShardKey(shards.length);
+      curShard = [tuple];
+      curBytes = utf8ByteLength(nextKey) + 2 + tupleBytes; // '[]' 占 2 字节
+    } else {
+      curShard.push(tuple);
+      curBytes += addedBytes;
+    }
+  }
+  if (curShard.length > 0) {
+    shards.push(curShard);
+  }
+
+  const shardCount = Math.max(1, shards.length);
+  const items: Record<string, string> = {
+    [CLOUD_INDEX_KEY]: JSON.stringify({ v: 2, s: shardCount, i: shards[0] ?? [] }),
+  };
+  for (let s = 1; s < shardCount; s++) {
+    items[cloudIndexShardKey(s)] = JSON.stringify(shards[s]);
+  }
+  return { items, shardCount };
+}
+
+/**
+ * 将单局完整棋谱编码为紧凑 v2 格式，并在超长对局（走子串超单条 KV 上限）时自动分片。
+ */
+export function serializeCloudRecordChunks(
+  record: GameRecord,
+  maxKvBytes = MAX_CLOUD_KV_BYTES
+): { items: Record<string, string>; chunkCount: number } {
+  const clean = serializeGameRecord(record);
+  const mainKey = cloudRecordKey(clean.id);
+  const resignedCode =
+    clean.resignedSide === 'red' ? 0 : clean.resignedSide === 'black' ? 1 : undefined;
+
+  const basePayload: Record<string, unknown> = {
+    v: 2,
+    init: clean.init,
+    mv: clean.mv,
+  };
+  if (resignedCode !== undefined) {
+    basePayload.r = resignedCode;
+  }
+
+  const singleValue = JSON.stringify(basePayload);
+  if (cloudKvByteLength(mainKey, singleValue) <= maxKvBytes) {
+    return {
+      items: { [mainKey]: singleValue },
+      chunkCount: 1,
+    };
+  }
+
+  // 超长棋局：按 4 字符（1 步）边界切分 mv，确保每个分片严格不超过 maxKvBytes
+  const shellPayload: Record<string, unknown> = {
+    v: 2,
+    init: clean.init,
+    mv: '',
+    c: 99,
+  };
+  if (resignedCode !== undefined) {
+    shellPayload.r = resignedCode;
+  }
+  const mainOverhead = cloudKvByteLength(mainKey, JSON.stringify(shellPayload));
+  const firstBudget = Math.max(4, Math.floor((maxKvBytes - mainOverhead) / 4) * 4);
+
+  const mvChunks: string[] = [clean.mv.slice(0, firstBudget)];
+  let offset = firstBudget;
+  let chunkIdx = 1;
+  while (offset < clean.mv.length) {
+    const chunkKey = cloudRecordChunkKey(clean.id, chunkIdx);
+    const chunkBudget = Math.max(4, Math.floor((maxKvBytes - utf8ByteLength(chunkKey)) / 4) * 4);
+    mvChunks.push(clean.mv.slice(offset, offset + chunkBudget));
+    offset += chunkBudget;
+    chunkIdx++;
+  }
+
+  const chunkCount = mvChunks.length;
+  const mainShardedPayload: Record<string, unknown> = {
+    v: 2,
+    init: clean.init,
+    mv: mvChunks[0],
+    c: chunkCount,
+  };
+  if (resignedCode !== undefined) {
+    mainShardedPayload.r = resignedCode;
+  }
+
+  const items: Record<string, string> = {
+    [mainKey]: JSON.stringify(mainShardedPayload),
+  };
+  for (let i = 1; i < chunkCount; i++) {
+    items[cloudRecordChunkKey(clean.id, i)] = mvChunks[i];
+  }
+  return { items, chunkCount };
+}
+
+interface CloudIndexFetchResult {
+  summaries: GameRecordSummary[];
+  shardCount: number;
+  chunkCounts: Map<string, number>;
 }
 
 export class GameRecordRepository {
@@ -200,6 +563,8 @@ export class GameRecordRepository {
   private readonly sleepFn: (ms: number) => Promise<void>;
 
   private indexCache: GameRecordSummary[] = [];
+  private indexShardCount = 0;
+  private detailChunkCounts = new Map<string, number>();
   private detailCache = new Map<string, GameRecord>();
   private hasLoadedCloud = false;
   private cloudLoadInFlight: Promise<GameRecordSummary[]> | null = null;
@@ -277,8 +642,97 @@ export class GameRecordRepository {
       this.updateStatus('preview_readonly', '预览模式不支持写入云存档，正式上线后自动保存');
       return 'preview_readonly';
     }
+    if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+      console.warn(`[bilibiliCloud] ${actionLabel}失败:`, error);
+    }
     this.updateStatus('error', `${actionLabel}失败，请稍后重试`);
     return 'error';
+  }
+
+  /**
+   * 从云端拉取完整索引（兼容旧版 v1 数组格式与新版 v2 紧凑分片格式；多分片时单次批量拉取）
+   */
+  private async fetchCloudIndex(api: BilibiliToyCloudApi): Promise<CloudIndexFetchResult> {
+    const res = await this.executeWithBackoff(() => api.getCloudStorage([CLOUD_INDEX_KEY]));
+    const raw = res?.[CLOUD_INDEX_KEY];
+    if (!raw) {
+      return { summaries: [], shardCount: 0, chunkCounts: new Map() };
+    }
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return { summaries: [], shardCount: 0, chunkCounts: new Map() };
+    }
+
+    const summaries: GameRecordSummary[] = [];
+    const chunkCounts = new Map<string, number>();
+
+    // 新版 v2 紧凑分片格式：{ v: 2, s: shardCount, i: [...] }
+    if (
+      parsed &&
+      typeof parsed === 'object' &&
+      !Array.isArray(parsed) &&
+      (parsed as { v?: unknown }).v === 2 &&
+      Array.isArray((parsed as { i?: unknown }).i)
+    ) {
+      const obj = parsed as { s?: unknown; i: unknown[] };
+      parseSummaryListEntries(obj.i, summaries, chunkCounts);
+      const rawShardCount = Number(obj.s);
+      const shardCount =
+        Number.isInteger(rawShardCount) && rawShardCount >= 1
+          ? Math.min(32, rawShardCount)
+          : 1;
+
+      if (shardCount > 1) {
+        const extraKeys: string[] = [];
+        for (let s = 1; s < shardCount; s++) {
+          extraKeys.push(cloudIndexShardKey(s));
+        }
+        const extraRes = await this.executeWithBackoff(() => api.getCloudStorage(extraKeys));
+        for (let s = 1; s < shardCount; s++) {
+          const shardRaw = extraRes?.[cloudIndexShardKey(s)];
+          if (!shardRaw) continue;
+          try {
+            const shardParsed = JSON.parse(shardRaw) as unknown;
+            if (Array.isArray(shardParsed)) {
+              parseSummaryListEntries(shardParsed, summaries, chunkCounts);
+            }
+          } catch {
+            // 忽略单个损坏分片，保留其余棋谱
+          }
+        }
+      }
+
+      return {
+        summaries: dedupeAndSortSummaries(summaries),
+        shardCount,
+        chunkCounts,
+      };
+    }
+
+    // 兼容旧版 v1 格式（JSON 数组或 { items: [...] }）
+    const legacyArr = Array.isArray(parsed)
+      ? parsed
+      : parsed && typeof parsed === 'object' && Array.isArray((parsed as { items?: unknown }).items)
+        ? (parsed as { items: unknown[] }).items
+        : [];
+    parseSummaryListEntries(legacyArr, summaries, chunkCounts);
+    return {
+      summaries: dedupeAndSortSummaries(summaries),
+      shardCount: 1,
+      chunkCounts,
+    };
+  }
+
+  private collectRecordCloudKeys(id: string, chunkCountMap: ReadonlyMap<string, number>): string[] {
+    const chunks = Math.max(1, chunkCountMap.get(id) ?? 1);
+    const keys: string[] = [cloudRecordKey(id)];
+    for (let c = 1; c < chunks; c++) {
+      keys.push(cloudRecordChunkKey(id, c));
+    }
+    return keys;
   }
 
   getCachedSummaries(): GameRecordSummary[] {
@@ -342,11 +796,19 @@ export class GameRecordRepository {
 
     this.updateStatus('syncing', '正在加载哔哩哔哩云存档…');
 
-    const task = this.executeWithBackoff(() => api.getCloudStorage([CLOUD_INDEX_KEY]))
-      .then((res) => {
-        const cloudList = parseIndexJson(res?.[CLOUD_INDEX_KEY]).slice(0, this.maxRecords);
+    const task = this.fetchCloudIndex(api)
+      .then((fetched) => {
+        const cloudList = fetched.summaries.slice(0, this.maxRecords);
         this.indexCache = cloudList;
+        this.indexShardCount = fetched.shardCount;
         const validIds = new Set(cloudList.map((item) => item.id));
+        const nextChunkCounts = new Map<string, number>();
+        fetched.chunkCounts.forEach((count, recId) => {
+          if (validIds.has(recId) && count > 1) {
+            nextChunkCounts.set(recId, count);
+          }
+        });
+        this.detailChunkCounts = nextChunkCounts;
         for (const cachedId of Array.from(this.detailCache.keys())) {
           if (!validIds.has(cachedId)) {
             this.detailCache.delete(cachedId);
@@ -387,7 +849,7 @@ export class GameRecordRepository {
   }
 
   /**
-   * 自动保存一局已结束棋谱到哔哩哔哩云存档（单次批量写入索引与详情，首次写入前先拉取云端索引防止多端覆盖）
+   * 自动保存一局已结束棋谱到哔哩哔哩云存档（单次批量写入紧凑分片索引与详情，首次写入前先拉取云端索引防止多端覆盖）
    */
   async saveRecord(record: GameRecord): Promise<{
     syncedToCloud: boolean;
@@ -410,9 +872,13 @@ export class GameRecordRepository {
     try {
       // 多端防覆盖：若本会话尚未读取过云端索引，先拉取一次再合并
       let baseIndex = this.indexCache;
+      let prevShardCount = this.indexShardCount;
+      let baseChunkCounts = this.detailChunkCounts;
       if (!this.hasLoadedCloud) {
-        const res = await this.executeWithBackoff(() => api.getCloudStorage([CLOUD_INDEX_KEY]));
-        baseIndex = parseIndexJson(res?.[CLOUD_INDEX_KEY]);
+        const fetched = await this.fetchCloudIndex(api);
+        baseIndex = fetched.summaries;
+        prevShardCount = fetched.shardCount;
+        baseChunkCounts = fetched.chunkCounts;
         this.hasLoadedCloud = true;
       }
 
@@ -423,21 +889,52 @@ export class GameRecordRepository {
       const kept = nextSorted.slice(0, this.maxRecords);
       const evictedIds = nextSorted.slice(this.maxRecords).map((item) => item.id);
 
+      const { items: recordItems, chunkCount: recordChunkCount } =
+        serializeCloudRecordChunks(cleanRecord);
+
+      const prevRecordChunkCount = baseChunkCounts.get(cleanRecord.id) ?? 1;
+      const nextChunkCounts = new Map<string, number>(baseChunkCounts);
+      if (recordChunkCount > 1) {
+        nextChunkCounts.set(cleanRecord.id, recordChunkCount);
+      } else {
+        nextChunkCounts.delete(cleanRecord.id);
+      }
+      for (let i = 0; i < evictedIds.length; i++) {
+        nextChunkCounts.delete(evictedIds[i]);
+      }
+
+      const { items: indexItems, shardCount: nextShardCount } = serializeCloudIndexShards(
+        kept,
+        nextChunkCounts
+      );
+
       const batchItems: Record<string, string> = {
-        [CLOUD_INDEX_KEY]: serializeCloudIndex(kept),
-        [cloudRecordKey(cleanRecord.id)]: JSON.stringify(cleanRecord),
+        ...indexItems,
+        ...recordItems,
       };
 
       await this.executeWithBackoff(() => api.setCloudStorage(batchItems));
 
       this.indexCache = kept;
+      this.indexShardCount = nextShardCount;
+      this.detailChunkCounts = nextChunkCounts;
       this.detailCache.set(cleanRecord.id, cleanRecord);
       this.purgeCachedDetails(evictedIds);
       this.lastSyncedAt = Date.now();
       this.updateStatus('synced', '已自动保存至哔哩哔哩云存档');
 
-      if (evictedIds.length > 0) {
-        this.scheduleEvictedCloudCleanup(api, evictedIds.map(cloudRecordKey));
+      const cleanupKeys: string[] = [];
+      for (let i = 0; i < evictedIds.length; i++) {
+        cleanupKeys.push(...this.collectRecordCloudKeys(evictedIds[i], baseChunkCounts));
+      }
+      for (let s = nextShardCount; s < prevShardCount; s++) {
+        cleanupKeys.push(cloudIndexShardKey(s));
+      }
+      for (let c = recordChunkCount; c < prevRecordChunkCount; c++) {
+        cleanupKeys.push(cloudRecordChunkKey(cleanRecord.id, c));
+      }
+      if (cleanupKeys.length > 0) {
+        this.scheduleEvictedCloudCleanup(api, cleanupKeys);
       }
 
       return { syncedToCloud: true, status: 'synced' };
@@ -448,7 +945,7 @@ export class GameRecordRepository {
   }
 
   /**
-   * 按需加载某局完整棋谱（命中内存缓存时 0 请求；否则单次 getCloudStorage 拉取并缓存）
+   * 按需加载某局完整棋谱（命中内存缓存时 0 请求；兼容旧版 v1 与新版 v2 分片格式）
    */
   async loadRecordDetail(id: string): Promise<GameRecord | null> {
     const cached = this.detailCache.get(id);
@@ -473,7 +970,74 @@ export class GameRecordRepository {
         );
         return null;
       }
-      const parsed = parseGameRecord(JSON.parse(raw) as unknown);
+
+      const parsedJson = JSON.parse(raw) as unknown;
+      let parsed: GameRecord | null = null;
+
+      if (
+        parsedJson &&
+        typeof parsedJson === 'object' &&
+        !Array.isArray(parsedJson) &&
+        (parsedJson as { v?: unknown }).v === 2 &&
+        typeof (parsedJson as { init?: unknown }).init === 'string' &&
+        typeof (parsedJson as { mv?: unknown }).mv === 'string'
+      ) {
+        const obj = parsedJson as {
+          v: 2;
+          init: string;
+          mv: string;
+          r?: number;
+          c?: number;
+        };
+
+        let summary = this.indexCache.find((item) => item.id === id);
+        if (!summary && !this.hasLoadedCloud) {
+          const fetched = await this.fetchCloudIndex(api);
+          this.indexCache = fetched.summaries.slice(0, this.maxRecords);
+          this.indexShardCount = fetched.shardCount;
+          this.detailChunkCounts = fetched.chunkCounts;
+          this.hasLoadedCloud = true;
+          summary = this.indexCache.find((item) => item.id === id);
+        }
+
+        if (summary) {
+          let fullMv = obj.mv;
+          const chunkCount =
+            typeof obj.c === 'number' && Number.isInteger(obj.c) && obj.c > 1 ? obj.c : 1;
+          let chunksComplete = true;
+
+          if (chunkCount > 1) {
+            const extraKeys: string[] = [];
+            for (let c = 1; c < chunkCount; c++) {
+              extraKeys.push(cloudRecordChunkKey(id, c));
+            }
+            const chunkRes = await this.executeWithBackoff(() => api.getCloudStorage(extraKeys));
+            for (let c = 1; c < chunkCount; c++) {
+              const part = chunkRes?.[cloudRecordChunkKey(id, c)];
+              if (typeof part !== 'string') {
+                chunksComplete = false;
+                break;
+              }
+              fullMv += part;
+            }
+          }
+
+          if (chunksComplete) {
+            const candidate: Record<string, unknown> = {
+              ...summary,
+              init: obj.init,
+              mv: fullMv,
+            };
+            if (obj.r === 0) candidate.resignedSide = 'red';
+            else if (obj.r === 1) candidate.resignedSide = 'black';
+            parsed = parseGameRecord(candidate);
+          }
+        }
+      } else {
+        // 兼容旧版 v1 完整棋谱 JSON
+        parsed = parseGameRecord(parsedJson);
+      }
+
       if (!parsed) {
         this.updateStatus('error', '云端棋谱数据格式异常');
         return null;
@@ -510,18 +1074,36 @@ export class GameRecordRepository {
     this.updateStatus('syncing', '正在从哔哩哔哩云存档删除…');
     try {
       let baseIndex = this.indexCache;
+      let prevShardCount = this.indexShardCount;
+      let baseChunkCounts = this.detailChunkCounts;
       if (!this.hasLoadedCloud) {
-        const res = await this.executeWithBackoff(() => api.getCloudStorage([CLOUD_INDEX_KEY]));
-        baseIndex = parseIndexJson(res?.[CLOUD_INDEX_KEY]);
+        const fetched = await this.fetchCloudIndex(api);
+        baseIndex = fetched.summaries;
+        prevShardCount = fetched.shardCount;
+        baseChunkCounts = fetched.chunkCounts;
         this.hasLoadedCloud = true;
       }
+
       const nextIndex = baseIndex.filter((item) => item.id !== id);
-      await this.executeWithBackoff(() =>
-        api.setCloudStorage({ [CLOUD_INDEX_KEY]: serializeCloudIndex(nextIndex) })
+      const nextChunkCounts = new Map<string, number>(baseChunkCounts);
+      nextChunkCounts.delete(id);
+
+      const { items: indexItems, shardCount: nextShardCount } = serializeCloudIndexShards(
+        nextIndex,
+        nextChunkCounts
       );
-      await this.executeWithBackoff(() => api.removeCloudStorage([cloudRecordKey(id)]));
+
+      await this.executeWithBackoff(() => api.setCloudStorage(indexItems));
+
+      const removeKeys = this.collectRecordCloudKeys(id, baseChunkCounts);
+      for (let s = nextShardCount; s < prevShardCount; s++) {
+        removeKeys.push(cloudIndexShardKey(s));
+      }
+      await this.executeWithBackoff(() => api.removeCloudStorage(removeKeys));
 
       this.indexCache = nextIndex;
+      this.indexShardCount = nextShardCount;
+      this.detailChunkCounts = nextChunkCounts;
       this.detailCache.delete(id);
       this.lastSyncedAt = Date.now();
       this.updateStatus('synced', '已从哔哩哔哩云存档删除');

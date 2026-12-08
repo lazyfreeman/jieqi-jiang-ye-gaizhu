@@ -2678,6 +2678,19 @@ body {
   color: var(--ink-secondary);
 }
 
+.records-limit-hint {
+  margin: 8px 0 0;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--ink-secondary);
+  text-align: center;
+}
+
+.records-limit-hint.is-full {
+  color: var(--accent-red, #b43c2c);
+  font-weight: 600;
+}
+
 .record-item {
   display: flex;
   flex-direction: column;

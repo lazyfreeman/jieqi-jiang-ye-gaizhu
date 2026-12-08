@@ -66,7 +66,7 @@ import {
 import { buildCapturedDisplayItems } from './ui/captureDisplay';
 import { computeMoveDurationMs, sampleMoveAnimationFrame } from './ui/moveAnimation';
 import { sound } from './ui/sound';
-import { gameRecordRepo } from './storage/bilibiliCloud';
+import { DEFAULT_MAX_RECORDS, gameRecordRepo } from './storage/bilibiliCloud';
 import {
   createGameRecord,
   formatRecordMetaLine,
@@ -3604,7 +3604,10 @@ function renderHomeView(): string {
 function renderHomeRecordsBanner(): string {
   const summaries = gameRecordRepo.getCachedSummaries();
   const snap = gameRecordRepo.getStatusSnapshot();
-  const countText = summaries.length > 0 ? `已自动记录 ${summaries.length} 局` : '完局自动记录';
+  const countText =
+    summaries.length > 0
+      ? `已记录 ${summaries.length}/${DEFAULT_MAX_RECORDS} 局`
+      : `完局自动记录（最多 ${DEFAULT_MAX_RECORDS} 局）`;
   const envTag =
     snap.status === 'syncing'
       ? '云端加载中'
@@ -3659,9 +3662,17 @@ function renderRecordsModal(): string {
   const hasPersonalRecord = filtered.some(
     (item) => (item.mode === 'pve' || item.mode === 'online') && (item.winner || item.draw)
   );
+  const capacityText =
+    filter === 'all'
+      ? `已存 ${allSummaries.length} / ${DEFAULT_MAX_RECORDS} 局`
+      : `该分类 ${filtered.length} 局（总计 ${allSummaries.length}/${DEFAULT_MAX_RECORDS}）`;
   const statsText = hasPersonalRecord
-    ? `共 ${filtered.length} 局 · 胜 ${winCount} / 负 ${loseCount} / 和 ${drawCount}`
-    : `共 ${filtered.length} 局棋谱`;
+    ? `${capacityText} · 胜 ${winCount} / 负 ${loseCount} / 和 ${drawCount}`
+    : capacityText;
+  const isAtLimit = allSummaries.length >= DEFAULT_MAX_RECORDS;
+  const limitHintText = isAtLimit
+    ? `已达云存档上限（${DEFAULT_MAX_RECORDS} 局），下次完局将自动清除最早棋谱。`
+    : `云存档最多保留最近 ${DEFAULT_MAX_RECORDS} 局，超出后将自动清除最早棋谱。`;
 
   const statusTone =
     snap.status === 'synced'
@@ -3677,7 +3688,7 @@ function renderRecordsModal(): string {
       ? `
         <div class="records-empty">
           <div class="records-empty-title">${allSummaries.length === 0 ? '还没有对局棋谱' : '该分类下暂无棋谱'}</div>
-          <p class="records-empty-desc">完成任意对局后将自动保存棋谱至哔哩哔哩云存档。</p>
+          <p class="records-empty-desc">完成任意对局后将自动保存棋谱至哔哩哔哩云存档，最多保留最近 ${DEFAULT_MAX_RECORDS} 局，超出后自动清除最早棋谱。</p>
         </div>
       `
       : filtered
@@ -3753,6 +3764,7 @@ function renderRecordsModal(): string {
         </div>
 
         <div class="records-list">${listHtml}</div>
+        <p class="records-limit-hint${isAtLimit ? ' is-full' : ''}">${limitHintText}</p>
       </div>
     </div>
   `;

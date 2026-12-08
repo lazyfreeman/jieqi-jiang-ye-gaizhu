@@ -3,16 +3,20 @@ import { applyMove, createInitialStateFromSeed, getAllLegalMoves } from '../engi
 import {
   CLOUD_INDEX_KEY,
   GameRecordRepository,
+  MAX_CLOUD_KV_BYTES,
   TOY_NOT_LOGGED_IN_CODE,
   TOY_RATE_LIMIT_ERROR_CODE,
+  cloudIndexShardKey,
+  cloudKvByteLength,
+  cloudRecordChunkKey,
   cloudRecordKey,
   isNotLoggedInError,
   isRateLimitError,
   type BilibiliToyCloudApi,
 } from './bilibiliCloud';
-import { createGameRecord, type GameRecord } from './gameRecord';
+import { createGameRecord, toGameRecordSummary, type GameRecord } from './gameRecord';
 
-function createMockToyCloud() {
+function createMockToyCloud(options: { maxKvBytes?: number } = {}) {
   const store = new Map<string, string>();
   const getCalls: string[][] = [];
   const setCalls: Record<string, string>[] = [];
@@ -31,6 +35,18 @@ function createMockToyCloud() {
       return result;
     }),
     setCloudStorage: vi.fn(async (items: Record<string, string>) => {
+      if (options.maxKvBytes !== undefined) {
+        for (const [k, v] of Object.entries(items)) {
+          const totalBytes = cloudKvByteLength(k, v);
+          if (totalBytes > options.maxKvBytes) {
+            throw {
+              type: 'http_error',
+              code: 307000,
+              message: `KV item "${k}" exceeds ${options.maxKvBytes} bytes (got ${totalBytes})`,
+            };
+          }
+        }
+      }
       setCalls.push({ ...items });
       for (const [k, v] of Object.entries(items)) {
         store.set(k, v);
@@ -274,5 +290,146 @@ describe('哔哩哔哩云存档棋谱仓库 (bilibiliCloud)', () => {
 
     const refreshed = await repo.refreshFromCloud();
     expect(refreshed).toEqual([]);
+  });
+
+  it('严格 1KB (1024 字节) 单条 KV 上限下，连续保存 30+ 盘棋谱均成功并自动分片与淘汰', async () => {
+    const cloud = createMockToyCloud({ maxKvBytes: 1024 });
+    const repo = new GameRecordRepository({
+      toyApi: cloud.api,
+      envMode: 'toy',
+      maxRecords: 30,
+      sleep: async () => {},
+    });
+    await repo.loadIndex();
+
+    for (let i = 1; i <= 31; i++) {
+      const rec = makeSampleRecord(`m8x9abc_${String(i).padStart(4, '0')}`, 1_765_000_000_000 + i * 60_000, i);
+      rec.endKind = 'win_checkmate';
+      rec.endReason = '绝杀';
+      rec.winner = i % 2 === 0 ? 'black' : 'red';
+      const res = await repo.saveRecord(rec);
+      expect(res).toEqual({ syncedToCloud: true, status: 'synced' });
+    }
+
+    // 所有存储的键值对均严格 <= MAX_CLOUD_KV_BYTES
+    for (const [k, v] of cloud.store.entries()) {
+      expect(cloudKvByteLength(k, v)).toBeLessThanOrEqual(MAX_CLOUD_KV_BYTES);
+    }
+
+    // 30 盘应自动拆分为多个索引分片
+    expect(cloud.store.has(cloudIndexShardKey(1))).toBe(true);
+    expect(repo.getCachedSummaries()).toHaveLength(30);
+    // 第 1 盘已被淘汰
+    expect(repo.getCachedSummaries().some((s) => s.id === 'm8x9abc_0001')).toBe(false);
+
+    // 跨设备读取应完整还原 30 盘（按最新排序）
+    const deviceB = new GameRecordRepository({
+      toyApi: cloud.api,
+      envMode: 'toy',
+      maxRecords: 30,
+      sleep: async () => {},
+    });
+    const loaded = await deviceB.loadIndex();
+    expect(loaded).toHaveLength(30);
+    expect(loaded[0].id).toBe('m8x9abc_0031');
+    expect(loaded[29].id).toBe('m8x9abc_0002');
+
+    // 验证可正常读取最后一盘详情
+    const detail = await deviceB.loadRecordDetail('m8x9abc_0002');
+    expect(detail).not.toBeNull();
+    expect(detail!.id).toBe('m8x9abc_0002');
+    expect(detail!.endReason).toBe('绝杀');
+  });
+
+  it('严格 1KB 上限下，超长对局（260 步）自动分片存储、完整还原并在删除时清理全部分片', async () => {
+    const cloud = createMockToyCloud({ maxKvBytes: 1024 });
+    const repo = new GameRecordRepository({
+      toyApi: cloud.api,
+      envMode: 'toy',
+      sleep: async () => {},
+    });
+    await repo.loadIndex();
+
+    const longRec = makeSampleRecord('long_game_1', 1_765_100_000_000, 7);
+    // 构造 260 步合法坐标串（1040 字节，远超单条 1KB 上限）
+    longRec.mv = '0001'.repeat(260);
+    longRec.moveCount = 260;
+    longRec.winner = 'red';
+    longRec.endKind = 'win_resign';
+    longRec.endReason = '认输';
+    longRec.resignedSide = 'black';
+
+    const saveRes = await repo.saveRecord(longRec);
+    expect(saveRes).toEqual({ syncedToCloud: true, status: 'synced' });
+    expect(cloud.store.has(cloudRecordKey('long_game_1'))).toBe(true);
+    expect(cloud.store.has(cloudRecordChunkKey('long_game_1', 1))).toBe(true);
+
+    // 跨设备读取完整还原 260 步和 resignedSide
+    const deviceB = new GameRecordRepository({
+      toyApi: cloud.api,
+      envMode: 'toy',
+      sleep: async () => {},
+    });
+    await deviceB.loadIndex();
+    const loadedDetail = await deviceB.loadRecordDetail('long_game_1');
+    expect(loadedDetail).not.toBeNull();
+    expect(loadedDetail!.mv).toBe(longRec.mv);
+    expect(loadedDetail!.init).toBe(longRec.init);
+    expect(loadedDetail!.resignedSide).toBe('black');
+
+    // 删除该局应一并清理全部分片键
+    const delRes = await deviceB.deleteRecord('long_game_1');
+    expect(delRes).toEqual({ deletedFromCloud: true, status: 'synced' });
+    expect(cloud.store.has(cloudRecordKey('long_game_1'))).toBe(false);
+    expect(cloud.store.has(cloudRecordChunkKey('long_game_1', 1))).toBe(false);
+  });
+
+  it('向后兼容：云端已有 4 盘旧版 v1 棋谱时，可正常读取复盘并在保存第 5 盘时平滑升级为紧凑格式', async () => {
+    const cloud = createMockToyCloud({ maxKvBytes: 1024 });
+
+    // 预置 4 盘旧版 v1 格式数据（恰好 < 1024 字节，第 5 盘旧格式会超限）
+    const legacyRecords: GameRecord[] = [];
+    for (let i = 1; i <= 4; i++) {
+      const rec = makeSampleRecord(`legacy_${i}`, 1_765_200_000_000 + i * 1000, i);
+      rec.winner = 'red';
+      rec.endKind = 'win_checkmate';
+      rec.endReason = '绝杀';
+      legacyRecords.push(rec);
+      cloud.store.set(cloudRecordKey(rec.id), JSON.stringify(rec));
+    }
+    const legacyIndexJson = JSON.stringify(legacyRecords.map(toGameRecordSummary));
+    expect(cloudKvByteLength(CLOUD_INDEX_KEY, legacyIndexJson)).toBeLessThanOrEqual(1024);
+    cloud.store.set(CLOUD_INDEX_KEY, legacyIndexJson);
+
+    const repo = new GameRecordRepository({
+      toyApi: cloud.api,
+      envMode: 'toy',
+      sleep: async () => {},
+    });
+
+    // 1. 正常读取旧版 4 盘索引
+    const loadedList = await repo.loadIndex();
+    expect(loadedList.map((s) => s.id)).toEqual(['legacy_4', 'legacy_3', 'legacy_2', 'legacy_1']);
+
+    // 2. 正常加载旧版 v1 详情
+    const legacyDetail = await repo.loadRecordDetail('legacy_2');
+    expect(legacyDetail).not.toBeNull();
+    expect(legacyDetail!.init).toBe(legacyRecords[1].init);
+    expect(legacyDetail!.mv).toBe(legacyRecords[1].mv);
+
+    // 3. 保存第 5 盘（在严格 1024 字节限制下成功升级并保留全部 5 盘）
+    const fifth = makeSampleRecord('new_5', 1_765_200_010_000, 5);
+    fifth.winner = 'black';
+    fifth.endKind = 'win_capture_king';
+    fifth.endReason = '吃帅';
+    const saveRes = await repo.saveRecord(fifth);
+    expect(saveRes).toEqual({ syncedToCloud: true, status: 'synced' });
+    expect(repo.getCachedSummaries().map((s) => s.id)).toEqual([
+      'new_5',
+      'legacy_4',
+      'legacy_3',
+      'legacy_2',
+      'legacy_1',
+    ]);
   });
 });
