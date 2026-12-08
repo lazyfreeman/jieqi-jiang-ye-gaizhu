@@ -98,7 +98,6 @@ interface ReplayStoreState {
   ply: number;
   flippedView: boolean;
   revealDark: boolean;
-  showMoveList: boolean;
   autoPlaying: boolean;
   returnView: 'home' | 'game';
   reopenRecordsOnBack: boolean;
@@ -715,7 +714,6 @@ function enterReplayView(
     ply: 0,
     flippedView: defaultFlipped,
     revealDark: false,
-    showMoveList: false,
     autoPlaying: false,
     returnView,
     reopenRecordsOnBack,
@@ -3931,91 +3929,11 @@ function renderReplayCaptureStrip(
   `;
 }
 
-function renderReplayMoveListModal(replay: ReplayStoreState): string {
-  if (!replay.showMoveList) return '';
-  const finalState = replay.timeline[replay.timeline.length - 1];
-  const moves = finalState.history;
-
-  const rowsHtml: string[] = [];
-  for (let i = 0; i < moves.length; i += 2) {
-    const roundNum = Math.floor(i / 2) + 1;
-    const redMove = moves[i];
-    const blackMove = moves[i + 1];
-    const formatMoveBtn = (m: typeof redMove | undefined): string => {
-      if (!m) return `<span class="replay-move-empty"></span>`;
-      const active = replay.ply === m.moveNumber;
-      const tags: string[] = [];
-      if (m.betrayal) tags.push('反');
-      else if (m.wasDark) tags.push('翻');
-      if (m.spawnedPalaceFor) tags.push('宫');
-      if (m.gaveCheck) tags.push('将');
-      const tagHtml =
-        tags.length > 0 ? `<span class="replay-move-tag">${tags.join('')}</span>` : '';
-      return `
-        <button
-          type="button"
-          class="replay-move-btn side-${m.moverSide} ${active ? 'active' : ''}"
-          data-action="replay-jump"
-          data-ply="${m.moveNumber}"
-        >
-          <span class="replay-move-notation">${escapeHtml(m.notation)}</span>
-          ${tagHtml}
-        </button>
-      `;
-    };
-    rowsHtml.push(`
-      <div class="replay-move-row">
-        <span class="replay-move-round">${roundNum}.</span>
-        ${formatMoveBtn(redMove)}
-        ${formatMoveBtn(blackMove)}
-      </div>
-    `);
-  }
-
-  return `
-    <div class="modal-backdrop" data-action="replay-close-movelist">
-      <div class="modal-box replay-movelist-modal" data-stop-prop="true" role="dialog" aria-modal="true" aria-label="对局着法列表">
-        <div class="records-modal-header">
-          <div class="records-header-left">
-            <h2>着法谱单</h2>
-            <span class="records-stats-sub">${escapeHtml(formatRecordTitle(replay.record))} · 共 ${moves.length} 步</span>
-          </div>
-          <button type="button" class="icon-btn subtle online-close-btn" data-action="replay-close-movelist">关闭</button>
-        </div>
-        <div class="replay-movelist-jump-start">
-          <button
-            type="button"
-            class="replay-move-btn ${replay.ply === 0 ? 'active' : ''}"
-            data-action="replay-jump"
-            data-ply="0"
-          >第 0 步 · 开局初始局面</button>
-        </div>
-        <div class="replay-movelist-body">
-          ${rowsHtml.length > 0 ? rowsHtml.join('') : '<p class="records-empty-desc">本局暂无走子记录</p>'}
-        </div>
-      </div>
-    </div>
-  `;
-}
-
 function renderReplayView(replay: ReplayStoreState): string {
   const maxPly = Math.max(0, replay.timeline.length - 1);
   const state = replay.timeline[replay.ply] ?? replay.timeline[0];
   const isAtStart = replay.ply <= 0;
   const isAtEnd = replay.ply >= maxPly;
-  const outcome = formatRecordOutcome(replay.record);
-
-  const stepDesc = (() => {
-    if (replay.ply === 0) {
-      return `开局初始局面 · ${formatRecordTitle(replay.record)}`;
-    }
-    const last = state.lastMove;
-    const moveText = last ? `第 ${last.moveNumber} 步 ${sideName(last.moverSide)}：${last.notation}` : `第 ${replay.ply} 步`;
-    if (isAtEnd && (state.winner || state.draw)) {
-      return `${moveText} · ${outcome.label}${replay.record.endReason ? `（${replay.record.endReason}）` : ''}`;
-    }
-    return moveText;
-  })();
 
   return `
     <div class="app-shell game-shell replay-shell">
@@ -4050,12 +3968,6 @@ function renderReplayView(replay: ReplayStoreState): string {
               data-action="replay-flip"
               title="翻转棋盘"
             >翻转</button>
-            <button
-              type="button"
-              class="replay-mini-btn"
-              data-action="replay-toggle-movelist"
-              title="查看全部着法"
-            >谱单</button>
           </div>
         </header>
 
@@ -4074,20 +3986,6 @@ function renderReplayView(replay: ReplayStoreState): string {
         ${renderReplayCaptureStrip('bottom', state, replay)}
 
         <section class="replay-controls" aria-label="棋谱复盘控制栏">
-          <div class="replay-step-info">
-            <span class="replay-step-text">${escapeHtml(stepDesc)}</span>
-          </div>
-          <div class="replay-slider-row">
-            <input
-              type="range"
-              class="replay-slider"
-              data-replay-slider="true"
-              min="0"
-              max="${maxPly}"
-              value="${replay.ply}"
-              aria-label="步数进度条"
-            />
-          </div>
           <div class="replay-btn-row">
             <button type="button" class="replay-ctrl-btn" data-action="replay-first" ${isAtStart ? 'disabled' : ''} title="回到开局 (Home)">|&lt;</button>
             <button type="button" class="replay-ctrl-btn" data-action="replay-prev" ${isAtStart ? 'disabled' : ''} title="上一步 (←)">&lt;</button>
@@ -4433,7 +4331,6 @@ function render(): void {
   if (store.view === 'replay' && store.replay) {
     app.innerHTML = `
       ${renderReplayView(store.replay)}
-      ${renderReplayMoveListModal(store.replay)}
       ${renderConfirmModal()}
       ${toastHtml}
     `;
@@ -4484,11 +4381,6 @@ document.addEventListener('input', (ev) => {
     if (input.dataset.onlineRoomInput === 'true') {
       store.online.roomInput = input.value;
       store.online.errorMessage = null;
-    } else if (input.dataset.replaySlider === 'true' && store.view === 'replay' && store.replay) {
-      const nextPly = Number(input.value);
-      if (Number.isInteger(nextPly)) {
-        setReplayPly(nextPly, true);
-      }
     }
   }
 });
@@ -4525,8 +4417,7 @@ document.addEventListener('click', (ev) => {
     (action === 'close-rules' ||
       action === 'close-victory' ||
       action === 'confirm-cancel' ||
-      action === 'close-records' ||
-      action === 'replay-close-movelist') &&
+      action === 'close-records') &&
     target.closest('[data-stop-prop="true"]') &&
     actionEl.classList.contains('modal-backdrop')
   ) {
@@ -4955,27 +4846,6 @@ document.addEventListener('click', (ev) => {
         render();
       }
       break;
-    case 'replay-toggle-movelist':
-      if (store.replay) {
-        store.replay.showMoveList = !store.replay.showMoveList;
-        render();
-      }
-      break;
-    case 'replay-close-movelist':
-      if (store.replay) {
-        store.replay.showMoveList = false;
-        render();
-      }
-      break;
-    case 'replay-jump': {
-      const rawPly = actionEl.dataset.ply;
-      const targetPly = rawPly !== undefined ? Number(rawPly) : Number.NaN;
-      if (store.replay && Number.isInteger(targetPly)) {
-        store.replay.showMoveList = false;
-        setReplayPly(targetPly, true);
-      }
-      break;
-    }
   }
 });
 
@@ -4991,12 +4861,7 @@ document.addEventListener('keydown', (ev) => {
       store.confirmDialog = null;
       render();
     } else if (store.view === 'replay' && store.replay) {
-      if (store.replay.showMoveList) {
-        store.replay.showMoveList = false;
-        render();
-      } else {
-        exitReplayView();
-      }
+      exitReplayView();
     } else if (store.records.showModal) {
       store.records.showModal = false;
       render();
