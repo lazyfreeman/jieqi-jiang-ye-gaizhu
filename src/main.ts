@@ -93,9 +93,6 @@ interface RecordsStoreState {
   filter: RecordFilterMode;
   loadingDetailId: string | null;
   togglingFavoriteId: string | null;
-  showImportBox: boolean;
-  importInput: string;
-  importError: string | null;
   lastAutoSaveStatus: 'idle' | 'saving' | 'saved_cloud' | 'info' | 'error';
   lastAutoSaveMessage: string | null;
   lastSavedRecordId: string | null;
@@ -208,7 +205,6 @@ interface AppStore {
   showRulesModal: boolean;
   showVictoryModal: boolean;
   showOnlineModal: boolean;
-  dismissedMobileAppTip: boolean;
   toastMessage: string | null;
   lastSpawnedPalaceSide: Side | null;
   lastFlippedCoord: Coord | null;
@@ -286,7 +282,6 @@ const store: AppStore = {
   showRulesModal: false,
   showVictoryModal: false,
   showOnlineModal: false,
-  dismissedMobileAppTip: false,
   toastMessage: null,
   lastSpawnedPalaceSide: null,
   lastFlippedCoord: null,
@@ -323,9 +318,6 @@ const store: AppStore = {
     filter: 'all',
     loadingDetailId: null,
     togglingFavoriteId: null,
-    showImportBox: false,
-    importInput: '',
-    importError: null,
     lastAutoSaveStatus: 'idle',
     lastAutoSaveMessage: null,
     lastSavedRecordId: null,
@@ -798,14 +790,6 @@ function handleReplayCurrentGame(): void {
   enterReplayView(record, 'game', false);
 }
 
-function isMobileOutsideBiliApp(): boolean {
-  if (typeof navigator === 'undefined') return false;
-  const ua = navigator.userAgent || '';
-  const isMobile = /Android|iPhone|iPad|iPod|Mobile|MicroMessenger|QQ\//i.test(ua);
-  const inBiliApp = /BiliApp/i.test(ua);
-  return isMobile && !inBiliApp;
-}
-
 function handleShareReplayRecord(record: GameRecord): void {
   let token: string;
   try {
@@ -817,8 +801,8 @@ function handleShareReplayRecord(record: GameRecord): void {
   const shareUrl = buildReplayShareUrl(record);
   const metaSummary = `${record.moveCount}步${record.endReason ? ` · ${record.endReason}` : ''}`;
   const shareText = shareUrl
-    ? `来看看这局「动态九宫揭棋」复盘（${metaSummary}），点击链接查看（手机浏览器打开若未自动加载，请点右上角「B站内打开」）：${shareUrl}`
-    : `来看看这局「动态九宫揭棋」复盘（${metaSummary}），在「历史棋谱 → 导入」粘贴口令即可查看：${token}`;
+    ? `来看看这局「动态九宫揭棋」复盘（${metaSummary}），点击直接查看：${shareUrl}`
+    : `来看看这局「动态九宫揭棋」复盘（${metaSummary}）：${token}`;
 
   void copyTextToClipboard(shareText).then((ok) => {
     if (ok) {
@@ -843,21 +827,6 @@ function handleShareCurrentGame(): void {
     endedAt: Date.now(),
   });
   handleShareReplayRecord(record);
-}
-
-function handleSubmitImportReplay(): void {
-  const decoded = decodeReplayShareToken(store.records.importInput);
-  if (!decoded) {
-    store.records.importError = '未识别到有效的复盘链接或口令（需包含 JQ1_ 开头的分享码）';
-    render();
-    return;
-  }
-  const returnView: 'home' | 'game' = store.view === 'game' ? 'game' : 'home';
-  store.records.importInput = '';
-  store.records.importError = null;
-  store.records.showImportBox = false;
-  enterReplayView(decoded, returnView, false);
-  showToast('已打开分享棋谱');
 }
 
 function tryOpenReplayFromLocation(showErrorToast = false): boolean {
@@ -3684,22 +3653,6 @@ function renderHomeView(): string {
       ? '己方半场只翻己子、不可吃己方暗子、动态九宫'
       : '己方半场可能翻出对方子、可吃己方暗子、动态九宫';
 
-  const mobileAppTipHtml =
-    isMobileOutsideBiliApp() && !store.dismissedMobileAppTip
-      ? `
-      <div class="mobile-app-tip" role="note">
-        <div class="mobile-app-tip-body">
-          <strong>通过好友分享链接进入？</strong>
-          <span>手机浏览器可能拦截链接参数，请点击页面右上角「<b>B站内打开</b>」即可自动加载棋谱或联机。</span>
-        </div>
-        <div class="mobile-app-tip-actions">
-          <button type="button" class="mobile-app-tip-btn" data-action="open-import-replay">粘贴口令导入</button>
-          <button type="button" class="mobile-app-tip-close" data-action="dismiss-mobile-app-tip" aria-label="关闭提示">×</button>
-        </div>
-      </div>
-    `
-      : '';
-
   return `
     <div class="home-shell">
       <header class="home-hero">
@@ -3711,7 +3664,6 @@ function renderHomeView(): string {
         <h1 class="home-title">动态九宫揭棋</h1>
       </header>
 
-      ${mobileAppTipHtml}
       ${resumeHtml}
 
       <section class="variant-picker-card" aria-label="选择游戏玩法">
@@ -3780,7 +3732,6 @@ function renderHomeView(): string {
 
       <footer class="home-footer">
         <button type="button" class="icon-btn" data-action="open-rules">玩法规则</button>
-        <button type="button" class="icon-btn" data-action="open-import-replay">导入棋谱</button>
         <button type="button" class="icon-btn" data-action="toggle-sound">${sound.enabled ? '音效: 开' : '音效: 关'}</button>
       </footer>
     </div>
@@ -3961,7 +3912,6 @@ function renderRecordsModal(): string {
             <span class="records-stats-sub">${statsText}</span>
           </div>
           <div class="records-header-actions">
-            <button type="button" class="icon-btn record-sync-btn${store.records.showImportBox ? ' active' : ''}" data-action="toggle-import-replay">导入</button>
             ${snap.env !== 'unavailable'
               ? `<button type="button" class="icon-btn record-sync-btn" data-action="refresh-records" ${snap.status === 'syncing' ? 'disabled' : ''}>${snap.status === 'syncing' ? '刷新中…' : '刷新'}</button>`
               : ''
@@ -3974,30 +3924,6 @@ function renderRecordsModal(): string {
           <span class="records-cloud-dot" aria-hidden="true"></span>
           <span class="records-cloud-text">${escapeHtml(snap.message)}</span>
         </div>
-
-        ${store.records.showImportBox
-          ? `
-            <div class="records-import-box">
-              <div class="records-import-row">
-                <input
-                  type="text"
-                  class="records-import-input"
-                  data-replay-import-input="true"
-                  value="${escapeHtml(store.records.importInput)}"
-                  placeholder="粘贴好友分享的复盘链接或 JQ1_ 口令…"
-                  autocomplete="off"
-                  spellcheck="false"
-                />
-                <button type="button" class="icon-btn primary record-sync-btn" data-action="submit-import-replay">打开</button>
-              </div>
-              ${store.records.importError
-                ? `<div class="records-import-error">${escapeHtml(store.records.importError)}</div>`
-                : ''
-              }
-            </div>
-          `
-          : ''
-        }
 
         <div class="seg-group records-filter-tabs" role="tablist" aria-label="按对局模式筛选棋谱">
           <button type="button" class="seg-btn ${filter === 'all' ? 'active' : ''}" role="tab" aria-selected="${filter === 'all'}" data-action="records-filter-all">全部</button>
@@ -4653,9 +4579,6 @@ document.addEventListener('input', (ev) => {
     if (input.dataset.onlineRoomInput === 'true') {
       store.online.roomInput = input.value;
       store.online.errorMessage = null;
-    } else if (input.dataset.replayImportInput === 'true') {
-      store.records.importInput = input.value;
-      store.records.importError = null;
     }
   }
 });
@@ -5042,19 +4965,6 @@ document.addEventListener('click', (ev) => {
     case 'open-records':
       openRecordsModal();
       break;
-    case 'open-import-replay':
-      store.showMenu = false;
-      store.showVictoryModal = false;
-      store.records.showModal = true;
-      store.records.showImportBox = true;
-      store.records.importError = null;
-      render();
-      void gameRecordRepo.loadIndex();
-      break;
-    case 'dismiss-mobile-app-tip':
-      store.dismissedMobileAppTip = true;
-      render();
-      break;
     case 'close-records':
       store.records.showModal = false;
       render();
@@ -5064,14 +4974,6 @@ document.addEventListener('click', (ev) => {
         const snap = gameRecordRepo.getStatusSnapshot();
         showToast(snap.message);
       });
-      break;
-    case 'toggle-import-replay':
-      store.records.showImportBox = !store.records.showImportBox;
-      store.records.importError = null;
-      render();
-      break;
-    case 'submit-import-replay':
-      handleSubmitImportReplay();
       break;
     case 'records-filter-all':
       store.records.filter = 'all';
