@@ -2584,6 +2584,51 @@ body {
   font-size: 12px;
 }
 
+.record-sync-btn.active {
+  background: linear-gradient(135deg, var(--amber-mid), var(--amber-deep));
+  border-color: var(--amber-border);
+  color: #fffaf2;
+}
+
+.records-import-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border-warm);
+  background: rgba(255, 250, 240, 0.72);
+}
+
+.records-import-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.records-import-input {
+  flex: 1;
+  min-width: 0;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-warm-strong);
+  background: var(--surface-ivory);
+  color: var(--ink-main);
+  font-size: 12.5px;
+}
+
+.records-import-input:focus {
+  outline: none;
+  border-color: var(--amber-mid);
+}
+
+.records-import-error {
+  font-size: 11.5px;
+  color: var(--red-deep, #a83227);
+  font-weight: 600;
+}
+
 .records-cloud-bar {
   display: flex;
   align-items: center;

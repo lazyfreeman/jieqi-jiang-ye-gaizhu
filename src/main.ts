@@ -77,6 +77,12 @@ import {
   type GameRecord,
   type GameRecordSummary,
 } from './storage/gameRecord';
+import {
+  buildReplayShareUrl,
+  decodeReplayShareToken,
+  encodeReplayShareToken,
+  extractReplayTokenFromLocation,
+} from './storage/replayShare';
 
 type AppView = 'home' | 'game' | 'replay';
 
@@ -87,6 +93,9 @@ interface RecordsStoreState {
   filter: RecordFilterMode;
   loadingDetailId: string | null;
   togglingFavoriteId: string | null;
+  showImportBox: boolean;
+  importInput: string;
+  importError: string | null;
   lastAutoSaveStatus: 'idle' | 'saving' | 'saved_cloud' | 'info' | 'error';
   lastAutoSaveMessage: string | null;
   lastSavedRecordId: string | null;
@@ -312,6 +321,9 @@ const store: AppStore = {
     filter: 'all',
     loadingDetailId: null,
     togglingFavoriteId: null,
+    showImportBox: false,
+    importInput: '',
+    importError: null,
     lastAutoSaveStatus: 'idle',
     lastAutoSaveMessage: null,
     lastSavedRecordId: null,
@@ -782,6 +794,92 @@ function handleReplayCurrentGame(): void {
     endedAt: Date.now(),
   });
   enterReplayView(record, 'game', false);
+}
+
+function handleShareReplayRecord(record: GameRecord): void {
+  let token: string;
+  try {
+    token = encodeReplayShareToken(record);
+  } catch {
+    showToast('棋谱数据异常，无法生成分享链接');
+    return;
+  }
+  const shareUrl = buildReplayShareUrl(record);
+  const metaSummary = `${record.moveCount}步${record.endReason ? ` · ${record.endReason}` : ''}`;
+  const shareText = shareUrl
+    ? `来看看这局「动态九宫揭棋」复盘（${metaSummary}），点击直接查看：${shareUrl}`
+    : `来看看这局「动态九宫揭棋」复盘（${metaSummary}），在「历史棋谱 → 导入」粘贴口令即可查看：${token}`;
+
+  void copyTextToClipboard(shareText).then((ok) => {
+    if (ok) {
+      showToast(shareUrl ? '复盘链接已复制，好友点击即可打开查看' : '复盘口令已复制');
+    } else {
+      showToast('自动复制失败，请检查浏览器剪贴板权限');
+    }
+  });
+}
+
+function handleShareCurrentGame(): void {
+  if (store.state.moveCount <= 0) {
+    showToast('当前尚未走子，暂无棋谱可分享');
+    return;
+  }
+  const record = createGameRecord(store.initialState, store.state, {
+    id: store.records.lastSavedRecordId ?? undefined,
+    mode: store.mode,
+    difficulty: store.difficulty,
+    humanSide: store.humanSide,
+    startedAt: store.gameStartedAt,
+    endedAt: Date.now(),
+  });
+  handleShareReplayRecord(record);
+}
+
+function handleSubmitImportReplay(): void {
+  const decoded = decodeReplayShareToken(store.records.importInput);
+  if (!decoded) {
+    store.records.importError = '未识别到有效的复盘链接或口令（需包含 JQ1_ 开头的分享码）';
+    render();
+    return;
+  }
+  const returnView: 'home' | 'game' = store.view === 'game' ? 'game' : 'home';
+  store.records.importInput = '';
+  store.records.importError = null;
+  store.records.showImportBox = false;
+  enterReplayView(decoded, returnView, false);
+  showToast('已打开分享棋谱');
+}
+
+function tryOpenReplayFromLocation(showErrorToast = false): boolean {
+  if (typeof window === 'undefined') return false;
+  const token = extractReplayTokenFromLocation(window.location);
+  if (!token) return false;
+
+  if (window.location.search) {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      if (params.has('replay')) {
+        params.delete('replay');
+        const nextSearch = params.toString();
+        const nextUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}${window.location.hash}`;
+        window.history.replaceState(null, '', nextUrl);
+      }
+    } catch {
+      // 忽略沙箱环境下 replaceState 限制
+    }
+  }
+
+  const decoded = decodeReplayShareToken(token);
+  if (!decoded) {
+    if (showErrorToast) {
+      showToast('分享的复盘链接无效或已损坏');
+    }
+    return false;
+  }
+
+  enterReplayView(decoded, 'home', false);
+  showToast('已打开分享棋谱');
+  return true;
 }
 
 function handleRequestDeleteRecord(recordId: string): void {
@@ -3143,6 +3241,7 @@ function renderVictoryModal(state: GameState): string {
         <div class="modal-actions">
           <button type="button" class="icon-btn subtle" data-action="go-home">返回首页</button>
           ${state.moveCount > 0 ? `<button type="button" class="icon-btn" data-action="replay-current">复盘本局</button>` : ''}
+          ${state.moveCount > 0 ? `<button type="button" class="icon-btn" data-action="share-current-replay">分享棋谱</button>` : ''}
           <button type="button" class="icon-btn" data-action="close-victory">查看棋盘</button>
           ${onlineActionHtml}
         </div>
@@ -3805,6 +3904,7 @@ function renderRecordsModal(): string {
             <span class="records-stats-sub">${statsText}</span>
           </div>
           <div class="records-header-actions">
+            <button type="button" class="icon-btn record-sync-btn${store.records.showImportBox ? ' active' : ''}" data-action="toggle-import-replay">导入</button>
             ${snap.env !== 'unavailable'
               ? `<button type="button" class="icon-btn record-sync-btn" data-action="refresh-records" ${snap.status === 'syncing' ? 'disabled' : ''}>${snap.status === 'syncing' ? '刷新中…' : '刷新'}</button>`
               : ''
@@ -3817,6 +3917,30 @@ function renderRecordsModal(): string {
           <span class="records-cloud-dot" aria-hidden="true"></span>
           <span class="records-cloud-text">${escapeHtml(snap.message)}</span>
         </div>
+
+        ${store.records.showImportBox
+          ? `
+            <div class="records-import-box">
+              <div class="records-import-row">
+                <input
+                  type="text"
+                  class="records-import-input"
+                  data-replay-import-input="true"
+                  value="${escapeHtml(store.records.importInput)}"
+                  placeholder="粘贴好友分享的复盘链接或 JQ1_ 口令…"
+                  autocomplete="off"
+                  spellcheck="false"
+                />
+                <button type="button" class="icon-btn primary record-sync-btn" data-action="submit-import-replay">打开</button>
+              </div>
+              ${store.records.importError
+                ? `<div class="records-import-error">${escapeHtml(store.records.importError)}</div>`
+                : ''
+              }
+            </div>
+          `
+          : ''
+        }
 
         <div class="seg-group records-filter-tabs" role="tablist" aria-label="按对局模式筛选棋谱">
           <button type="button" class="seg-btn ${filter === 'all' ? 'active' : ''}" role="tab" aria-selected="${filter === 'all'}" data-action="records-filter-all">全部</button>
@@ -4041,6 +4165,12 @@ function renderReplayView(replay: ReplayStoreState): string {
                 >${isFavorite ? '★ 已收藏' : '☆ 收藏'}</button>`
               : ''
             }
+            <button
+              type="button"
+              class="replay-mini-btn"
+              data-action="replay-share"
+              title="复制复盘分享链接"
+            >分享</button>
             <button
               type="button"
               class="replay-mini-btn ${replay.revealDark ? 'active' : ''}"
@@ -4466,6 +4596,9 @@ document.addEventListener('input', (ev) => {
     if (input.dataset.onlineRoomInput === 'true') {
       store.online.roomInput = input.value;
       store.online.errorMessage = null;
+    } else if (input.dataset.replayImportInput === 'true') {
+      store.records.importInput = input.value;
+      store.records.importError = null;
     }
   }
 });
@@ -4862,6 +4995,14 @@ document.addEventListener('click', (ev) => {
         showToast(snap.message);
       });
       break;
+    case 'toggle-import-replay':
+      store.records.showImportBox = !store.records.showImportBox;
+      store.records.importError = null;
+      render();
+      break;
+    case 'submit-import-replay':
+      handleSubmitImportReplay();
+      break;
     case 'records-filter-all':
       store.records.filter = 'all';
       render();
@@ -4905,6 +5046,14 @@ document.addEventListener('click', (ev) => {
     }
     case 'replay-current':
       handleReplayCurrentGame();
+      break;
+    case 'share-current-replay':
+      handleShareCurrentGame();
+      break;
+    case 'replay-share':
+      if (store.replay) {
+        handleShareReplayRecord(store.replay.record);
+      }
       break;
     case 'replay-exit':
       exitReplayView();
@@ -5073,28 +5222,34 @@ window.addEventListener(
   { once: true }
 );
 
-if (typeof window !== 'undefined' && window.location.search) {
-  try {
-    const params = new URLSearchParams(window.location.search);
-    const rawRoom = params.get('room');
-    const parsedRoom = rawRoom ? extractRoomCode(rawRoom) : null;
-    if (parsedRoom) {
-      params.delete('room');
-      const nextSearch = params.toString();
-      const nextUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}${window.location.hash}`;
-      try {
-        window.history.replaceState(null, '', nextUrl);
-      } catch {
-        // 忽略沙箱环境下 replaceState 限制
+if (typeof window !== 'undefined') {
+  window.addEventListener('hashchange', () => {
+    void tryOpenReplayFromLocation(true);
+  });
+
+  if (!tryOpenReplayFromLocation(true) && window.location.search) {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const rawRoom = params.get('room');
+      const parsedRoom = rawRoom ? extractRoomCode(rawRoom) : null;
+      if (parsedRoom) {
+        params.delete('room');
+        const nextSearch = params.toString();
+        const nextUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}${window.location.hash}`;
+        try {
+          window.history.replaceState(null, '', nextUrl);
+        } catch {
+          // 忽略沙箱环境下 replaceState 限制
+        }
+        store.online.method = 'room';
+        store.online.tab = 'guest';
+        store.online.modalIntent = 'new';
+        store.online.roomInput = parsedRoom;
+        store.showOnlineModal = true;
+        handleJoinRoomByCode();
       }
-      store.online.method = 'room';
-      store.online.tab = 'guest';
-      store.online.modalIntent = 'new';
-      store.online.roomInput = parsedRoom;
-      store.showOnlineModal = true;
-      handleJoinRoomByCode();
+    } catch {
+      // ignore URL parse error
     }
-  } catch {
-    // ignore URL parse error
   }
 }
