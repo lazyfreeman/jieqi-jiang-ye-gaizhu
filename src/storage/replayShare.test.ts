@@ -137,4 +137,39 @@ describe('对局分享链接与复盘口令编解码 (replayShare)', () => {
     expect(decodeReplayShareToken('JQ1_invalid_corrupted_token')).toBeNull();
     expect(decodeReplayShareToken('https://www.bilibili.com/toy/demo/index.html')).toBeNull();
   });
+
+  it('分享复盘默认不包含双方 B 站信息（JQ1_），仅在显式开启时携带（JQ2_）', () => {
+    const { initial, state } = playSampleMoves(20261210, 'faction', 4);
+    const record = createGameRecord(initial, state, {
+      mode: 'online',
+      difficulty: 'medium',
+      humanSide: 'red',
+      startedAt: 1000,
+      endedAt: 2000,
+      redPlayer: { name: '红方玩家', uid: '111222' },
+      blackPlayer: { name: '黑方玩家', uid: '333444' },
+    });
+
+    const defaultToken = encodeReplayShareToken(record);
+    expect(defaultToken.startsWith('JQ1_')).toBe(true);
+    const decodedDefault = decodeReplayShareToken(defaultToken);
+    expect(decodedDefault).not.toBeNull();
+    expect(decodedDefault!.redPlayer).toBeUndefined();
+    expect(decodedDefault!.blackPlayer).toBeUndefined();
+
+    const withPlayersToken = encodeReplayShareToken(record, { includePlayers: true });
+    expect(withPlayersToken.startsWith('JQ2_')).toBe(true);
+    const decodedWithPlayers = decodeReplayShareToken(withPlayersToken);
+    expect(decodedWithPlayers).not.toBeNull();
+    expect(decodedWithPlayers!.redPlayer).toEqual({ name: '红方玩家', uid: '111222' });
+    expect(decodedWithPlayers!.blackPlayer).toEqual({ name: '黑方玩家', uid: '333444' });
+    expect(decodedWithPlayers!.mv).toBe(record.mv);
+
+    const shareUrl = buildReplayShareUrl(
+      record,
+      'https://www.bilibili.com/toy/my-jieqi/',
+      { includePlayers: true }
+    );
+    expect(shareUrl).toMatch(/\?replay=JQ2_[A-Za-z0-9_-]+$/);
+  });
 });

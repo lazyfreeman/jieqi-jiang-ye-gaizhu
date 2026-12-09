@@ -76,6 +76,16 @@ export function formatPlayerLabel(
   return fallback;
 }
 
+/**
+ * 仅当 uid 为纯数字 B 站 mid 时返回个人主页链接；应用级 openid 等非数字标识返回 null
+ */
+export function getBilibiliSpaceUrl(uid: string | undefined): string | null {
+  if (typeof uid !== 'string') return null;
+  const trimmed = uid.trim();
+  if (!/^[1-9]\d{0,19}$/.test(trimmed)) return null;
+  return `https://space.bilibili.com/${trimmed}`;
+}
+
 export interface GameRecordSummary {
   id: string;
   v: typeof GAME_RECORD_VERSION;

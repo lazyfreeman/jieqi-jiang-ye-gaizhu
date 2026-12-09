@@ -74,6 +74,7 @@ import {
   formatRecordOutcome,
   formatRecordTimestamp,
   formatRecordTitle,
+  getBilibiliSpaceUrl,
   replayGameRecordTimeline,
   type GameRecord,
   type GameRecordSummary,
@@ -216,6 +217,7 @@ interface AppStore {
   ruleWarning: RuleWarning | null;
   pvpDrawOfferBy: Side | null;
   confirmDialog: ConfirmDialogState | null;
+  shareModal: { record: GameRecord; includePlayers: boolean } | null;
   online: OnlineStoreState;
   records: RecordsStoreState;
   replay: ReplayStoreState | null;
@@ -293,6 +295,7 @@ const store: AppStore = {
   ruleWarning: null,
   pvpDrawOfferBy: null,
   confirmDialog: null,
+  shareModal: null,
   online: {
     method: 'room',
     tab: 'host',
@@ -845,15 +848,28 @@ function handleReplayCurrentGame(): void {
   enterReplayView(record, 'game', false);
 }
 
-function handleShareReplayRecord(record: GameRecord): void {
+function renderPlayerLinkHtml(
+  player: PlayerInfo | undefined,
+  fallback: string,
+  options: { includeUid?: boolean; className?: string } = {}
+): string {
+  const label = escapeHtml(formatPlayerLabel(player, fallback, Boolean(options.includeUid)));
+  const spaceUrl = getBilibiliSpaceUrl(player?.uid);
+  if (!spaceUrl) return label;
+  const cls = options.className ? ` class="${options.className}"` : '';
+  const titleAttr = ` title="点击打开 B 站个人主页 (UID: ${escapeHtml(player!.uid!)})"`;
+  return `<a${cls} href="${spaceUrl}" target="_blank" rel="noopener noreferrer"${titleAttr}>${label}</a>`;
+}
+
+function executeShareReplayRecord(record: GameRecord, includePlayers: boolean): void {
   let token: string;
   try {
-    token = encodeReplayShareToken(record);
+    token = encodeReplayShareToken(record, { includePlayers });
   } catch {
     showToast('棋谱数据异常，无法生成分享链接');
     return;
   }
-  const shareUrl = buildReplayShareUrl(record);
+  const shareUrl = buildReplayShareUrl(record, undefined, { includePlayers });
   const metaSummary = `${record.moveCount}步${record.endReason ? ` · ${record.endReason}` : ''}`;
   const shareText = shareUrl
     ? `来看看这局「动态九宫揭棋」复盘（${metaSummary}），点击直接查看：${shareUrl}`
@@ -866,6 +882,20 @@ function handleShareReplayRecord(record: GameRecord): void {
       showToast('自动复制失败，请检查浏览器剪贴板权限');
     }
   });
+}
+
+function handleShareReplayRecord(record: GameRecord): void {
+  const hasPlayerInfo =
+    record.mode === 'online' && Boolean(record.redPlayer || record.blackPlayer);
+  if (!hasPlayerInfo) {
+    executeShareReplayRecord(record, false);
+    return;
+  }
+  store.shareModal = {
+    record,
+    includePlayers: false,
+  };
+  render();
 }
 
 function handleShareCurrentGame(): void {
@@ -2990,9 +3020,9 @@ function renderCaptureStrip(position: 'top' | 'bottom', state: GameState): strin
         : side === 'red'
           ? '红方'
           : '黑方';
-  const tagText =
+  const tagHtml =
     store.mode === 'online' && onlinePlayer
-      ? escapeHtml(formatPlayerLabel(onlinePlayer, fallbackTag))
+      ? renderPlayerLinkHtml(onlinePlayer, fallbackTag, { className: 'side-chip-link' })
       : fallbackTag;
   const chipTitle =
     store.mode === 'online' && onlinePlayer?.uid
@@ -3085,7 +3115,7 @@ function renderCaptureStrip(position: 'top' | 'bottom', state: GameState): strin
     <div class="capture-strip pos-${position}">
       <span class="side-chip ${side} ${isActive ? 'is-active' : ''}"${chipTitle}>
         <span class="side-chip-dot" aria-hidden="true"></span>
-        <span class="side-chip-label">${tagText}</span>
+        <span class="side-chip-label">${tagHtml}</span>
         ${peerConnDotHtml}
       </span>
       <div class="capture-pieces" aria-label="${sideName(side)}已吃棋子">${iconsHtml}</div>
@@ -3321,7 +3351,10 @@ function renderVictoryModal(state: GameState): string {
   const reason = getShortResultReason(state);
   const peerLabel =
     store.mode === 'online' && store.online.peerPlayer
-      ? ` · 对手 ${escapeHtml(formatPlayerLabel(store.online.peerPlayer, '对手', true))}`
+      ? ` · 对手 ${renderPlayerLinkHtml(store.online.peerPlayer, '对手', {
+          includeUid: true,
+          className: 'profile-inline-link',
+        })}`
       : '';
   const subtitle = `${reason ? `${reason} · ` : ''}${state.moveCount} 步${peerLabel}`;
 
@@ -3963,15 +3996,25 @@ function renderRecordsModal(): string {
           const playerUidParts: string[] = [];
           if (item.mode === 'online') {
             if (item.redPlayer?.uid) {
-              playerUidParts.push(`红: ${formatPlayerLabel(item.redPlayer, '红方', true)}`);
+              playerUidParts.push(
+                `红: ${renderPlayerLinkHtml(item.redPlayer, '红方', {
+                  includeUid: true,
+                  className: 'profile-inline-link',
+                })}`
+              );
             }
             if (item.blackPlayer?.uid) {
-              playerUidParts.push(`黑: ${formatPlayerLabel(item.blackPlayer, '黑方', true)}`);
+              playerUidParts.push(
+                `黑: ${renderPlayerLinkHtml(item.blackPlayer, '黑方', {
+                  includeUid: true,
+                  className: 'profile-inline-link',
+                })}`
+              );
             }
           }
           const playerLineHtml =
             playerUidParts.length > 0
-              ? `<div class="record-item-players">${escapeHtml(playerUidParts.join(' · '))}</div>`
+              ? `<div class="record-item-players">${playerUidParts.join(' · ')}</div>`
               : '';
           return `
             <article class="record-item${isFavorite ? ' is-favorite' : ''}" data-record-id="${escapeHtml(item.id)}">
@@ -4190,9 +4233,9 @@ function renderReplayCaptureStrip(
         : side === 'red'
           ? '红方'
           : '黑方';
-  const tagText =
+  const tagHtml =
     replay.record.mode === 'online' && replayPlayer
-      ? escapeHtml(formatPlayerLabel(replayPlayer, fallbackTag))
+      ? renderPlayerLinkHtml(replayPlayer, fallbackTag, { className: 'side-chip-link' })
       : fallbackTag;
   const chipTitle =
     replay.record.mode === 'online' && replayPlayer?.uid
@@ -4228,7 +4271,7 @@ function renderReplayCaptureStrip(
     <div class="capture-strip pos-${position}">
       <span class="side-chip ${side} ${isActive ? 'is-active' : ''}"${chipTitle}>
         <span class="side-chip-dot" aria-hidden="true"></span>
-        <span class="side-chip-label">${tagText}</span>
+        <span class="side-chip-label">${tagHtml}</span>
       </span>
       <div class="capture-pieces" aria-label="${sideName(side)}已吃棋子">${iconsHtml}</div>
     </div>
@@ -4452,6 +4495,34 @@ function renderPvpDrawBanner(): string {
   `;
 }
 
+function renderShareModal(): string {
+  const modal = store.shareModal;
+  if (!modal) return '';
+  const { record, includePlayers } = modal;
+  const redLabel = escapeHtml(formatPlayerLabel(record.redPlayer, '红方', true));
+  const blackLabel = escapeHtml(formatPlayerLabel(record.blackPlayer, '黑方', true));
+  return `
+    <div class="modal-backdrop" data-action="close-share-modal">
+      <div class="modal-box confirm-modal share-modal" data-stop-prop="true" role="dialog" aria-modal="true" aria-labelledby="share-modal-title">
+        <h2 id="share-modal-title">分享联机棋谱</h2>
+        <p class="confirm-modal-desc">可选择是否在复盘链接中附带双方 B 站昵称与 UID（${redLabel} vs ${blackLabel}）。默认不包含以保护隐私。</p>
+        <label class="share-privacy-option">
+          <input
+            type="checkbox"
+            data-action="toggle-share-players"
+            ${includePlayers ? 'checked' : ''}
+          />
+          <span>包含双方 B 站个人信息（昵称与 UID）</span>
+        </label>
+        <div class="modal-actions">
+          <button type="button" class="icon-btn" data-action="close-share-modal">取消</button>
+          <button type="button" class="icon-btn primary" data-action="confirm-share-replay">复制分享链接</button>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
 function renderConfirmModal(): string {
   const dialog = store.confirmDialog;
   if (!dialog) return '';
@@ -4662,6 +4733,7 @@ function render(): void {
   if (store.view === 'replay' && store.replay) {
     app.innerHTML = `
       ${renderReplayView(store.replay)}
+      ${renderShareModal()}
       ${renderConfirmModal()}
       ${toastHtml}
     `;
@@ -4675,6 +4747,7 @@ function render(): void {
       ${renderOnlineModal()}
       ${renderRulesModal()}
       ${renderRecordsModal()}
+      ${renderShareModal()}
       ${renderConfirmModal()}
       ${toastHtml}
     `;
@@ -4688,6 +4761,7 @@ function render(): void {
     ${renderRulesModal()}
     ${renderRecordsModal()}
     ${renderVictoryModal(state)}
+    ${renderShareModal()}
     ${renderConfirmModal()}
     ${toastHtml}
   `;
@@ -4734,6 +4808,8 @@ document.addEventListener('click', (ev) => {
     }
   }
 
+  if (target.closest('a[href]')) return;
+
   const actionEl = target.closest<HTMLElement>('[data-action]');
   if (!actionEl) return;
 
@@ -4748,6 +4824,7 @@ document.addEventListener('click', (ev) => {
     (action === 'close-rules' ||
       action === 'close-victory' ||
       action === 'confirm-cancel' ||
+      action === 'close-share-modal' ||
       action === 'close-records') &&
     target.closest('[data-stop-prop="true"]') &&
     actionEl.classList.contains('modal-backdrop')
@@ -5158,6 +5235,24 @@ document.addEventListener('click', (ev) => {
     case 'replay-share':
       if (store.replay) {
         handleShareReplayRecord(store.replay.record);
+      }
+      break;
+    case 'toggle-share-players':
+      if (store.shareModal) {
+        store.shareModal.includePlayers = !store.shareModal.includePlayers;
+        render();
+      }
+      break;
+    case 'close-share-modal':
+      store.shareModal = null;
+      render();
+      break;
+    case 'confirm-share-replay':
+      if (store.shareModal) {
+        const { record, includePlayers } = store.shareModal;
+        store.shareModal = null;
+        render();
+        executeShareReplayRecord(record, includePlayers);
       }
       break;
     case 'replay-exit':

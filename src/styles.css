@@ -491,6 +491,26 @@ body {
   white-space: nowrap;
 }
 
+.side-chip-link {
+  color: inherit;
+  text-decoration: none;
+}
+
+.side-chip-link:hover {
+  text-decoration: underline;
+}
+
+.profile-inline-link {
+  color: var(--ink-main);
+  text-decoration: underline;
+  text-decoration-style: dotted;
+  text-underline-offset: 2px;
+}
+
+.profile-inline-link:hover {
+  color: var(--red-ink);
+}
+
 .side-chip-dot {
   width: clamp(6px, 1.1cqi, 9px);
   height: clamp(6px, 1.1cqi, 9px);
@@ -2817,6 +2837,28 @@ body {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.share-privacy-option {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 14px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border-warm);
+  background: rgba(252, 249, 242, 0.72);
+  font-size: 13px;
+  color: var(--ink-main);
+  cursor: pointer;
+  user-select: none;
+}
+
+.share-privacy-option input[type='checkbox'] {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--red-ink);
+  cursor: pointer;
 }
 
 .record-item-time {

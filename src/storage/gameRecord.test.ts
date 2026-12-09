@@ -17,6 +17,7 @@ import {
   exportGameRecordAsLogText,
   formatPlayerLabel,
   formatRecordTitle,
+  getBilibiliSpaceUrl,
   parseGameRecord,
   parseGameRecordSummary,
   replayGameRecordTimeline,
@@ -217,6 +218,9 @@ describe('棋谱紧凑编码与复盘重建 (gameRecord)', () => {
     expect(formatRecordTitle(rec)).toBe('红方大佬 vs 黑方选手（执黑）');
     expect(formatPlayerLabel(rec.redPlayer, '红方', true)).toBe('红方大佬 (123456)');
     expect(formatPlayerLabel({ uid: '112233' }, '红方')).toBe('UID:112233');
+    expect(getBilibiliSpaceUrl('123456')).toBe('https://space.bilibili.com/123456');
+    expect(getBilibiliSpaceUrl('open_abc')).toBeNull();
+    expect(getBilibiliSpaceUrl('0')).toBeNull();
 
     const summary = toGameRecordSummary(rec);
     expect(parseGameRecordSummary(summary)?.redPlayer).toEqual({ name: '红方大佬', uid: '123456' });
