@@ -432,4 +432,81 @@ describe('哔哩哔哩云存档棋谱仓库 (bilibiliCloud)', () => {
       'legacy_1',
     ]);
   });
+
+  it('收藏棋谱可同步云端并在跨设备读取中保留，超出数量上限时优先淘汰未收藏的旧棋谱', async () => {
+    const cloud = createMockToyCloud({ maxKvBytes: 1024 });
+    const repo = new GameRecordRepository({
+      toyApi: cloud.api,
+      envMode: 'toy',
+      maxRecords: 2,
+      sleep: async () => {},
+    });
+    await repo.loadIndex();
+
+    await repo.saveRecord(makeSampleRecord('rec_fav_old', 1_700_000_001_000, 1));
+    await repo.saveRecord(makeSampleRecord('rec_normal_mid', 1_700_000_002_000, 2));
+
+    // 收藏最旧的 rec_fav_old
+    const favRes = await repo.setRecordFavorite('rec_fav_old', true);
+    expect(favRes).toEqual({ updated: true, favorite: true, status: 'synced' });
+    expect(repo.getCachedSummaries().find((s) => s.id === 'rec_fav_old')?.favorite).toBe(true);
+
+    // 保存第 3 局：超出 maxRecords=2，应淘汰未收藏的 rec_normal_mid，而保留已收藏的 rec_fav_old
+    await repo.saveRecord(makeSampleRecord('rec_new', 1_700_000_003_000, 3));
+    await Promise.resolve();
+
+    expect(repo.getCachedSummaries().map((s) => s.id)).toEqual(['rec_new', 'rec_fav_old']);
+    expect(cloud.store.has(cloudRecordKey('rec_fav_old'))).toBe(true);
+    expect(cloud.store.has(cloudRecordKey('rec_normal_mid'))).toBe(false);
+
+    // 跨设备读取仍保留收藏状态
+    const deviceB = new GameRecordRepository({
+      toyApi: cloud.api,
+      envMode: 'toy',
+      maxRecords: 2,
+      sleep: async () => {},
+    });
+    const listB = await deviceB.loadIndex();
+    expect(listB.map((s) => ({ id: s.id, favorite: Boolean(s.favorite) }))).toEqual([
+      { id: 'rec_new', favorite: false },
+      { id: 'rec_fav_old', favorite: true },
+    ]);
+
+    // 取消收藏后，下次超出上限即可正常淘汰
+    const unfavRes = await deviceB.setRecordFavorite('rec_fav_old', false);
+    expect(unfavRes).toEqual({ updated: true, favorite: false, status: 'synced' });
+    await deviceB.saveRecord(makeSampleRecord('rec_newest', 1_700_000_004_000, 4));
+    await Promise.resolve();
+
+    expect(deviceB.getCachedSummaries().map((s) => s.id)).toEqual(['rec_newest', 'rec_new']);
+    expect(cloud.store.has(cloudRecordKey('rec_fav_old'))).toBe(false);
+  });
+
+  it('当已收藏棋谱数已达上限时，新完局棋谱与全部已收藏棋谱均不会被误删', async () => {
+    const cloud = createMockToyCloud({ maxKvBytes: 1024 });
+    const repo = new GameRecordRepository({
+      toyApi: cloud.api,
+      envMode: 'toy',
+      maxRecords: 2,
+      sleep: async () => {},
+    });
+    await repo.loadIndex();
+
+    await repo.saveRecord(makeSampleRecord('fav_1', 1_700_000_001_000, 1));
+    await repo.saveRecord(makeSampleRecord('fav_2', 1_700_000_002_000, 2));
+    await repo.setRecordFavorite('fav_1', true);
+    await repo.setRecordFavorite('fav_2', true);
+
+    // 已有 2 个收藏（达到上限 2），再保存第 3 局和第 4 局
+    await repo.saveRecord(makeSampleRecord('normal_3', 1_700_000_003_000, 3));
+    expect(repo.getCachedSummaries().map((s) => s.id)).toEqual(['normal_3', 'fav_2', 'fav_1']);
+
+    await repo.saveRecord(makeSampleRecord('normal_4', 1_700_000_004_000, 4));
+    await Promise.resolve();
+    // 淘汰旧的未收藏 normal_3，保留 fav_2、fav_1 和最新的 normal_4
+    expect(repo.getCachedSummaries().map((s) => s.id)).toEqual(['normal_4', 'fav_2', 'fav_1']);
+    expect(cloud.store.has(cloudRecordKey('fav_1'))).toBe(true);
+    expect(cloud.store.has(cloudRecordKey('fav_2'))).toBe(true);
+    expect(cloud.store.has(cloudRecordKey('normal_3'))).toBe(false);
+  });
 });

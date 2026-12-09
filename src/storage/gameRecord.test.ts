@@ -18,6 +18,7 @@ import {
   parseGameRecord,
   parseGameRecordSummary,
   replayGameRecordTimeline,
+  toGameRecordSummary,
 } from './gameRecord';
 
 describe('棋谱紧凑编码与复盘重建 (gameRecord)', () => {
@@ -171,5 +172,26 @@ describe('棋谱紧凑编码与复盘重建 (gameRecord)', () => {
         mv: '0001',
       })
     ).toBeNull();
+  });
+
+  it('正确保留与解析棋谱的收藏标记 (favorite)', () => {
+    const initial = createInitialStateFromSeed(20261209, 'mixed');
+    const legal = getAllLegalMoves(initial, 'red');
+    const next = applyMove(initial, legal[0].from, legal[0].to);
+    const rec = createGameRecord(initial, next, {
+      id: 'rec_fav_1',
+      mode: 'pve',
+      difficulty: 'medium',
+      humanSide: 'red',
+      startedAt: 1000,
+      endedAt: 2000,
+    });
+    expect(toGameRecordSummary(rec).favorite).toBeUndefined();
+
+    rec.favorite = true;
+    const summary = toGameRecordSummary(rec);
+    expect(summary.favorite).toBe(true);
+    expect(parseGameRecordSummary(summary)?.favorite).toBe(true);
+    expect(parseGameRecord(rec)?.favorite).toBe(true);
   });
 });

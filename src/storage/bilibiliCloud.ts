@@ -305,7 +305,10 @@ function encodeCompactSummaryTuple(
   ];
 
   const chunks = Math.max(1, Math.floor(detailChunkCount));
-  if (chunks > 1) {
+  const isFavorite = Boolean(summary.favorite);
+  if (isFavorite) {
+    tuple.push(customReason, chunks, 1);
+  } else if (chunks > 1) {
     tuple.push(customReason, chunks);
   } else if (customReason.length > 0) {
     tuple.push(customReason);
@@ -363,6 +366,7 @@ function decodeCompactSummaryTuple(
   const rawChunks = raw[12];
   const detailChunkCount =
     typeof rawChunks === 'number' && Number.isInteger(rawChunks) && rawChunks > 1 ? rawChunks : 1;
+  const favorite = Number(raw[13]) === 1;
 
   const summary: GameRecordSummary = {
     id,
@@ -379,6 +383,7 @@ function decodeCompactSummaryTuple(
   };
   if (difficulty) summary.difficulty = difficulty;
   if (endKind) summary.endKind = endKind;
+  if (favorite) summary.favorite = true;
   return { summary, detailChunkCount };
 }
 
@@ -416,6 +421,45 @@ function dedupeAndSortSummaries(list: GameRecordSummary[]): GameRecordSummary[] 
     }
   }
   return sortSummariesNewestFirst(Array.from(map.values()));
+}
+
+/**
+ * 应用棋谱保留上限：超出 maxRecords 时，从最旧的未收藏棋谱开始淘汰；
+ * 已收藏棋谱永久保留不删除（若提供 protectedId，刚保存的棋谱也不会在本次被立即淘汰）。
+ */
+export function applyRetentionPolicy(
+  sortedNewestFirst: GameRecordSummary[],
+  maxRecords: number,
+  protectedId?: string
+): { kept: GameRecordSummary[]; evictedIds: string[] } {
+  if (sortedNewestFirst.length <= maxRecords) {
+    return { kept: sortedNewestFirst, evictedIds: [] };
+  }
+
+  const needEvict = sortedNewestFirst.length - maxRecords;
+  const evictedSet = new Set<string>();
+  for (let i = sortedNewestFirst.length - 1; i >= 0 && evictedSet.size < needEvict; i--) {
+    const item = sortedNewestFirst[i];
+    if (item.favorite) continue;
+    if (protectedId && item.id === protectedId) continue;
+    evictedSet.add(item.id);
+  }
+
+  if (evictedSet.size === 0) {
+    return { kept: sortedNewestFirst, evictedIds: [] };
+  }
+
+  const kept: GameRecordSummary[] = [];
+  const evictedIds: string[] = [];
+  for (let i = 0; i < sortedNewestFirst.length; i++) {
+    const item = sortedNewestFirst[i];
+    if (evictedSet.has(item.id)) {
+      evictedIds.push(item.id);
+    } else {
+      kept.push(item);
+    }
+  }
+  return { kept, evictedIds };
 }
 
 /**
@@ -798,7 +842,11 @@ export class GameRecordRepository {
 
     const task = this.fetchCloudIndex(api)
       .then((fetched) => {
-        const cloudList = fetched.summaries.slice(0, this.maxRecords);
+        const { kept: cloudList } = applyRetentionPolicy(
+          fetched.summaries,
+          this.maxRecords,
+          fetched.summaries[0]?.id
+        );
         this.indexCache = cloudList;
         this.indexShardCount = fetched.shardCount;
         const validIds = new Set(cloudList.map((item) => item.id));
@@ -883,11 +931,14 @@ export class GameRecordRepository {
       }
 
       const cleanRecord = serializeGameRecord(record);
+      const existing = baseIndex.find((item) => item.id === cleanRecord.id);
+      if (existing?.favorite && !cleanRecord.favorite) {
+        cleanRecord.favorite = true;
+      }
       const summary = toGameRecordSummary(cleanRecord);
       const withoutSame = baseIndex.filter((item) => item.id !== summary.id);
       const nextSorted = sortSummariesNewestFirst([summary, ...withoutSame]);
-      const kept = nextSorted.slice(0, this.maxRecords);
-      const evictedIds = nextSorted.slice(this.maxRecords).map((item) => item.id);
+      const { kept, evictedIds } = applyRetentionPolicy(nextSorted, this.maxRecords, summary.id);
 
       const { items: recordItems, chunkCount: recordChunkCount } =
         serializeCloudRecordChunks(cleanRecord);
@@ -993,7 +1044,11 @@ export class GameRecordRepository {
         let summary = this.indexCache.find((item) => item.id === id);
         if (!summary && !this.hasLoadedCloud) {
           const fetched = await this.fetchCloudIndex(api);
-          this.indexCache = fetched.summaries.slice(0, this.maxRecords);
+          this.indexCache = applyRetentionPolicy(
+            fetched.summaries,
+            this.maxRecords,
+            fetched.summaries[0]?.id
+          ).kept;
           this.indexShardCount = fetched.shardCount;
           this.detailChunkCounts = fetched.chunkCounts;
           this.hasLoadedCloud = true;
@@ -1036,6 +1091,10 @@ export class GameRecordRepository {
       } else {
         // 兼容旧版 v1 完整棋谱 JSON
         parsed = parseGameRecord(parsedJson);
+        const summary = this.indexCache.find((item) => item.id === id);
+        if (parsed && summary?.favorite) {
+          parsed.favorite = true;
+        }
       }
 
       if (!parsed) {
@@ -1111,6 +1170,88 @@ export class GameRecordRepository {
     } catch (error: unknown) {
       const failedStatus = this.handleCloudError(error, '删除云端棋谱');
       return { deletedFromCloud: false, status: failedStatus };
+    }
+  }
+
+  /**
+   * 收藏或取消收藏指定棋谱（同步更新云端索引；收藏后超出数量上限也不会被自动淘汰）
+   */
+  async setRecordFavorite(
+    id: string,
+    favorite: boolean
+  ): Promise<{ updated: boolean; favorite: boolean; status: CloudSyncStatus }> {
+    const { env, api } = this.resolveEnv();
+    if (env === 'unavailable' || !api) {
+      this.updateStatus('unavailable', '请在哔哩哔哩 Toy 中游玩以使用云存档');
+      return { updated: false, favorite: false, status: 'unavailable' };
+    }
+    if (env === 'toy_preview') {
+      this.updateStatus('preview_readonly', '预览模式不支持修改云存档');
+      return { updated: false, favorite: false, status: 'preview_readonly' };
+    }
+
+    this.updateStatus('syncing', favorite ? '正在收藏棋谱至云存档…' : '正在取消收藏…');
+    try {
+      let baseIndex = this.indexCache;
+      let prevShardCount = this.indexShardCount;
+      let baseChunkCounts = this.detailChunkCounts;
+      if (!this.hasLoadedCloud) {
+        const fetched = await this.fetchCloudIndex(api);
+        baseIndex = fetched.summaries;
+        prevShardCount = fetched.shardCount;
+        baseChunkCounts = fetched.chunkCounts;
+        this.hasLoadedCloud = true;
+      }
+
+      const target = baseIndex.find((item) => item.id === id);
+      if (!target) {
+        this.updateStatus('synced', '已连接哔哩哔哩云存档');
+        return { updated: false, favorite: false, status: 'synced' };
+      }
+
+      const nextIndex = baseIndex.map((item) => {
+        if (item.id !== id) return item;
+        const updatedItem: GameRecordSummary = { ...item };
+        if (favorite) {
+          updatedItem.favorite = true;
+        } else {
+          delete updatedItem.favorite;
+        }
+        return toGameRecordSummary(updatedItem);
+      });
+
+      const { items: indexItems, shardCount: nextShardCount } = serializeCloudIndexShards(
+        nextIndex,
+        baseChunkCounts
+      );
+
+      await this.executeWithBackoff(() => api.setCloudStorage(indexItems));
+
+      this.indexCache = nextIndex;
+      this.indexShardCount = nextShardCount;
+      const cachedDetail = this.detailCache.get(id);
+      if (cachedDetail) {
+        if (favorite) {
+          cachedDetail.favorite = true;
+        } else {
+          delete cachedDetail.favorite;
+        }
+      }
+      this.lastSyncedAt = Date.now();
+      this.updateStatus('synced', favorite ? '已收藏该局棋谱' : '已取消收藏');
+
+      if (nextShardCount < prevShardCount) {
+        const removeKeys: string[] = [];
+        for (let s = nextShardCount; s < prevShardCount; s++) {
+          removeKeys.push(cloudIndexShardKey(s));
+        }
+        this.scheduleEvictedCloudCleanup(api, removeKeys);
+      }
+
+      return { updated: true, favorite, status: 'synced' };
+    } catch (error: unknown) {
+      const failedStatus = this.handleCloudError(error, favorite ? '收藏棋谱' : '取消收藏');
+      return { updated: false, favorite: false, status: failedStatus };
     }
   }
 

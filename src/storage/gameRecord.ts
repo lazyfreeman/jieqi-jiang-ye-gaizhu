@@ -45,6 +45,8 @@ export interface GameRecordSummary {
   draw: boolean;
   endKind?: GameEventKind;
   endReason: string;
+  /** 是否已收藏（收藏的棋谱在超出数量上限时不会被自动淘汰） */
+  favorite?: boolean;
 }
 
 export interface GameRecord extends GameRecordSummary {
@@ -343,6 +345,7 @@ export function toGameRecordSummary(record: GameRecordSummary): GameRecordSummar
   };
   if (record.difficulty) summary.difficulty = record.difficulty;
   if (record.endKind) summary.endKind = record.endKind;
+  if (record.favorite) summary.favorite = true;
   return summary;
 }
 
@@ -398,6 +401,9 @@ export function parseGameRecordSummary(raw: unknown): GameRecordSummary | null {
   }
   if (typeof obj.endKind === 'string' && obj.endKind.length > 0) {
     summary.endKind = obj.endKind as GameEventKind;
+  }
+  if (obj.favorite === true) {
+    summary.favorite = true;
   }
 
   return summary;

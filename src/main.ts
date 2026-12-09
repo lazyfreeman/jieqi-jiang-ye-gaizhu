@@ -80,12 +80,13 @@ import {
 
 type AppView = 'home' | 'game' | 'replay';
 
-type RecordFilterMode = 'all' | GameMode;
+type RecordFilterMode = 'all' | 'favorite' | GameMode;
 
 interface RecordsStoreState {
   showModal: boolean;
   filter: RecordFilterMode;
   loadingDetailId: string | null;
+  togglingFavoriteId: string | null;
   lastAutoSaveStatus: 'idle' | 'saving' | 'saved_cloud' | 'info' | 'error';
   lastAutoSaveMessage: string | null;
   lastSavedRecordId: string | null;
@@ -310,6 +311,7 @@ const store: AppStore = {
     showModal: false,
     filter: 'all',
     loadingDetailId: null,
+    togglingFavoriteId: null,
     lastAutoSaveStatus: 'idle',
     lastAutoSaveMessage: null,
     lastSavedRecordId: null,
@@ -794,6 +796,37 @@ function handleRequestDeleteRecord(recordId: string): void {
     confirmTone: 'danger',
   };
   render();
+}
+
+function handleToggleFavoriteRecord(recordId: string): void {
+  if (store.records.togglingFavoriteId) return;
+  const cached = gameRecordRepo.getCachedSummaries().find((item) => item.id === recordId);
+  const currentFavorite =
+    cached?.favorite ?? (store.replay?.record.id === recordId ? Boolean(store.replay.record.favorite) : false);
+  const nextFavorite = !currentFavorite;
+
+  store.records.togglingFavoriteId = recordId;
+  render();
+
+  void gameRecordRepo.setRecordFavorite(recordId, nextFavorite).then((res) => {
+    store.records.togglingFavoriteId = null;
+    if (res.updated && store.replay && store.replay.record.id === recordId) {
+      if (res.favorite) {
+        store.replay.record.favorite = true;
+      } else {
+        delete store.replay.record.favorite;
+      }
+    }
+    render();
+    if (res.updated) {
+      showToast(res.favorite ? '已收藏该局棋谱（超出上限也不会删除）' : '已取消收藏');
+    } else {
+      const snap = gameRecordRepo.getStatusSnapshot();
+      if (snap.message) {
+        showToast(snap.message);
+      }
+    }
+  });
 }
 
 function resetGame(): void {
@@ -3642,8 +3675,13 @@ function renderRecordsModal(): string {
   const allSummaries = gameRecordRepo.getCachedSummaries();
   const snap = gameRecordRepo.getStatusSnapshot();
   const filter = store.records.filter;
+  const favoriteCount = allSummaries.filter((item) => Boolean(item.favorite)).length;
   const filtered: GameRecordSummary[] =
-    filter === 'all' ? allSummaries : allSummaries.filter((item) => item.mode === filter);
+    filter === 'all'
+      ? allSummaries
+      : filter === 'favorite'
+        ? allSummaries.filter((item) => Boolean(item.favorite))
+        : allSummaries.filter((item) => item.mode === filter);
 
   let winCount = 0;
   let loseCount = 0;
@@ -3661,15 +3699,17 @@ function renderRecordsModal(): string {
   );
   const capacityText =
     filter === 'all'
-      ? `已存 ${allSummaries.length} / ${DEFAULT_MAX_RECORDS} 局`
+      ? favoriteCount > 0
+        ? `共 ${allSummaries.length} 局（收藏 ${favoriteCount}）`
+        : `已存 ${allSummaries.length} / ${DEFAULT_MAX_RECORDS} 局`
       : `该分类 ${filtered.length} 局（总计 ${allSummaries.length}/${DEFAULT_MAX_RECORDS}）`;
   const statsText = hasPersonalRecord
     ? `${capacityText} · 胜 ${winCount} / 负 ${loseCount} / 和 ${drawCount}`
     : capacityText;
   const isAtLimit = allSummaries.length >= DEFAULT_MAX_RECORDS;
   const limitHintText = isAtLimit
-    ? `已达云存档上限（${DEFAULT_MAX_RECORDS} 局），下次完局将自动清除最早棋谱。`
-    : `云存档最多保留最近 ${DEFAULT_MAX_RECORDS} 局，超出后将自动清除最早棋谱。`;
+    ? `已达存储上限（${DEFAULT_MAX_RECORDS} 局），下次完局将自动清除最早的未收藏棋谱（已收藏棋谱不会删除）。`
+    : `最多保留 ${DEFAULT_MAX_RECORDS} 局，超出后仅清除最早的未收藏棋谱，已收藏棋谱永久保留。`;
 
   const statusTone =
     snap.status === 'synced'
@@ -3680,12 +3720,23 @@ function renderRecordsModal(): string {
           ? 'warn'
           : 'neutral';
 
+  const emptyTitle =
+    allSummaries.length === 0
+      ? '还没有对局棋谱'
+      : filter === 'favorite'
+        ? '还没有收藏棋谱'
+        : '该分类下暂无棋谱';
+  const emptyDesc =
+    filter === 'favorite' && allSummaries.length > 0
+      ? '点击棋谱卡片上的「☆ 收藏」即可保留该局棋谱，超出上限也不会被自动删除。'
+      : `完成任意对局后将自动保存棋谱至哔哩哔哩云存档，最多保留最近 ${DEFAULT_MAX_RECORDS} 局，已收藏棋谱不受上限限制。`;
+
   const listHtml =
     filtered.length === 0
       ? `
         <div class="records-empty">
-          <div class="records-empty-title">${allSummaries.length === 0 ? '还没有对局棋谱' : '该分类下暂无棋谱'}</div>
-          <p class="records-empty-desc">完成任意对局后将自动保存棋谱至哔哩哔哩云存档，最多保留最近 ${DEFAULT_MAX_RECORDS} 局，超出后自动清除最早棋谱。</p>
+          <div class="records-empty-title">${emptyTitle}</div>
+          <p class="records-empty-desc">${emptyDesc}</p>
         </div>
       `
       : filtered
@@ -3695,19 +3746,33 @@ function renderRecordsModal(): string {
           const metaLine = formatRecordMetaLine(item);
           const timeText = formatRecordTimestamp(item.endedAt);
           const isLoading = store.records.loadingDetailId === item.id;
+          const isFavorite = Boolean(item.favorite);
+          const isTogglingFav = store.records.togglingFavoriteId === item.id;
           return `
-            <article class="record-item" data-record-id="${escapeHtml(item.id)}">
+            <article class="record-item${isFavorite ? ' is-favorite' : ''}" data-record-id="${escapeHtml(item.id)}">
               <div class="record-item-main" role="button" tabindex="0" data-action="replay-record" data-record-id="${escapeHtml(item.id)}">
                 <span class="record-seal ${outcome.sealClass}" aria-hidden="true">${outcome.sealChar}</span>
                 <div class="record-item-info">
                   <div class="record-item-head">
                     <span class="record-item-title">${escapeHtml(title)}</span>
+                    ${isFavorite ? '<span class="record-fav-badge">★ 收藏</span>' : ''}
                   </div>
                   <div class="record-item-meta">${escapeHtml(metaLine)}</div>
                   <div class="record-item-time">${escapeHtml(timeText)}</div>
                 </div>
               </div>
               <div class="record-item-actions">
+                ${snap.env === 'toy'
+                  ? `<button
+                      type="button"
+                      class="icon-btn subtle record-btn record-btn-fav${isFavorite ? ' active' : ''}"
+                      data-action="toggle-favorite-record"
+                      data-record-id="${escapeHtml(item.id)}"
+                      aria-pressed="${isFavorite}"
+                      ${isTogglingFav ? 'disabled' : ''}
+                    >${isTogglingFav ? '同步中…' : isFavorite ? '★ 已收藏' : '☆ 收藏'}</button>`
+                  : ''
+                }
                 <button
                   type="button"
                   class="icon-btn primary record-btn"
@@ -3755,6 +3820,7 @@ function renderRecordsModal(): string {
 
         <div class="seg-group records-filter-tabs" role="tablist" aria-label="按对局模式筛选棋谱">
           <button type="button" class="seg-btn ${filter === 'all' ? 'active' : ''}" role="tab" aria-selected="${filter === 'all'}" data-action="records-filter-all">全部</button>
+          <button type="button" class="seg-btn ${filter === 'favorite' ? 'active' : ''}" role="tab" aria-selected="${filter === 'favorite'}" data-action="records-filter-favorite">收藏</button>
           <button type="button" class="seg-btn ${filter === 'pve' ? 'active' : ''}" role="tab" aria-selected="${filter === 'pve'}" data-action="records-filter-pve">人机</button>
           <button type="button" class="seg-btn ${filter === 'pvp' ? 'active' : ''}" role="tab" aria-selected="${filter === 'pvp'}" data-action="records-filter-pvp">双人</button>
           <button type="button" class="seg-btn ${filter === 'online' ? 'active' : ''}" role="tab" aria-selected="${filter === 'online'}" data-action="records-filter-online">联机</button>
@@ -3934,6 +4000,13 @@ function renderReplayView(replay: ReplayStoreState): string {
   const state = replay.timeline[replay.ply] ?? replay.timeline[0];
   const isAtStart = replay.ply <= 0;
   const isAtEnd = replay.ply >= maxPly;
+  const cloudSnap = gameRecordRepo.getStatusSnapshot();
+  const cachedInCloud =
+    cloudSnap.env === 'toy'
+      ? gameRecordRepo.getCachedSummaries().find((item) => item.id === replay.record.id)
+      : undefined;
+  const isFavorite = Boolean(cachedInCloud?.favorite ?? replay.record.favorite);
+  const isTogglingFav = store.records.togglingFavoriteId === replay.record.id;
 
   return `
     <div class="app-shell game-shell replay-shell">
@@ -3956,6 +4029,18 @@ function renderReplayView(replay: ReplayStoreState): string {
           </div>
 
           <div class="topbar-right replay-top-actions">
+            ${cachedInCloud
+              ? `<button
+                  type="button"
+                  class="replay-mini-btn replay-fav-btn ${isFavorite ? 'active' : ''}"
+                  data-action="toggle-favorite-record"
+                  data-record-id="${escapeHtml(replay.record.id)}"
+                  aria-pressed="${isFavorite}"
+                  title="${isFavorite ? '取消收藏棋谱' : '收藏棋谱（超上限不删除）'}"
+                  ${isTogglingFav ? 'disabled' : ''}
+                >${isFavorite ? '★ 已收藏' : '☆ 收藏'}</button>`
+              : ''
+            }
             <button
               type="button"
               class="replay-mini-btn ${replay.revealDark ? 'active' : ''}"
@@ -4781,6 +4866,10 @@ document.addEventListener('click', (ev) => {
       store.records.filter = 'all';
       render();
       break;
+    case 'records-filter-favorite':
+      store.records.filter = 'favorite';
+      render();
+      break;
     case 'records-filter-pve':
       store.records.filter = 'pve';
       render();
@@ -4804,6 +4893,13 @@ document.addEventListener('click', (ev) => {
       const recordId = actionEl.dataset.recordId;
       if (recordId) {
         handleRequestDeleteRecord(recordId);
+      }
+      break;
+    }
+    case 'toggle-favorite-record': {
+      const recordId = actionEl.dataset.recordId;
+      if (recordId) {
+        handleToggleFavoriteRecord(recordId);
       }
       break;
     }
