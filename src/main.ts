@@ -208,6 +208,7 @@ interface AppStore {
   showRulesModal: boolean;
   showVictoryModal: boolean;
   showOnlineModal: boolean;
+  dismissedMobileAppTip: boolean;
   toastMessage: string | null;
   lastSpawnedPalaceSide: Side | null;
   lastFlippedCoord: Coord | null;
@@ -285,6 +286,7 @@ const store: AppStore = {
   showRulesModal: false,
   showVictoryModal: false,
   showOnlineModal: false,
+  dismissedMobileAppTip: false,
   toastMessage: null,
   lastSpawnedPalaceSide: null,
   lastFlippedCoord: null,
@@ -796,6 +798,14 @@ function handleReplayCurrentGame(): void {
   enterReplayView(record, 'game', false);
 }
 
+function isMobileOutsideBiliApp(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent || '';
+  const isMobile = /Android|iPhone|iPad|iPod|Mobile|MicroMessenger|QQ\//i.test(ua);
+  const inBiliApp = /BiliApp/i.test(ua);
+  return isMobile && !inBiliApp;
+}
+
 function handleShareReplayRecord(record: GameRecord): void {
   let token: string;
   try {
@@ -807,7 +817,7 @@ function handleShareReplayRecord(record: GameRecord): void {
   const shareUrl = buildReplayShareUrl(record);
   const metaSummary = `${record.moveCount}步${record.endReason ? ` · ${record.endReason}` : ''}`;
   const shareText = shareUrl
-    ? `来看看这局「动态九宫揭棋」复盘（${metaSummary}），点击直接查看：${shareUrl}`
+    ? `来看看这局「动态九宫揭棋」复盘（${metaSummary}），点击链接查看（手机浏览器打开若未自动加载，请点右上角「B站内打开」）：${shareUrl}`
     : `来看看这局「动态九宫揭棋」复盘（${metaSummary}），在「历史棋谱 → 导入」粘贴口令即可查看：${token}`;
 
   void copyTextToClipboard(shareText).then((ok) => {
@@ -852,7 +862,36 @@ function handleSubmitImportReplay(): void {
 
 function tryOpenReplayFromLocation(showErrorToast = false): boolean {
   if (typeof window === 'undefined') return false;
-  const token = extractReplayTokenFromLocation(window.location);
+
+  const candidates: Array<{ hash?: string; search?: string }> = [window.location];
+  try {
+    if (window.parent && window.parent !== window) {
+      candidates.push(window.parent.location);
+    }
+  } catch {
+    // 跨域 iframe 无法访问 parent.location
+  }
+  try {
+    if (window.top && window.top !== window && window.top !== window.parent) {
+      candidates.push(window.top.location);
+    }
+  } catch {
+    // 跨域 iframe 无法访问 top.location
+  }
+  try {
+    if (typeof document !== 'undefined' && document.referrer) {
+      const refUrl = new URL(document.referrer);
+      candidates.push({ hash: refUrl.hash, search: refUrl.search });
+    }
+  } catch {
+    // ignore invalid referrer
+  }
+
+  let token: string | null = null;
+  for (const loc of candidates) {
+    token = extractReplayTokenFromLocation(loc);
+    if (token) break;
+  }
   if (!token) return false;
 
   if (window.location.search) {
@@ -3645,6 +3684,22 @@ function renderHomeView(): string {
       ? '己方半场只翻己子、不可吃己方暗子、动态九宫'
       : '己方半场可能翻出对方子、可吃己方暗子、动态九宫';
 
+  const mobileAppTipHtml =
+    isMobileOutsideBiliApp() && !store.dismissedMobileAppTip
+      ? `
+      <div class="mobile-app-tip" role="note">
+        <div class="mobile-app-tip-body">
+          <strong>通过好友分享链接进入？</strong>
+          <span>手机浏览器可能拦截链接参数，请点击页面右上角「<b>B站内打开</b>」即可自动加载棋谱或联机。</span>
+        </div>
+        <div class="mobile-app-tip-actions">
+          <button type="button" class="mobile-app-tip-btn" data-action="open-import-replay">粘贴口令导入</button>
+          <button type="button" class="mobile-app-tip-close" data-action="dismiss-mobile-app-tip" aria-label="关闭提示">×</button>
+        </div>
+      </div>
+    `
+      : '';
+
   return `
     <div class="home-shell">
       <header class="home-hero">
@@ -3656,6 +3711,7 @@ function renderHomeView(): string {
         <h1 class="home-title">动态九宫揭棋</h1>
       </header>
 
+      ${mobileAppTipHtml}
       ${resumeHtml}
 
       <section class="variant-picker-card" aria-label="选择游戏玩法">
@@ -3724,6 +3780,7 @@ function renderHomeView(): string {
 
       <footer class="home-footer">
         <button type="button" class="icon-btn" data-action="open-rules">玩法规则</button>
+        <button type="button" class="icon-btn" data-action="open-import-replay">导入棋谱</button>
         <button type="button" class="icon-btn" data-action="toggle-sound">${sound.enabled ? '音效: 开' : '音效: 关'}</button>
       </footer>
     </div>
@@ -4984,6 +5041,19 @@ document.addEventListener('click', (ev) => {
       break;
     case 'open-records':
       openRecordsModal();
+      break;
+    case 'open-import-replay':
+      store.showMenu = false;
+      store.showVictoryModal = false;
+      store.records.showModal = true;
+      store.records.showImportBox = true;
+      store.records.importError = null;
+      render();
+      void gameRecordRepo.loadIndex();
+      break;
+    case 'dismiss-mobile-app-tip':
+      store.dismissedMobileAppTip = true;
+      render();
       break;
     case 'close-records':
       store.records.showModal = false;

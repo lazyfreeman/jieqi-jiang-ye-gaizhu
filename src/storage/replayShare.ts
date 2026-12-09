@@ -268,7 +268,7 @@ export function decodeReplayShareToken(rawInput: string): GameRecord | null {
 }
 
 /**
- * 生成可分享的哔哩哔哩 Toy 复盘链接（使用 #/replay/<token> Hash 路由，带 index.html）
+ * 生成可分享的哔哩哔哩 Toy 复盘链接（使用 ?replay=<token> 参数，带 index.html，兼顾网页端 iframe 与 App 端透传）
  */
 export function buildReplayShareUrl(
   record: Pick<
@@ -284,11 +284,12 @@ export function buildReplayShareUrl(
     const url = new URL(href);
     if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
     url.search = '';
+    url.hash = '';
     if (url.hostname.endsWith('bilibili.com') && url.pathname.endsWith('/')) {
       url.pathname = `${url.pathname}index.html`;
     }
     const token = encodeReplayShareToken(record);
-    url.hash = `#/replay/${token}`;
+    url.searchParams.set('replay', token);
     return url.toString();
   } catch {
     return null;

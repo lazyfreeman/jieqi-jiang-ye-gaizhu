@@ -110,7 +110,7 @@ describe('对局分享链接与复盘口令编解码 (replayShare)', () => {
     const shareUrl = buildReplayShareUrl(record, 'https://www.bilibili.com/toy/my-jieqi/?room=ABC123');
     expect(shareUrl).not.toBeNull();
     expect(shareUrl!).toMatch(
-      /^https:\/\/www\.bilibili\.com\/toy\/my-jieqi\/index\.html#\/replay\/JQ1_[A-Za-z0-9_-]+$/
+      /^https:\/\/www\.bilibili\.com\/toy\/my-jieqi\/index\.html\?replay=JQ1_[A-Za-z0-9_-]+$/
     );
 
     const parsedUrl = new URL(shareUrl!);
@@ -121,11 +121,11 @@ describe('对局分享链接与复盘口令编解码 (replayShare)', () => {
     expect(fromLocation).not.toBeNull();
     expect(decodeReplayShareToken(fromLocation!)).not.toBeNull();
 
-    const fromQuery = extractReplayTokenFromLocation({
-      hash: '',
-      search: `?replay=${fromLocation!}`,
+    const fromHash = extractReplayTokenFromLocation({
+      hash: `#/replay/${fromLocation!}`,
+      search: '',
     });
-    expect(fromQuery).toBe(fromLocation);
+    expect(fromHash).toBe(fromLocation);
 
     const pastedShareText = `来看看这局「动态九宫揭棋」复盘：${shareUrl!} 欢迎来战！`;
     expect(extractReplayShareToken(pastedShareText)).toBe(fromLocation);
