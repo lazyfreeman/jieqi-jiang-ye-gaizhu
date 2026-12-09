@@ -7,6 +7,7 @@ import {
   getLegalMovesForPiece,
 } from '../engine/rules';
 import type { Coord, GameState, GameVariant, Side } from '../engine/types';
+import { normalizePlayerInfo, type PlayerInfo } from '../storage/gameRecord';
 
 export type P2PMessage =
   | {
@@ -16,6 +17,7 @@ export type P2PMessage =
       hostSide: Side;
       startedAt: string;
       variant?: GameVariant;
+      hostPlayer?: PlayerInfo;
     }
   | {
       type: 'game_resume';
@@ -26,7 +28,9 @@ export type P2PMessage =
       variant?: GameVariant;
       moves: Array<{ from: Coord; to: Coord }>;
       posKey: string;
+      hostPlayer?: PlayerInfo;
     }
+  | { type: 'player_info'; matchId?: number; player: PlayerInfo }
   | { type: 'move'; matchId: number; ply: number; from: Coord; to: Coord; posKey: string }
   | { type: 'undo_request'; matchId: number; targetPly: number }
   | { type: 'undo_response'; matchId: number; targetPly: number; accepted: boolean }
@@ -93,6 +97,7 @@ export function parseP2PMessage(raw: string): P2PMessage | null {
         obj.startedAt.length > 0 &&
         (obj.variant === undefined || isGameVariant(obj.variant))
       ) {
+        const hostPlayer = normalizePlayerInfo(obj.hostPlayer);
         return {
           type: 'game_start',
           matchId: obj.matchId,
@@ -100,6 +105,7 @@ export function parseP2PMessage(raw: string): P2PMessage | null {
           hostSide: obj.hostSide,
           startedAt: obj.startedAt,
           ...(obj.variant !== undefined ? { variant: obj.variant } : {}),
+          ...(hostPlayer ? { hostPlayer } : {}),
         };
       }
       return null;
@@ -129,6 +135,7 @@ export function parseP2PMessage(raw: string): P2PMessage | null {
           to: { row: m.to.row, col: m.to.col },
         });
       }
+      const hostPlayer = normalizePlayerInfo(obj.hostPlayer);
       return {
         type: 'game_resume',
         matchId: obj.matchId,
@@ -138,6 +145,18 @@ export function parseP2PMessage(raw: string): P2PMessage | null {
         ...(obj.variant !== undefined ? { variant: obj.variant } : {}),
         moves,
         posKey: obj.posKey,
+        ...(hostPlayer ? { hostPlayer } : {}),
+      };
+    }
+
+    case 'player_info': {
+      const player = normalizePlayerInfo(obj.player);
+      if (!player) return null;
+      if (obj.matchId !== undefined && !isPositiveInt(obj.matchId)) return null;
+      return {
+        type: 'player_info',
+        ...(obj.matchId !== undefined ? { matchId: obj.matchId } : {}),
+        player,
       };
     }
 

@@ -66,9 +66,10 @@ import {
 import { buildCapturedDisplayItems } from './ui/captureDisplay';
 import { computeMoveDurationMs, sampleMoveAnimationFrame } from './ui/moveAnimation';
 import { sound } from './ui/sound';
-import { DEFAULT_MAX_RECORDS, gameRecordRepo } from './storage/bilibiliCloud';
+import { DEFAULT_MAX_RECORDS, fetchToyUserInfo, gameRecordRepo } from './storage/bilibiliCloud';
 import {
   createGameRecord,
+  formatPlayerLabel,
   formatRecordMetaLine,
   formatRecordOutcome,
   formatRecordTimestamp,
@@ -76,6 +77,7 @@ import {
   replayGameRecordTimeline,
   type GameRecord,
   type GameRecordSummary,
+  type PlayerInfo,
 } from './storage/gameRecord';
 import {
   buildReplayShareUrl,
@@ -180,6 +182,8 @@ interface OnlineStoreState {
   pendingIncoming: OnlineIncomingRequest | null;
   peerLeft: boolean;
   desynced: boolean;
+  localPlayer: PlayerInfo | null;
+  peerPlayer: PlayerInfo | null;
 }
 
 interface AppStore {
@@ -312,6 +316,8 @@ const store: AppStore = {
     pendingIncoming: null,
     peerLeft: false,
     desynced: false,
+    localPlayer: null,
+    peerPlayer: null,
   },
   records: {
     showModal: false,
@@ -505,6 +511,7 @@ function clearOnlineHandshake(notifyPeer = true): void {
   store.online.pendingOutgoing = null;
   store.online.pendingIncoming = null;
   store.online.peerLeft = false;
+  store.online.peerPlayer = null;
 }
 
 function resetOnlineSession(keepTab = true, notifyPeer = true): void {
@@ -517,6 +524,7 @@ function resetOnlineSession(keepTab = true, notifyPeer = true): void {
   const prevTab = store.online.tab;
   const prevHostSideChoice = store.online.hostSideChoice;
   const prevHostVariantChoice = store.online.hostVariantChoice;
+  const prevLocalPlayer = store.online.localPlayer;
   store.online = {
     method: keepTab ? prevMethod : 'room',
     tab: keepTab ? prevTab : 'host',
@@ -540,7 +548,52 @@ function resetOnlineSession(keepTab = true, notifyPeer = true): void {
     pendingIncoming: null,
     peerLeft: false,
     desynced: false,
+    localPlayer: prevLocalPlayer,
+    peerPlayer: null,
   };
+}
+
+function getOnlinePlayerForSide(side: Side): PlayerInfo | undefined {
+  if (store.mode !== 'online') return undefined;
+  return side === store.humanSide
+    ? (store.online.localPlayer ?? undefined)
+    : (store.online.peerPlayer ?? undefined);
+}
+
+function getOnlinePlayersBySide(): { redPlayer?: PlayerInfo; blackPlayer?: PlayerInfo } {
+  if (store.mode !== 'online') return {};
+  const redPlayer = getOnlinePlayerForSide('red');
+  const blackPlayer = getOnlinePlayerForSide('black');
+  return {
+    ...(redPlayer ? { redPlayer } : {}),
+    ...(blackPlayer ? { blackPlayer } : {}),
+  };
+}
+
+function sendLocalPlayerInfoIfConnected(matchId?: number): void {
+  if (!onlineSession || store.online.status !== 'connected' || !store.online.localPlayer) {
+    return;
+  }
+  onlineSession.send({
+    type: 'player_info',
+    ...(matchId && matchId > 0 ? { matchId } : {}),
+    player: store.online.localPlayer,
+  });
+}
+
+async function refreshLocalPlayerInfo(forceRefresh = false): Promise<void> {
+  const info = await fetchToyUserInfo({ forceRefresh });
+  if (!info) return;
+  const changed =
+    store.online.localPlayer?.name !== info.name ||
+    store.online.localPlayer?.uid !== info.uid;
+  store.online.localPlayer = info;
+  if (onlineSession && store.online.status === 'connected') {
+    sendLocalPlayerInfoIfConnected(store.online.matchId);
+  }
+  if (changed && (store.mode === 'online' || store.showOnlineModal)) {
+    render();
+  }
 }
 
 function hasResumableGame(): boolean {
@@ -609,6 +662,7 @@ function autoSaveFinishedGameIfNeeded(state: GameState): void {
     humanSide: store.humanSide,
     startedAt: store.gameStartedAt,
     endedAt: Date.now(),
+    ...getOnlinePlayersBySide(),
   });
 
   store.records.lastSavedSignature = signature;
@@ -786,6 +840,7 @@ function handleReplayCurrentGame(): void {
     humanSide: store.humanSide,
     startedAt: store.gameStartedAt,
     endedAt: Date.now(),
+    ...getOnlinePlayersBySide(),
   });
   enterReplayView(record, 'game', false);
 }
@@ -825,6 +880,7 @@ function handleShareCurrentGame(): void {
     humanSide: store.humanSide,
     startedAt: store.gameStartedAt,
     endedAt: Date.now(),
+    ...getOnlinePlayersBySide(),
   });
   handleShareReplayRecord(record);
 }
@@ -1071,6 +1127,7 @@ function startNextOnlineRematch(): void {
     hostSide: nextHostSide,
     startedAt,
     variant,
+    ...(store.online.localPlayer ? { hostPlayer: store.online.localPlayer } : {}),
   });
   showToast(`已开新局（${variantName(variant)}）：你执${store.humanSide === 'red' ? '红' : '黑'}`);
 }
@@ -1138,7 +1195,15 @@ function handleP2PMessage(msg: P2PMessage): void {
       if (store.online.role === 'guest') {
         const isRematch = store.online.matchId > 0 && store.mode === 'online';
         const variant = msg.variant ?? 'mixed';
+        if (msg.hostPlayer) {
+          store.online.peerPlayer = msg.hostPlayer;
+        }
         startOnlineMatch(msg.seed, msg.hostSide, msg.matchId, msg.startedAt, variant);
+        if (store.online.localPlayer) {
+          sendLocalPlayerInfoIfConnected(msg.matchId);
+        } else {
+          void refreshLocalPlayerInfo();
+        }
         showToast(
           isRematch
             ? `新局开始（${variantName(variant)}）：你执${store.humanSide === 'red' ? '红' : '黑'}`
@@ -1150,8 +1215,22 @@ function handleP2PMessage(msg: P2PMessage): void {
 
     case 'game_resume': {
       if (store.online.role === 'guest') {
+        if (msg.hostPlayer) {
+          store.online.peerPlayer = msg.hostPlayer;
+        }
         resumeOnlineMatchFromSnapshot(msg);
+        if (store.online.localPlayer) {
+          sendLocalPlayerInfoIfConnected(msg.matchId);
+        } else {
+          void refreshLocalPlayerInfo();
+        }
       }
+      break;
+    }
+
+    case 'player_info': {
+      store.online.peerPlayer = msg.player;
+      render();
       break;
     }
 
@@ -1363,7 +1442,11 @@ function createOnlineSession(role: P2PRole, intent: 'new' | 'resume'): P2PSessio
               variant,
               moves,
               posKey: positionKey(store.state),
+              ...(store.online.localPlayer ? { hostPlayer: store.online.localPlayer } : {}),
             });
+            if (!store.online.localPlayer) {
+              void refreshLocalPlayerInfo();
+            }
             render();
             showToast('已重连并恢复当前对局！');
             return;
@@ -1382,9 +1465,18 @@ function createOnlineSession(role: P2PRole, intent: 'new' | 'resume'): P2PSessio
             hostSide,
             startedAt,
             variant,
+            ...(store.online.localPlayer ? { hostPlayer: store.online.localPlayer } : {}),
           });
+          if (!store.online.localPlayer) {
+            void refreshLocalPlayerInfo();
+          }
           showToast(`P2P 已直连（${variantName(variant)}），你执${hostSide === 'red' ? '红' : '黑'}`);
           return;
+        }
+        if (store.online.localPlayer) {
+          sendLocalPlayerInfoIfConnected(store.online.matchId);
+        } else {
+          void refreshLocalPlayerInfo();
         }
       } else if (status === 'reconnecting') {
         if (store.mode === 'online' && store.view === 'game') {
@@ -2885,7 +2977,8 @@ function renderCaptureStrip(position: 'top' | 'bottom', state: GameState): strin
 
   const isOver = Boolean(state.winner || state.draw);
   const isActive = !isOver && state.turn === side;
-  const tagText =
+  const onlinePlayer = getOnlinePlayerForSide(side);
+  const fallbackTag =
     store.mode === 'pve'
       ? side === store.humanSide
         ? '我方'
@@ -2897,6 +2990,14 @@ function renderCaptureStrip(position: 'top' | 'bottom', state: GameState): strin
         : side === 'red'
           ? '红方'
           : '黑方';
+  const tagText =
+    store.mode === 'online' && onlinePlayer
+      ? escapeHtml(formatPlayerLabel(onlinePlayer, fallbackTag))
+      : fallbackTag;
+  const chipTitle =
+    store.mode === 'online' && onlinePlayer?.uid
+      ? ` title="UID: ${escapeHtml(onlinePlayer.uid)}"`
+      : '';
 
   const peerConnDotHtml =
     store.mode === 'online' && side !== store.humanSide
@@ -2982,9 +3083,9 @@ function renderCaptureStrip(position: 'top' | 'bottom', state: GameState): strin
 
   return `
     <div class="capture-strip pos-${position}">
-      <span class="side-chip ${side} ${isActive ? 'is-active' : ''}">
+      <span class="side-chip ${side} ${isActive ? 'is-active' : ''}"${chipTitle}>
         <span class="side-chip-dot" aria-hidden="true"></span>
-        <span>${tagText}</span>
+        <span class="side-chip-label">${tagText}</span>
         ${peerConnDotHtml}
       </span>
       <div class="capture-pieces" aria-label="${sideName(side)}已吃棋子">${iconsHtml}</div>
@@ -3218,7 +3319,11 @@ function renderVictoryModal(state: GameState): string {
   if (!store.showVictoryModal || (!state.winner && !state.draw)) return '';
   const { headline, sealChar, sealClass } = getResultPresentation(state);
   const reason = getShortResultReason(state);
-  const subtitle = `${reason ? `${reason} · ` : ''}${state.moveCount} 步`;
+  const peerLabel =
+    store.mode === 'online' && store.online.peerPlayer
+      ? ` · 对手 ${escapeHtml(formatPlayerLabel(store.online.peerPlayer, '对手', true))}`
+      : '';
+  const subtitle = `${reason ? `${reason} · ` : ''}${state.moveCount} 步${peerLabel}`;
 
   const onlineActionHtml =
     store.mode === 'online'
@@ -3855,6 +3960,19 @@ function renderRecordsModal(): string {
           const isLoading = store.records.loadingDetailId === item.id;
           const isFavorite = Boolean(item.favorite);
           const isTogglingFav = store.records.togglingFavoriteId === item.id;
+          const playerUidParts: string[] = [];
+          if (item.mode === 'online') {
+            if (item.redPlayer?.uid) {
+              playerUidParts.push(`红: ${formatPlayerLabel(item.redPlayer, '红方', true)}`);
+            }
+            if (item.blackPlayer?.uid) {
+              playerUidParts.push(`黑: ${formatPlayerLabel(item.blackPlayer, '黑方', true)}`);
+            }
+          }
+          const playerLineHtml =
+            playerUidParts.length > 0
+              ? `<div class="record-item-players">${escapeHtml(playerUidParts.join(' · '))}</div>`
+              : '';
           return `
             <article class="record-item${isFavorite ? ' is-favorite' : ''}" data-record-id="${escapeHtml(item.id)}">
               <div class="record-item-main" role="button" tabindex="0" data-action="replay-record" data-record-id="${escapeHtml(item.id)}">
@@ -3864,6 +3982,7 @@ function renderRecordsModal(): string {
                     <span class="record-item-title">${escapeHtml(title)}</span>
                     ${isFavorite ? '<span class="record-fav-badge">★ 收藏</span>' : ''}
                   </div>
+                  ${playerLineHtml}
                   <div class="record-item-meta">${escapeHtml(metaLine)}</div>
                   <div class="record-item-time">${escapeHtml(timeText)}</div>
                 </div>
@@ -4053,7 +4172,13 @@ function renderReplayCaptureStrip(
 
   const isOver = Boolean(state.winner || state.draw);
   const isActive = !isOver && state.turn === side;
-  const tagText =
+  const replayPlayer =
+    replay.record.mode === 'online'
+      ? side === 'red'
+        ? replay.record.redPlayer
+        : replay.record.blackPlayer
+      : undefined;
+  const fallbackTag =
     replay.record.mode === 'pve'
       ? side === replay.record.humanSide
         ? '我方'
@@ -4065,6 +4190,14 @@ function renderReplayCaptureStrip(
         : side === 'red'
           ? '红方'
           : '黑方';
+  const tagText =
+    replay.record.mode === 'online' && replayPlayer
+      ? escapeHtml(formatPlayerLabel(replayPlayer, fallbackTag))
+      : fallbackTag;
+  const chipTitle =
+    replay.record.mode === 'online' && replayPlayer?.uid
+      ? ` title="UID: ${escapeHtml(replayPlayer.uid)}"`
+      : '';
 
   const iconsHtml = pieces
     .map((p) => {
@@ -4093,9 +4226,9 @@ function renderReplayCaptureStrip(
 
   return `
     <div class="capture-strip pos-${position}">
-      <span class="side-chip ${side} ${isActive ? 'is-active' : ''}">
+      <span class="side-chip ${side} ${isActive ? 'is-active' : ''}"${chipTitle}>
         <span class="side-chip-dot" aria-hidden="true"></span>
-        <span>${tagText}</span>
+        <span class="side-chip-label">${tagText}</span>
       </span>
       <div class="capture-pieces" aria-label="${sideName(side)}已吃棋子">${iconsHtml}</div>
     </div>
@@ -5186,10 +5319,12 @@ gameRecordRepo.subscribe(() => {
 
 render();
 void gameRecordRepo.loadIndex();
+void refreshLocalPlayerInfo();
 window.addEventListener(
   'load',
   () => {
     void gameRecordRepo.loadIndex();
+    void refreshLocalPlayerInfo();
   },
   { once: true }
 );

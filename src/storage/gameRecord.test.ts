@@ -15,6 +15,8 @@ import {
   encodeInitialPieces,
   encodeMoves,
   exportGameRecordAsLogText,
+  formatPlayerLabel,
+  formatRecordTitle,
   parseGameRecord,
   parseGameRecordSummary,
   replayGameRecordTimeline,
@@ -193,5 +195,31 @@ describe('棋谱紧凑编码与复盘重建 (gameRecord)', () => {
     expect(summary.favorite).toBe(true);
     expect(parseGameRecordSummary(summary)?.favorite).toBe(true);
     expect(parseGameRecord(rec)?.favorite).toBe(true);
+  });
+
+  it('正确保存、解析并格式化联机对局双方的玩家昵称与 UID', () => {
+    const initial = createInitialStateFromSeed(20261209, 'mixed');
+    const legal = getAllLegalMoves(initial, 'red');
+    const next = applyMove(initial, legal[0].from, legal[0].to);
+    const rec = createGameRecord(initial, next, {
+      id: 'rec_online_players',
+      mode: 'online',
+      difficulty: 'medium',
+      humanSide: 'black',
+      startedAt: 1000,
+      endedAt: 2000,
+      redPlayer: { name: ' 红方大佬 ', uid: '123456' },
+      blackPlayer: { name: '黑方选手', uid: '987654' },
+    });
+
+    expect(rec.redPlayer).toEqual({ name: '红方大佬', uid: '123456' });
+    expect(rec.blackPlayer).toEqual({ name: '黑方选手', uid: '987654' });
+    expect(formatRecordTitle(rec)).toBe('红方大佬 vs 黑方选手（执黑）');
+    expect(formatPlayerLabel(rec.redPlayer, '红方', true)).toBe('红方大佬 (123456)');
+    expect(formatPlayerLabel({ uid: '112233' }, '红方')).toBe('UID:112233');
+
+    const summary = toGameRecordSummary(rec);
+    expect(parseGameRecordSummary(summary)?.redPlayer).toEqual({ name: '红方大佬', uid: '123456' });
+    expect(parseGameRecord(rec)?.blackPlayer).toEqual({ name: '黑方选手', uid: '987654' });
   });
 });

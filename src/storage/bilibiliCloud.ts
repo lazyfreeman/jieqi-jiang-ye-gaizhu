@@ -1,11 +1,13 @@
 import type { AiDifficulty, GameEventKind, GameMode, GameVariant, Side } from '../engine/types';
 import {
+  normalizePlayerInfo,
   parseGameRecord,
   parseGameRecordSummary,
   serializeGameRecord,
   toGameRecordSummary,
   type GameRecord,
   type GameRecordSummary,
+  type PlayerInfo,
 } from './gameRecord';
 
 /** 哔哩哔哩 Toy SDK 云存储 API 接口定义（与 s1.hdslb.com/bfs/seed/toy/app/sdk/toy-sdk.js 对齐） */
@@ -201,6 +203,134 @@ export function detectToyCloudEnvironment(): {
   return { env: 'toy', api };
 }
 
+export interface FetchToyUserInfoOptions {
+  /** 注入自定义 Toy API 对象（主要用于单元测试；缺省使用 window.toy） */
+  toyApi?: Record<string, unknown> | null;
+  /** 跳过内存缓存强制重新向 SDK 请求 */
+  forceRefresh?: boolean;
+  /** 单次 SDK 调用超时毫秒数，默认 2500 */
+  timeoutMs?: number;
+}
+
+let cachedToyUserInfo: PlayerInfo | null = null;
+let inflightToyUserPromise: Promise<PlayerInfo | null> | null = null;
+
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = globalThis.setTimeout(() => {
+      reject(new Error('Toy SDK timeout'));
+    }, timeoutMs);
+    promise.then(
+      (val) => {
+        globalThis.clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        globalThis.clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
+function extractToyUserFromPayload(payload: unknown): PlayerInfo | undefined {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return undefined;
+  const root = payload as Record<string, unknown>;
+  const candidates: Array<Record<string, unknown>> = [root];
+  if (root.data && typeof root.data === 'object' && !Array.isArray(root.data)) {
+    candidates.push(root.data as Record<string, unknown>);
+  }
+  if (root.user && typeof root.user === 'object' && !Array.isArray(root.user)) {
+    candidates.push(root.user as Record<string, unknown>);
+  }
+  if (root.userInfo && typeof root.userInfo === 'object' && !Array.isArray(root.userInfo)) {
+    candidates.push(root.userInfo as Record<string, unknown>);
+  }
+
+  for (const obj of candidates) {
+    const name = obj.nickname ?? obj.uname ?? obj.nickName ?? obj.userName ?? obj.name;
+    const uid = obj.mid ?? obj.uid ?? obj.userId ?? obj.openId ?? obj.openid;
+    const normalized = normalizePlayerInfo({ name, uid });
+    if (normalized) return normalized;
+  }
+  return undefined;
+}
+
+/**
+ * 尝试从哔哩哔哩 Toy SDK 获取当前登录用户的昵称与 UID（或 OpenID）。
+ * 非 Toy 容器环境或未登录时返回 null，不会阻塞游戏流程。
+ */
+export async function fetchToyUserInfo(
+  options: FetchToyUserInfoOptions = {}
+): Promise<PlayerInfo | null> {
+  const useCustomApi = options.toyApi !== undefined;
+  if (!useCustomApi && !options.forceRefresh && cachedToyUserInfo) {
+    return cachedToyUserInfo;
+  }
+  if (!useCustomApi && !options.forceRefresh && inflightToyUserPromise) {
+    return inflightToyUserPromise;
+  }
+
+  const run = async (): Promise<PlayerInfo | null> => {
+    let api: Record<string, unknown> | null = null;
+    if (useCustomApi) {
+      api = options.toyApi ?? null;
+    } else if (typeof window !== 'undefined' && window.toy && typeof window.toy === 'object') {
+      const inContainer =
+        isRunningInIframe() || (typeof window.__TOY_META__ === 'object' && window.__TOY_META__ !== null);
+      if (inContainer) {
+        api = window.toy;
+      }
+    }
+    if (!api) return null;
+
+    const timeoutMs = options.timeoutMs ?? 2500;
+    if (typeof api.ready === 'function') {
+      try {
+        await withTimeout(Promise.resolve((api.ready as () => Promise<unknown>)()), timeoutMs);
+      } catch {
+        // ready 超时或异常时继续尝试探测已有方法，不阻断
+      }
+    }
+
+    const methodNames = ['getUserInfo', 'getUserProfile', 'get_user_profile'] as const;
+    for (const methodName of methodNames) {
+      const fn = api[methodName];
+      if (typeof fn !== 'function') continue;
+      try {
+        const res = await withTimeout(
+          Promise.resolve((fn as () => Promise<unknown>).call(api)),
+          timeoutMs
+        );
+        const parsed = extractToyUserFromPayload(res);
+        if (parsed) {
+          if (!useCustomApi) {
+            cachedToyUserInfo = parsed;
+          }
+          return parsed;
+        }
+      } catch {
+        // 未登录、未授权或接口不存在时静默降级
+      }
+    }
+    return null;
+  };
+
+  if (useCustomApi) {
+    return run();
+  }
+
+  inflightToyUserPromise = run().finally(() => {
+    inflightToyUserPromise = null;
+  });
+  return inflightToyUserPromise;
+}
+
+export function resetCachedToyUserInfoForTest(): void {
+  cachedToyUserInfo = null;
+  inflightToyUserPromise = null;
+}
+
 function sortSummariesNewestFirst(list: GameRecordSummary[]): GameRecordSummary[] {
   return [...list].sort((a, b) => {
     if (b.endedAt !== a.endedAt) return b.endedAt - a.endedAt;
@@ -306,7 +436,18 @@ function encodeCompactSummaryTuple(
 
   const chunks = Math.max(1, Math.floor(detailChunkCount));
   const isFavorite = Boolean(summary.favorite);
-  if (isFavorite) {
+  const redName = summary.redPlayer?.name ?? '';
+  const redUid = summary.redPlayer?.uid ?? '';
+  const blackName = summary.blackPlayer?.name ?? '';
+  const blackUid = summary.blackPlayer?.uid ?? '';
+  const hasPlayers = Boolean(redName || redUid || blackName || blackUid);
+
+  if (hasPlayers) {
+    tuple.push(customReason, chunks, isFavorite ? 1 : 0, redName, redUid, blackName, blackUid);
+    while (tuple.length > 14 && tuple[tuple.length - 1] === '') {
+      tuple.pop();
+    }
+  } else if (isFavorite) {
     tuple.push(customReason, chunks, 1);
   } else if (chunks > 1) {
     tuple.push(customReason, chunks);
@@ -367,6 +508,8 @@ function decodeCompactSummaryTuple(
   const detailChunkCount =
     typeof rawChunks === 'number' && Number.isInteger(rawChunks) && rawChunks > 1 ? rawChunks : 1;
   const favorite = Number(raw[13]) === 1;
+  const redPlayer = normalizePlayerInfo({ name: raw[14], uid: raw[15] });
+  const blackPlayer = normalizePlayerInfo({ name: raw[16], uid: raw[17] });
 
   const summary: GameRecordSummary = {
     id,
@@ -384,6 +527,8 @@ function decodeCompactSummaryTuple(
   if (difficulty) summary.difficulty = difficulty;
   if (endKind) summary.endKind = endKind;
   if (favorite) summary.favorite = true;
+  if (redPlayer) summary.redPlayer = redPlayer;
+  if (blackPlayer) summary.blackPlayer = blackPlayer;
   return { summary, detailChunkCount };
 }
 

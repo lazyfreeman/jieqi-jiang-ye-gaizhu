@@ -51,7 +51,14 @@ describe('seed determinism & resign/draw helpers', () => {
 describe('P2P protocol & undo target calculation', () => {
   it('serializes and parses all valid P2P message variants', () => {
     const messages: P2PMessage[] = [
-      { type: 'game_start', matchId: 1, seed: 123456, hostSide: 'red', startedAt: '2026-11-30T12:00:00.000Z' },
+      {
+        type: 'game_start',
+        matchId: 1,
+        seed: 123456,
+        hostSide: 'red',
+        startedAt: '2026-11-30T12:00:00.000Z',
+        hostPlayer: { name: '房主昵称', uid: '10001' },
+      },
       {
         type: 'game_resume',
         matchId: 2,
@@ -63,7 +70,9 @@ describe('P2P protocol & undo target calculation', () => {
           { from: { row: 3, col: 0 }, to: { row: 4, col: 0 } },
         ],
         posKey: 'k2',
+        hostPlayer: { name: '房主B站', uid: '20002' },
       },
+      { type: 'player_info', matchId: 1, player: { name: '客机玩家', uid: '30003' } },
       { type: 'move', matchId: 1, ply: 1, from: { row: 6, col: 0 }, to: { row: 5, col: 0 }, posKey: 'k1' },
       { type: 'undo_request', matchId: 1, targetPly: 0 },
       { type: 'undo_response', matchId: 1, targetPly: 0, accepted: true },

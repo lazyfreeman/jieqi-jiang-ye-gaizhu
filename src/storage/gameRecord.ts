@@ -31,6 +31,51 @@ import type {
 
 export const GAME_RECORD_VERSION = 1 as const;
 
+export interface PlayerInfo {
+  name?: string;
+  uid?: string;
+}
+
+const MAX_PLAYER_NAME_LEN = 32;
+const MAX_PLAYER_UID_LEN = 48;
+
+export function normalizePlayerInfo(raw: unknown): PlayerInfo | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  let name: string | undefined;
+  if (typeof obj.name === 'string') {
+    const trimmed = obj.name.trim().slice(0, MAX_PLAYER_NAME_LEN);
+    if (trimmed.length > 0) name = trimmed;
+  }
+  let uid: string | undefined;
+  if (typeof obj.uid === 'string') {
+    const trimmed = obj.uid.trim().slice(0, MAX_PLAYER_UID_LEN);
+    if (trimmed.length > 0) uid = trimmed;
+  } else if (typeof obj.uid === 'number' && Number.isFinite(obj.uid) && obj.uid >= 0) {
+    uid = String(Math.floor(obj.uid)).slice(0, MAX_PLAYER_UID_LEN);
+  }
+  if (!name && !uid) return undefined;
+  const info: PlayerInfo = {};
+  if (name) info.name = name;
+  if (uid) info.uid = uid;
+  return info;
+}
+
+export function formatPlayerLabel(
+  player: PlayerInfo | undefined,
+  fallback: string,
+  includeUid = false
+): string {
+  if (!player) return fallback;
+  if (player.name) {
+    return includeUid && player.uid ? `${player.name} (${player.uid})` : player.name;
+  }
+  if (player.uid) {
+    return `UID:${player.uid}`;
+  }
+  return fallback;
+}
+
 export interface GameRecordSummary {
   id: string;
   v: typeof GAME_RECORD_VERSION;
@@ -47,6 +92,10 @@ export interface GameRecordSummary {
   endReason: string;
   /** 是否已收藏（收藏的棋谱在超出数量上限时不会被自动淘汰） */
   favorite?: boolean;
+  /** 联机对局红方玩家信息（昵称 / UID） */
+  redPlayer?: PlayerInfo;
+  /** 联机对局黑方玩家信息（昵称 / UID） */
+  blackPlayer?: PlayerInfo;
 }
 
 export interface GameRecord extends GameRecordSummary {
@@ -66,6 +115,8 @@ export interface CreateGameRecordOptions {
   startedAt: string | number;
   endedAt?: string | number;
   endReason?: string;
+  redPlayer?: PlayerInfo;
+  blackPlayer?: PlayerInfo;
 }
 
 const RED_TYPE_TO_CODE: Record<PieceType, string> = {
@@ -326,6 +377,14 @@ export function createGameRecord(
   if (resignedSide) {
     record.resignedSide = resignedSide;
   }
+  const redPlayer = normalizePlayerInfo(options.redPlayer);
+  if (redPlayer) {
+    record.redPlayer = redPlayer;
+  }
+  const blackPlayer = normalizePlayerInfo(options.blackPlayer);
+  if (blackPlayer) {
+    record.blackPlayer = blackPlayer;
+  }
   return record;
 }
 
@@ -346,6 +405,10 @@ export function toGameRecordSummary(record: GameRecordSummary): GameRecordSummar
   if (record.difficulty) summary.difficulty = record.difficulty;
   if (record.endKind) summary.endKind = record.endKind;
   if (record.favorite) summary.favorite = true;
+  const redPlayer = normalizePlayerInfo(record.redPlayer);
+  if (redPlayer) summary.redPlayer = redPlayer;
+  const blackPlayer = normalizePlayerInfo(record.blackPlayer);
+  if (blackPlayer) summary.blackPlayer = blackPlayer;
   return summary;
 }
 
@@ -404,6 +467,14 @@ export function parseGameRecordSummary(raw: unknown): GameRecordSummary | null {
   }
   if (obj.favorite === true) {
     summary.favorite = true;
+  }
+  const redPlayer = normalizePlayerInfo(obj.redPlayer);
+  if (redPlayer) {
+    summary.redPlayer = redPlayer;
+  }
+  const blackPlayer = normalizePlayerInfo(obj.blackPlayer);
+  if (blackPlayer) {
+    summary.blackPlayer = blackPlayer;
   }
 
   return summary;
@@ -497,6 +568,11 @@ export function formatRecordTitle(record: GameRecordSummary): string {
     return `人机对战 · ${diff}（执${record.humanSide === 'red' ? '红' : '黑'}）`;
   }
   if (record.mode === 'online') {
+    if (record.redPlayer || record.blackPlayer) {
+      const redLabel = formatPlayerLabel(record.redPlayer, '红方');
+      const blackLabel = formatPlayerLabel(record.blackPlayer, '黑方');
+      return `${redLabel} vs ${blackLabel}（执${record.humanSide === 'red' ? '红' : '黑'}）`;
+    }
     return `好友联机（执${record.humanSide === 'red' ? '红' : '黑'}）`;
   }
   return '双人同屏';

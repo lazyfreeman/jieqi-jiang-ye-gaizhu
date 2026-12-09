@@ -10,6 +10,7 @@ import {
   cloudKvByteLength,
   cloudRecordChunkKey,
   cloudRecordKey,
+  fetchToyUserInfo,
   isNotLoggedInError,
   isRateLimitError,
   type BilibiliToyCloudApi,
@@ -508,5 +509,63 @@ describe('哔哩哔哩云存档棋谱仓库 (bilibiliCloud)', () => {
     expect(cloud.store.has(cloudRecordKey('fav_1'))).toBe(true);
     expect(cloud.store.has(cloudRecordKey('fav_2'))).toBe(true);
     expect(cloud.store.has(cloudRecordKey('normal_3'))).toBe(false);
+  });
+
+  it('紧凑索引与云端详情支持无损保存和读取联机双方玩家昵称与 UID', async () => {
+    const cloud = createMockToyCloud({ maxKvBytes: 1024 });
+    const repo = new GameRecordRepository({
+      toyApi: cloud.api,
+      envMode: 'toy',
+      sleep: async () => {},
+    });
+    await repo.loadIndex();
+
+    const onlineRec = makeSampleRecord('online_p_1', 1_700_000_005_000, 1);
+    onlineRec.mode = 'online';
+    onlineRec.redPlayer = { name: 'UP主小明', uid: '12345' };
+    onlineRec.blackPlayer = { name: '棋友小红', uid: '67890' };
+
+    const saveRes = await repo.saveRecord(onlineRec);
+    expect(saveRes).toEqual({ syncedToCloud: true, status: 'synced' });
+
+    const deviceB = new GameRecordRepository({
+      toyApi: cloud.api,
+      envMode: 'toy',
+      sleep: async () => {},
+    });
+    const summaries = await deviceB.loadIndex();
+    expect(summaries).toHaveLength(1);
+    expect(summaries[0].redPlayer).toEqual({ name: 'UP主小明', uid: '12345' });
+    expect(summaries[0].blackPlayer).toEqual({ name: '棋友小红', uid: '67890' });
+
+    const detail = await deviceB.loadRecordDetail('online_p_1');
+    expect(detail?.redPlayer).toEqual({ name: 'UP主小明', uid: '12345' });
+    expect(detail?.blackPlayer).toEqual({ name: '棋友小红', uid: '67890' });
+  });
+
+  it('fetchToyUserInfo 能兼容多种 Toy SDK 返回结构并安全降级', async () => {
+    const p1 = await fetchToyUserInfo({
+      toyApi: {
+        ready: async () => {},
+        getUserInfo: async () => ({ nickname: '哔哩棋手', mid: 888999 }),
+      },
+    });
+    expect(p1).toEqual({ name: '哔哩棋手', uid: '888999' });
+
+    const p2 = await fetchToyUserInfo({
+      toyApi: {
+        get_user_profile: async () => ({ data: { uname: '旧版接口用户', openid: 'open_abc' } }),
+      },
+    });
+    expect(p2).toEqual({ name: '旧版接口用户', uid: 'open_abc' });
+
+    const pNull = await fetchToyUserInfo({
+      toyApi: {
+        getUserInfo: async () => {
+          throw new Error('not logged in');
+        },
+      },
+    });
+    expect(pNull).toBeNull();
   });
 });
