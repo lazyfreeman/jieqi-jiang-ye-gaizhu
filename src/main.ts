@@ -69,6 +69,7 @@ import { sound } from './ui/sound';
 import { DEFAULT_MAX_RECORDS, fetchToyUserInfo, gameRecordRepo } from './storage/bilibiliCloud';
 import {
   createGameRecord,
+  exportGameRecordsAsJson,
   formatPlayerLabel,
   formatRecordMetaLine,
   formatRecordOutcome,
@@ -96,6 +97,11 @@ interface RecordsStoreState {
   filter: RecordFilterMode;
   loadingDetailId: string | null;
   togglingFavoriteId: string | null;
+  batchMode: boolean;
+  selectedIds: string[];
+  batchExporting: boolean;
+  batchExportProgress: { loaded: number; total: number } | null;
+  includePlayersInExport: boolean;
   lastAutoSaveStatus: 'idle' | 'saving' | 'saved_cloud' | 'info' | 'error';
   lastAutoSaveMessage: string | null;
   lastSavedRecordId: string | null;
@@ -327,6 +333,11 @@ const store: AppStore = {
     filter: 'all',
     loadingDetailId: null,
     togglingFavoriteId: null,
+    batchMode: false,
+    selectedIds: [],
+    batchExporting: false,
+    batchExportProgress: null,
+    includePlayersInExport: false,
     lastAutoSaveStatus: 'idle',
     lastAutoSaveMessage: null,
     lastSavedRecordId: null,
@@ -812,6 +823,167 @@ function openRecordsModal(): void {
   store.records.showModal = true;
   render();
   void gameRecordRepo.loadIndex();
+}
+
+function getFilteredRecordSummaries(
+  allSummaries: GameRecordSummary[] = gameRecordRepo.getCachedSummaries(),
+  filter: RecordFilterMode = store.records.filter
+): GameRecordSummary[] {
+  if (filter === 'all') return allSummaries;
+  if (filter === 'favorite') return allSummaries.filter((item) => Boolean(item.favorite));
+  return allSummaries.filter((item) => item.mode === filter);
+}
+
+function downloadTextFile(
+  filename: string,
+  content: string,
+  mimeType = 'application/json;charset=utf-8'
+): boolean {
+  if (typeof document === 'undefined' || typeof Blob === 'undefined' || typeof URL === 'undefined') {
+    return false;
+  }
+  try {
+    const blob = new Blob([content], { type: mimeType });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
+    link.style.display = 'none';
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    window.setTimeout(() => {
+      URL.revokeObjectURL(url);
+    }, 1000);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function handleToggleBatchMode(): void {
+  if (store.records.batchExporting) return;
+  const next = !store.records.batchMode;
+  store.records.batchMode = next;
+  if (next) {
+    const filtered = getFilteredRecordSummaries();
+    store.records.selectedIds = filtered.map((item) => item.id);
+  } else {
+    store.records.selectedIds = [];
+  }
+  render();
+}
+
+function handleToggleSelectRecord(recordId: string): void {
+  if (store.records.batchExporting) return;
+  const idx = store.records.selectedIds.indexOf(recordId);
+  if (idx >= 0) {
+    store.records.selectedIds = store.records.selectedIds.filter((id) => id !== recordId);
+  } else {
+    store.records.selectedIds = [...store.records.selectedIds, recordId];
+  }
+  render();
+}
+
+function handleSelectAllFilteredRecords(): void {
+  if (store.records.batchExporting) return;
+  const filteredIds = getFilteredRecordSummaries().map((item) => item.id);
+  const merged = new Set(store.records.selectedIds);
+  for (const id of filteredIds) {
+    merged.add(id);
+  }
+  store.records.selectedIds = Array.from(merged);
+  render();
+}
+
+function handleInvertFilteredRecords(): void {
+  if (store.records.batchExporting) return;
+  const filteredIds = getFilteredRecordSummaries().map((item) => item.id);
+  const selectedSet = new Set(store.records.selectedIds);
+  for (const id of filteredIds) {
+    if (selectedSet.has(id)) {
+      selectedSet.delete(id);
+    } else {
+      selectedSet.add(id);
+    }
+  }
+  store.records.selectedIds = Array.from(selectedSet);
+  render();
+}
+
+function handleClearSelectedRecords(): void {
+  if (store.records.batchExporting) return;
+  store.records.selectedIds = [];
+  render();
+}
+
+function handleBatchExportRecords(delivery: 'download' | 'copy'): void {
+  if (store.records.batchExporting) return;
+  const allSummaries = gameRecordRepo.getCachedSummaries();
+  const validIdSet = new Set(allSummaries.map((item) => item.id));
+  const targetIds = store.records.selectedIds.filter((id) => validIdSet.has(id));
+
+  if (targetIds.length === 0) {
+    showToast('请先勾选要导出的棋谱');
+    return;
+  }
+
+  store.records.batchExporting = true;
+  store.records.batchExportProgress = { loaded: 0, total: targetIds.length };
+  render();
+
+  void gameRecordRepo
+    .loadRecordDetailsBatch(targetIds, {
+      onProgress: (loaded, total) => {
+        store.records.batchExportProgress = { loaded, total };
+        render();
+      },
+    })
+    .then(async (res) => {
+      store.records.batchExporting = false;
+      store.records.batchExportProgress = null;
+
+      if (res.records.length === 0) {
+        render();
+        const snap = gameRecordRepo.getStatusSnapshot();
+        showToast(snap.message || '未能加载所选棋谱，请稍后重试');
+        return;
+      }
+
+      const snap = gameRecordRepo.getStatusSnapshot();
+      const exported = exportGameRecordsAsJson(res.records, {
+        filter: store.records.filter,
+        includePlayers: store.records.includePlayersInExport,
+        source: snap.env === 'unavailable' ? 'local' : 'bilibili-toy',
+      });
+
+      const skippedCount = res.missingIds.length + res.failedIds.length;
+      const skippedHint = skippedCount > 0 ? `（另有 ${skippedCount} 局未能加载）` : '';
+
+      if (delivery === 'copy') {
+        const copied = await copyTextToClipboard(exported.content);
+        render();
+        if (copied) {
+          showToast(`已复制 ${exported.payload.count} 局棋谱 JSON 到剪贴板${skippedHint}`);
+        } else {
+          showToast('复制到剪贴板失败，请尝试「下载 JSON」');
+        }
+        return;
+      }
+
+      const downloaded = downloadTextFile(exported.filename, exported.content);
+      render();
+      if (downloaded) {
+        showToast(`已导出 ${exported.payload.count} 局棋谱：${exported.filename}${skippedHint}`);
+      } else {
+        const copied = await copyTextToClipboard(exported.content);
+        if (copied) {
+          showToast(`当前环境限制文件下载，已自动复制 ${exported.payload.count} 局 JSON 到剪贴板${skippedHint}`);
+        } else {
+          showToast('导出失败：请改用「复制 JSON」手动保存');
+        }
+      }
+    });
 }
 
 function handleOpenRecordReplay(recordId: string): void {
@@ -3921,12 +4093,22 @@ function renderRecordsModal(): string {
   const snap = gameRecordRepo.getStatusSnapshot();
   const filter = store.records.filter;
   const favoriteCount = allSummaries.filter((item) => Boolean(item.favorite)).length;
-  const filtered: GameRecordSummary[] =
-    filter === 'all'
-      ? allSummaries
-      : filter === 'favorite'
-        ? allSummaries.filter((item) => Boolean(item.favorite))
-        : allSummaries.filter((item) => item.mode === filter);
+  const filtered: GameRecordSummary[] = getFilteredRecordSummaries(allSummaries, filter);
+  const batchMode = store.records.batchMode;
+  const batchExporting = store.records.batchExporting;
+  const batchProgress = store.records.batchExportProgress;
+  const validIdSet = new Set(allSummaries.map((item) => item.id));
+  const selectedSet = new Set(store.records.selectedIds.filter((id) => validIdSet.has(id)));
+  const selectedTotalCount = selectedSet.size;
+  const selectedInFilterCount = filtered.filter((item) => selectedSet.has(item.id)).length;
+  const allFilteredSelected =
+    filtered.length > 0 && selectedInFilterCount === filtered.length;
+  const hasSelectedOnlinePlayers = allSummaries.some(
+    (item) =>
+      selectedSet.has(item.id) &&
+      item.mode === 'online' &&
+      Boolean(item.redPlayer || item.blackPlayer)
+  );
 
   let winCount = 0;
   let loseCount = 0;
@@ -3993,6 +4175,7 @@ function renderRecordsModal(): string {
           const isLoading = store.records.loadingDetailId === item.id;
           const isFavorite = Boolean(item.favorite);
           const isTogglingFav = store.records.togglingFavoriteId === item.id;
+          const isSelected = batchMode && selectedSet.has(item.id);
           const playerUidParts: string[] = [];
           if (item.mode === 'online') {
             if (item.redPlayer?.uid) {
@@ -4017,8 +4200,19 @@ function renderRecordsModal(): string {
               ? `<div class="record-item-players">${playerUidParts.join(' · ')}</div>`
               : '';
           return `
-            <article class="record-item${isFavorite ? ' is-favorite' : ''}" data-record-id="${escapeHtml(item.id)}">
-              <div class="record-item-main" role="button" tabindex="0" data-action="replay-record" data-record-id="${escapeHtml(item.id)}">
+            <article class="record-item${isFavorite ? ' is-favorite' : ''}${batchMode ? ' is-batch-mode' : ''}${isSelected ? ' is-selected' : ''}" data-record-id="${escapeHtml(item.id)}">
+              <div
+                class="record-item-main"
+                role="${batchMode ? 'checkbox' : 'button'}"
+                ${batchMode ? `aria-checked="${isSelected}"` : ''}
+                tabindex="0"
+                data-action="${batchMode ? 'toggle-select-record' : 'replay-record'}"
+                data-record-id="${escapeHtml(item.id)}"
+              >
+                ${batchMode
+                  ? `<span class="record-select-box${isSelected ? ' checked' : ''}" aria-hidden="true">${isSelected ? '✓' : ''}</span>`
+                  : ''
+                }
                 <span class="record-seal ${outcome.sealClass}" aria-hidden="true">${outcome.sealChar}</span>
                 <div class="record-item-info">
                   <div class="record-item-head">
@@ -4030,7 +4224,9 @@ function renderRecordsModal(): string {
                   <div class="record-item-time">${escapeHtml(timeText)}</div>
                 </div>
               </div>
-              <div class="record-item-actions">
+              ${batchMode
+                ? ''
+                : `<div class="record-item-actions">
                 ${snap.env === 'toy'
                   ? `<button
                       type="button"
@@ -4059,7 +4255,8 @@ function renderRecordsModal(): string {
                     >删除</button>`
                   : ''
                 }
-              </div>
+              </div>`
+              }
             </article>
           `;
         })
@@ -4074,8 +4271,12 @@ function renderRecordsModal(): string {
             <span class="records-stats-sub">${statsText}</span>
           </div>
           <div class="records-header-actions">
+            ${allSummaries.length > 0
+              ? `<button type="button" class="icon-btn record-sync-btn${batchMode ? ' active' : ''}" data-action="toggle-batch-export" ${batchExporting ? 'disabled' : ''}>${batchMode ? '取消多选' : '批量导出'}</button>`
+              : ''
+            }
             ${snap.env !== 'unavailable'
-              ? `<button type="button" class="icon-btn record-sync-btn" data-action="refresh-records" ${snap.status === 'syncing' ? 'disabled' : ''}>${snap.status === 'syncing' ? '刷新中…' : '刷新'}</button>`
+              ? `<button type="button" class="icon-btn record-sync-btn" data-action="refresh-records" ${snap.status === 'syncing' || batchExporting ? 'disabled' : ''}>${snap.status === 'syncing' ? '刷新中…' : '刷新'}</button>`
               : ''
             }
             <button type="button" class="icon-btn subtle online-close-btn" data-action="close-records">关闭</button>
@@ -4094,6 +4295,33 @@ function renderRecordsModal(): string {
           <button type="button" class="seg-btn ${filter === 'pvp' ? 'active' : ''}" role="tab" aria-selected="${filter === 'pvp'}" data-action="records-filter-pvp">双人</button>
           <button type="button" class="seg-btn ${filter === 'online' ? 'active' : ''}" role="tab" aria-selected="${filter === 'online'}" data-action="records-filter-online">联机</button>
         </div>
+
+        ${batchMode
+          ? `<div class="records-batch-bar">
+              <div class="records-batch-row">
+                <span class="records-batch-count">
+                  已选 <strong>${selectedTotalCount}</strong> 局${filter !== 'all' ? `（当前分类 ${selectedInFilterCount}/${filtered.length}）` : ` / ${allSummaries.length}`}
+                </span>
+                <div class="records-batch-select-btns">
+                  <button type="button" class="icon-btn subtle record-batch-mini" data-action="batch-select-all" ${filtered.length === 0 || allFilteredSelected || batchExporting ? 'disabled' : ''}>全选当前</button>
+                  <button type="button" class="icon-btn subtle record-batch-mini" data-action="batch-select-invert" ${filtered.length === 0 || batchExporting ? 'disabled' : ''}>反选</button>
+                  <button type="button" class="icon-btn subtle record-batch-mini" data-action="batch-select-clear" ${selectedTotalCount === 0 || batchExporting ? 'disabled' : ''}>清空</button>
+                </div>
+              </div>
+              ${hasSelectedOnlinePlayers
+                ? `<label class="records-batch-privacy">
+                    <input type="checkbox" data-action="toggle-batch-export-players" ${store.records.includePlayersInExport ? 'checked' : ''} ${batchExporting ? 'disabled' : ''} />
+                    <span>包含联机对局双方昵称与 UID（默认脱敏剔除）</span>
+                  </label>`
+                : ''
+              }
+              <div class="records-batch-export-btns">
+                <button type="button" class="icon-btn primary record-batch-export-btn" data-action="batch-export-download" ${selectedTotalCount === 0 || batchExporting ? 'disabled' : ''}>${batchExporting && batchProgress ? `正在拉取 ${batchProgress.loaded}/${batchProgress.total}…` : `下载 JSON (${selectedTotalCount})`}</button>
+                <button type="button" class="icon-btn record-batch-export-btn" data-action="batch-export-copy" ${selectedTotalCount === 0 || batchExporting ? 'disabled' : ''}>复制 JSON</button>
+              </div>
+            </div>`
+          : ''
+        }
 
         <div class="records-list">${listHtml}</div>
         <p class="records-limit-hint${isAtLimit ? ' is-full' : ''}">${limitHintText}</p>
@@ -5177,7 +5405,42 @@ document.addEventListener('click', (ev) => {
       break;
     case 'close-records':
       store.records.showModal = false;
+      if (!store.records.batchExporting) {
+        store.records.batchMode = false;
+        store.records.selectedIds = [];
+      }
       render();
+      break;
+    case 'toggle-batch-export':
+      handleToggleBatchMode();
+      break;
+    case 'toggle-select-record': {
+      const recordId = actionEl.dataset.recordId;
+      if (recordId) {
+        handleToggleSelectRecord(recordId);
+      }
+      break;
+    }
+    case 'batch-select-all':
+      handleSelectAllFilteredRecords();
+      break;
+    case 'batch-select-invert':
+      handleInvertFilteredRecords();
+      break;
+    case 'batch-select-clear':
+      handleClearSelectedRecords();
+      break;
+    case 'toggle-batch-export-players':
+      if (!store.records.batchExporting) {
+        store.records.includePlayersInExport = !store.records.includePlayersInExport;
+        render();
+      }
+      break;
+    case 'batch-export-download':
+      handleBatchExportRecords('download');
+      break;
+    case 'batch-export-copy':
+      handleBatchExportRecords('copy');
       break;
     case 'refresh-records':
       void gameRecordRepo.refreshFromCloud().then(() => {

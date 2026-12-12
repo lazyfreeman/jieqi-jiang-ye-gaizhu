@@ -568,4 +568,61 @@ describe('哔哩哔哩云存档棋谱仓库 (bilibiliCloud)', () => {
     });
     expect(pNull).toBeNull();
   });
+
+  it('loadRecordDetailsBatch 支持合并批次拉取普通棋谱与超长分片棋谱，按原顺序返回并记录缺失项', async () => {
+    const cloud = createMockToyCloud({ maxKvBytes: 1024 });
+    const writer = new GameRecordRepository({
+      toyApi: cloud.api,
+      envMode: 'toy',
+      sleep: async () => {},
+    });
+    await writer.loadIndex();
+
+    const r1 = makeSampleRecord('batch_1', 1_765_300_001_000, 1);
+    const r2 = makeSampleRecord('batch_2_long', 1_765_300_002_000, 2);
+    r2.mv = '0001'.repeat(260);
+    r2.moveCount = 260;
+    r2.winner = 'red';
+    r2.endKind = 'win_resign';
+    r2.endReason = '认输';
+    r2.resignedSide = 'black';
+    const r3 = makeSampleRecord('batch_3', 1_765_300_003_000, 3);
+
+    await writer.saveRecord(r1);
+    await writer.saveRecord(r2);
+    await writer.saveRecord(r3);
+
+    // 跨设备冷启动，验证批量拉取请求次数合并且顺序正确
+    const reader = new GameRecordRepository({
+      toyApi: cloud.api,
+      envMode: 'toy',
+      sleep: async () => {},
+    });
+    await reader.loadIndex();
+    const getCallsBefore = cloud.getCalls.length;
+    const progressLog: Array<[number, number]> = [];
+
+    const res = await reader.loadRecordDetailsBatch(
+      ['batch_3', 'batch_2_long', 'non_existent', 'batch_1', 'batch_3'],
+      {
+        onProgress: (loaded, total) => progressLog.push([loaded, total]),
+      }
+    );
+
+    expect(res.status).toBe('synced');
+    expect(res.records.map((r) => r.id)).toEqual(['batch_3', 'batch_2_long', 'batch_1']);
+    expect(res.records[1].mv).toBe(r2.mv);
+    expect(res.records[1].resignedSide).toBe('black');
+    expect(res.missingIds).toEqual(['non_existent']);
+    expect(res.failedIds).toEqual([]);
+    // 1 次拉取主记录 + 1 次拉取 r2 额外分片，共 2 次 getCloudStorage
+    expect(cloud.getCalls.length - getCallsBefore).toBe(2);
+    expect(progressLog[progressLog.length - 1]).toEqual([3, 4]);
+
+    // 二次批量拉取全部命中缓存，不再请求云端
+    const getCallsAfterFirst = cloud.getCalls.length;
+    const cachedRes = await reader.loadRecordDetailsBatch(['batch_1', 'batch_2_long']);
+    expect(cachedRes.records.map((r) => r.id)).toEqual(['batch_1', 'batch_2_long']);
+    expect(cloud.getCalls.length).toBe(getCallsAfterFirst);
+  });
 });

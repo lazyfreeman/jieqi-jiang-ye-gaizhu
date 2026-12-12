@@ -2558,3 +2558,137 @@ JIEQI_API void run_arena_match(
   out_stats[1] = wins_b;
   out_stats[2] = draws;
 }
+
+static int8_t decode_init_char(char ch) {
+  switch (ch) {
+    case 'K': return rev_code(SIDE_RED, PT_KING);
+    case 'A': return rev_code(SIDE_RED, PT_ADVISOR);
+    case 'E': return rev_code(SIDE_RED, PT_ELEPHANT);
+    case 'H': return rev_code(SIDE_RED, PT_HORSE);
+    case 'R': return rev_code(SIDE_RED, PT_CHARIOT);
+    case 'C': return rev_code(SIDE_RED, PT_CANNON);
+    case 'P': return rev_code(SIDE_RED, PT_SOLDIER);
+    case 'k': return rev_code(SIDE_BLACK, PT_KING);
+    case 'a': return rev_code(SIDE_BLACK, PT_ADVISOR);
+    case 'e': return rev_code(SIDE_BLACK, PT_ELEPHANT);
+    case 'h': return rev_code(SIDE_BLACK, PT_HORSE);
+    case 'r': return rev_code(SIDE_BLACK, PT_CHARIOT);
+    case 'c': return rev_code(SIDE_BLACK, PT_CANNON);
+    case 'p': return rev_code(SIDE_BLACK, PT_SOLDIER);
+    default:  return EMPTY;
+  }
+}
+
+/**
+ * 按前端导出的 GameRecord (init 32字符 + moves 数组) 精确复盘：
+ * - 可逐手输出引擎最优着与估值（供 AI 失误/复盘分析）
+ * - 可同步提取 NNUE v2 训练样本 (sp, dn, sc, rs, gid)，与 generate_selfplay_batch 完全同构
+ *
+ * winner_override: -1=使用复盘终局判定, 0=红胜, 1=黑胜, 2=和棋
+ */
+JIEQI_API int replay_and_extract_record(
+    const char *init_str,
+    const uint16_t *moves,
+    int num_moves,
+    int is_faction,
+    int winner_override,
+    int search_depth,
+    int model_slot,
+    int game_id,
+    int min_ply,
+    int skip_tactical_capture,
+    int max_samples,
+    uint16_t *out_sparse,
+    float *out_dense,
+    float *out_score,
+    float *out_result,
+    int32_t *out_game_id,
+    uint16_t *out_ply_best_mv,
+    int32_t *out_ply_best_sc,
+    int32_t *out_ply_turn) {
+  if (!init_str || strlen(init_str) < 32) return -1;
+  init_zobrist();
+
+  RealGame g;
+  memset(&g, 0, sizeof(RealGame));
+  g.turn = SIDE_RED;
+  g.is_faction = is_faction ? 1 : 0;
+  g.red_king_sq = -1;
+  g.black_king_sq = -1;
+  g.winner = -1;
+
+  for (int i = 0; i < 32; i++) {
+    int8_t tc = decode_init_char(init_str[i]);
+    if (tc == EMPTY) return -1;
+    int sq = INITIAL_SLOTS[i].row * 9 + INITIAL_SLOTS[i].col;
+    g.pub_board[sq] = dark_code(INITIAL_SLOTS[i].slot_side, INITIAL_SLOTS[i].slot_type);
+    g.true_code[sq] = tc;
+  }
+  g.pos_hashes[0] = hash_real_game(&g);
+  g.pub_hashes[0] = hash_pub_board(g.pub_board, g.turn, g.is_faction);
+
+  const NnueModel *nnue = (model_slot >= 0 && model_slot <= 1 && g_models[model_slot].enabled)
+                              ? &g_models[model_slot]
+                              : NULL;
+  TTEntry *thread_tt = (TTEntry *)calloc(TT_SIZE, sizeof(TTEntry));
+  if (!thread_tt) return -1;
+  uint8_t tt_gen = 1;
+  uint64_t rng = ((uint64_t)(uint32_t)game_id + 1ULL) * 0x9e3779b97f4a7c15ULL;
+
+  int sample_cnt = 0;
+  int *sample_stm = (max_samples > 0) ? (int *)malloc((size_t)max_samples * sizeof(int)) : NULL;
+
+  for (int i = 0; i < num_moves; i++) {
+    if (g.winner >= 0 || g.draw) break;
+
+    tt_gen++;
+    if (tt_gen == 0) {
+      memset(thread_tt, 0, TT_SIZE * sizeof(TTEntry));
+      tt_gen = 1;
+    }
+
+    int best_sc = 0;
+    uint16_t best_mv = 0;
+    if (search_depth > 0) {
+      choose_search_move(&g, nnue, thread_tt, tt_gen, search_depth, 0, &rng, &best_sc, &best_mv);
+    }
+
+    if (out_ply_best_mv) out_ply_best_mv[i] = best_mv;
+    if (out_ply_best_sc) out_ply_best_sc[i] = best_sc;
+    if (out_ply_turn) out_ply_turn[i] = g.turn;
+
+    int can_sample = (out_sparse && out_dense && out_score && out_result && sample_stm &&
+                      g.move_count >= min_ply && sample_cnt < max_samples &&
+                      abs(best_sc) <= 3000 &&
+                      (!skip_tactical_capture || (best_mv != 0 && !is_revealed(g.pub_board[best_mv & 0x7f]))));
+    if (can_sample) {
+      PubSearch ps;
+      build_pub_from_real(&g, &ps, NULL, NULL, 0);
+      uint16_t *sp_dst = out_sparse + (size_t)sample_cnt * MAX_ACTIVE_SPARSE;
+      float *dn_dst = out_dense + (size_t)sample_cnt * NNUE_DENSE_DIM;
+      for (int k = 0; k < MAX_ACTIVE_SPARSE; k++) sp_dst[k] = (uint16_t)NNUE_V2_SPARSE_DIM;
+      extract_nnue_v2_features(&ps, sp_dst, dn_dst);
+      out_score[sample_cnt] = (float)best_sc;
+      sample_stm[sample_cnt] = g.turn;
+      if (out_game_id) out_game_id[sample_cnt] = game_id;
+      sample_cnt++;
+    }
+
+    apply_real_move(&g, moves[i]);
+  }
+
+  int final_winner = g.winner;
+  if (winner_override == 0) final_winner = SIDE_RED;
+  else if (winner_override == 1) final_winner = SIDE_BLACK;
+  else if (winner_override == 2) final_winner = -1;
+
+  for (int k = 0; k < sample_cnt; k++) {
+    float res = 0.5f;
+    if (final_winner >= 0) res = (final_winner == sample_stm[k]) ? 1.0f : 0.0f;
+    out_result[k] = res;
+  }
+
+  if (sample_stm) free(sample_stm);
+  free(thread_tt);
+  return sample_cnt;
+}

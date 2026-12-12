@@ -54,6 +54,13 @@ export interface CloudStatusSnapshot {
   lastSyncedAt: number | null;
 }
 
+export interface BatchLoadRecordsResult {
+  records: GameRecord[];
+  missingIds: string[];
+  failedIds: string[];
+  status: CloudSyncStatus;
+}
+
 export interface GameRecordRepositoryOptions {
   /** 注入自定义 Toy Cloud API（主要用于单元测试；缺省自动检测 window.toy） */
   toyApi?: BilibiliToyCloudApi | null;
@@ -1258,6 +1265,266 @@ export class GameRecordRepository {
     } catch (error: unknown) {
       this.handleCloudError(error, '加载云端棋谱');
       return null;
+    }
+  }
+
+  /**
+   * 批量拉取多局完整棋谱详情（优先命中本地缓存，未命中部分按批合并 getCloudStorage 请求以避免触发 307044 限流）
+   */
+  async loadRecordDetailsBatch(
+    ids: string[],
+    options: { onProgress?: (loaded: number, total: number) => void; batchSize?: number } = {}
+  ): Promise<BatchLoadRecordsResult> {
+    const uniqueIds: string[] = [];
+    const seen = new Set<string>();
+    for (const id of ids) {
+      if (typeof id === 'string' && id.length > 0 && !seen.has(id)) {
+        seen.add(id);
+        uniqueIds.push(id);
+      }
+    }
+
+    const total = uniqueIds.length;
+    if (total === 0) {
+      return {
+        records: [],
+        missingIds: [],
+        failedIds: [],
+        status: this.status,
+      };
+    }
+
+    const loadedMap = new Map<string, GameRecord>();
+    const uncachedIds: string[] = [];
+    for (const id of uniqueIds) {
+      const cached = this.detailCache.get(id);
+      if (cached) {
+        loadedMap.set(id, cached);
+      } else {
+        uncachedIds.push(id);
+      }
+    }
+    options.onProgress?.(loadedMap.size, total);
+
+    if (uncachedIds.length === 0) {
+      return {
+        records: uniqueIds.map((id) => loadedMap.get(id)!).filter(Boolean),
+        missingIds: [],
+        failedIds: [],
+        status: this.status,
+      };
+    }
+
+    const { env, api } = this.resolveEnv();
+    if (env === 'unavailable' || !api) {
+      return {
+        records: uniqueIds.map((id) => loadedMap.get(id)).filter((r): r is GameRecord => Boolean(r)),
+        missingIds: uncachedIds,
+        failedIds: [],
+        status: 'unavailable',
+      };
+    }
+
+    const batchSize = Math.max(1, Math.min(30, Math.floor(options.batchSize ?? 20)));
+    const missingIds: string[] = [];
+    const failedIds: string[] = [];
+
+    this.updateStatus('syncing', `正在批量加载棋谱（${loadedMap.size}/${total}）…`);
+    try {
+      if (!this.hasLoadedCloud) {
+        const fetched = await this.fetchCloudIndex(api);
+        this.indexCache = applyRetentionPolicy(
+          fetched.summaries,
+          this.maxRecords,
+          fetched.summaries[0]?.id
+        ).kept;
+        this.indexShardCount = fetched.shardCount;
+        this.detailChunkCounts = fetched.chunkCounts;
+        this.hasLoadedCloud = true;
+      }
+
+      const summaryById = new Map<string, GameRecordSummary>();
+      for (const summary of this.indexCache) {
+        summaryById.set(summary.id, summary);
+      }
+
+      const primaryValues: Record<string, string> = {};
+      for (let i = 0; i < uncachedIds.length; i += batchSize) {
+        const slice = uncachedIds.slice(i, i + batchSize);
+        const keys = slice.map((id) => cloudRecordKey(id));
+        const res = await this.executeWithBackoff(() => api.getCloudStorage(keys));
+        if (res) {
+          for (const key of keys) {
+            if (typeof res[key] === 'string') {
+              primaryValues[key] = res[key];
+            }
+          }
+        }
+      }
+
+      interface PendingChunkedV2 {
+        id: string;
+        summary: GameRecordSummary;
+        init: string;
+        mvHead: string;
+        resignedCode?: number;
+        chunkCount: number;
+      }
+      const pendingV2: PendingChunkedV2[] = [];
+
+      for (const id of uncachedIds) {
+        const raw = primaryValues[cloudRecordKey(id)];
+        if (!raw) {
+          missingIds.push(id);
+          continue;
+        }
+        try {
+          const parsedJson = JSON.parse(raw) as unknown;
+          if (
+            parsedJson &&
+            typeof parsedJson === 'object' &&
+            !Array.isArray(parsedJson) &&
+            (parsedJson as { v?: unknown }).v === 2 &&
+            typeof (parsedJson as { init?: unknown }).init === 'string' &&
+            typeof (parsedJson as { mv?: unknown }).mv === 'string'
+          ) {
+            const obj = parsedJson as {
+              v: 2;
+              init: string;
+              mv: string;
+              r?: number;
+              c?: number;
+            };
+            const summary = summaryById.get(id);
+            if (!summary) {
+              failedIds.push(id);
+              continue;
+            }
+            const chunkCount =
+              typeof obj.c === 'number' && Number.isInteger(obj.c) && obj.c > 1 ? obj.c : 1;
+            if (chunkCount > 1) {
+              pendingV2.push({
+                id,
+                summary,
+                init: obj.init,
+                mvHead: obj.mv,
+                resignedCode: obj.r,
+                chunkCount,
+              });
+            } else {
+              const candidate: Record<string, unknown> = {
+                ...summary,
+                init: obj.init,
+                mv: obj.mv,
+              };
+              if (obj.r === 0) candidate.resignedSide = 'red';
+              else if (obj.r === 1) candidate.resignedSide = 'black';
+              const parsed = parseGameRecord(candidate);
+              if (parsed) {
+                this.detailCache.set(id, parsed);
+                loadedMap.set(id, parsed);
+              } else {
+                failedIds.push(id);
+              }
+            }
+          } else {
+            const parsed = parseGameRecord(parsedJson);
+            const summary = summaryById.get(id);
+            if (parsed) {
+              if (summary?.favorite) parsed.favorite = true;
+              this.detailCache.set(id, parsed);
+              loadedMap.set(id, parsed);
+            } else {
+              failedIds.push(id);
+            }
+          }
+        } catch {
+          failedIds.push(id);
+        }
+      }
+
+      options.onProgress?.(loadedMap.size, total);
+
+      if (pendingV2.length > 0) {
+        const extraKeys: string[] = [];
+        for (const item of pendingV2) {
+          for (let c = 1; c < item.chunkCount; c++) {
+            extraKeys.push(cloudRecordChunkKey(item.id, c));
+          }
+        }
+        const extraValues: Record<string, string> = {};
+        for (let i = 0; i < extraKeys.length; i += batchSize) {
+          const slice = extraKeys.slice(i, i + batchSize);
+          const res = await this.executeWithBackoff(() => api.getCloudStorage(slice));
+          if (res) {
+            for (const key of slice) {
+              if (typeof res[key] === 'string') {
+                extraValues[key] = res[key];
+              }
+            }
+          }
+        }
+
+        for (const item of pendingV2) {
+          let fullMv = item.mvHead;
+          let complete = true;
+          for (let c = 1; c < item.chunkCount; c++) {
+            const part = extraValues[cloudRecordChunkKey(item.id, c)];
+            if (typeof part !== 'string') {
+              complete = false;
+              break;
+            }
+            fullMv += part;
+          }
+          if (!complete) {
+            failedIds.push(item.id);
+            continue;
+          }
+          const candidate: Record<string, unknown> = {
+            ...item.summary,
+            init: item.init,
+            mv: fullMv,
+          };
+          if (item.resignedCode === 0) candidate.resignedSide = 'red';
+          else if (item.resignedCode === 1) candidate.resignedSide = 'black';
+          const parsed = parseGameRecord(candidate);
+          if (parsed) {
+            this.detailCache.set(item.id, parsed);
+            loadedMap.set(item.id, parsed);
+          } else {
+            failedIds.push(item.id);
+          }
+        }
+        options.onProgress?.(loadedMap.size, total);
+      }
+
+      this.lastSyncedAt = Date.now();
+      const finalStatus: CloudSyncStatus = env === 'toy_preview' ? 'preview_readonly' : 'synced';
+      this.updateStatus(
+        finalStatus,
+        env === 'toy_preview'
+          ? '预览模式（云存档只读，正式上线后自动保存）'
+          : '已连接哔哩哔哩云存档'
+      );
+
+      return {
+        records: uniqueIds.map((id) => loadedMap.get(id)).filter((r): r is GameRecord => Boolean(r)),
+        missingIds,
+        failedIds,
+        status: finalStatus,
+      };
+    } catch (error: unknown) {
+      const errStatus = this.handleCloudError(error, '批量加载云端棋谱');
+      const loadedSet = new Set(loadedMap.keys());
+      const remainingFailed = uncachedIds.filter(
+        (id) => !loadedSet.has(id) && !missingIds.includes(id) && !failedIds.includes(id)
+      );
+      return {
+        records: uniqueIds.map((id) => loadedMap.get(id)).filter((r): r is GameRecord => Boolean(r)),
+        missingIds,
+        failedIds: [...failedIds, ...remainingFailed],
+        status: errStatus,
+      };
     }
   }
 

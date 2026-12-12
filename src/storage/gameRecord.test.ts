@@ -9,16 +9,20 @@ import {
   positionKey,
 } from '../engine/rules';
 import {
+  buildGameRecordBatchExportFilename,
   createGameRecord,
   decodeInitialState,
   decodeMoves,
   encodeInitialPieces,
   encodeMoves,
   exportGameRecordAsLogText,
+  exportGameRecordsAsJson,
   formatPlayerLabel,
   formatRecordTitle,
+  GAME_RECORD_EXPORT_SCHEMA,
   getBilibiliSpaceUrl,
   parseGameRecord,
+  parseGameRecordBatchExportJson,
   parseGameRecordSummary,
   replayGameRecordTimeline,
   toGameRecordSummary,
@@ -225,5 +229,69 @@ describe('棋谱紧凑编码与复盘重建 (gameRecord)', () => {
     const summary = toGameRecordSummary(rec);
     expect(parseGameRecordSummary(summary)?.redPlayer).toEqual({ name: '红方大佬', uid: '123456' });
     expect(parseGameRecord(rec)?.blackPlayer).toEqual({ name: '黑方选手', uid: '987654' });
+  });
+
+  it('批量导出 JSON 默认脱敏剔除联机玩家信息、自动去重，并支持无损解析回读', () => {
+    const initA = createInitialStateFromSeed(20261210, 'mixed');
+    const legalA = getAllLegalMoves(initA, 'red');
+    const nextA = applyMove(initA, legalA[0].from, legalA[0].to);
+    const recA = createGameRecord(initA, nextA, {
+      id: 'batch_rec_a',
+      mode: 'pve',
+      difficulty: 'master',
+      humanSide: 'red',
+      startedAt: 1000,
+      endedAt: 2000,
+    });
+
+    const initB = createInitialStateFromSeed(20261211, 'faction');
+    const legalB = getAllLegalMoves(initB, 'red');
+    const nextB = applyMove(initB, legalB[0].from, legalB[0].to);
+    const recB = createGameRecord(initB, nextB, {
+      id: 'batch_rec_b',
+      mode: 'online',
+      difficulty: 'medium',
+      humanSide: 'black',
+      startedAt: 3000,
+      endedAt: 4000,
+      redPlayer: { name: '红方大佬', uid: '123456' },
+      blackPlayer: { name: '黑方选手', uid: '987654' },
+    });
+
+    const fixedDate = new Date(2026, 11, 12, 15, 30, 45);
+    expect(buildGameRecordBatchExportFilename(2, fixedDate)).toBe(
+      'jieqi-records-20261212-153045-n2.json'
+    );
+
+    // 传入重复的 recA，默认不包含玩家隐私信息
+    const exportedDefault = exportGameRecordsAsJson([recA, recB, recA], {
+      exportedAt: fixedDate,
+      filter: 'all',
+      source: 'bilibili-toy',
+    });
+    expect(exportedDefault.filename).toBe('jieqi-records-20261212-153045-n2.json');
+    expect(exportedDefault.payload.schema).toBe(GAME_RECORD_EXPORT_SCHEMA);
+    expect(exportedDefault.payload.count).toBe(2);
+    expect(exportedDefault.payload.records[1].redPlayer).toBeUndefined();
+    expect(exportedDefault.payload.records[1].blackPlayer).toBeUndefined();
+
+    // 开启 includePlayers 时保留玩家信息
+    const exportedWithPlayers = exportGameRecordsAsJson([recA, recB], {
+      exportedAt: fixedDate,
+      includePlayers: true,
+    });
+    expect(exportedWithPlayers.payload.records[1].redPlayer).toEqual({
+      name: '红方大佬',
+      uid: '123456',
+    });
+
+    // 解析回读应与导出记录完全一致
+    const parsed = parseGameRecordBatchExportJson(exportedDefault.content);
+    expect(parsed).toHaveLength(2);
+    expect(parsed[0].id).toBe('batch_rec_a');
+    expect(parsed[0].init).toBe(recA.init);
+    expect(parsed[0].mv).toBe(recA.mv);
+    expect(parsed[1].id).toBe('batch_rec_b');
+    expect(parsed[1].variant).toBe('faction');
   });
 });

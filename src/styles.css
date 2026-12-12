@@ -2611,6 +2611,112 @@ body {
   font-size: 12px;
 }
 
+.record-sync-btn.active {
+  color: var(--red-ink);
+  background: rgba(180, 60, 44, 0.1);
+  border-color: rgba(180, 60, 44, 0.34);
+}
+
+.records-batch-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 9px 11px;
+  border-radius: 11px;
+  border: 1px solid rgba(199, 125, 26, 0.34);
+  background: linear-gradient(180deg, #fffdf6 0%, #f9f1de 100%);
+}
+
+.records-batch-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.records-batch-count {
+  font-size: 12px;
+  color: var(--ink-main);
+}
+
+.records-batch-count strong {
+  color: var(--red-ink);
+  font-weight: 700;
+}
+
+.records-batch-select-btns {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.record-batch-mini {
+  padding: 3px 8px;
+  font-size: 11.5px;
+  border-radius: 7px;
+}
+
+.records-batch-privacy {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 11.5px;
+  color: var(--ink-secondary);
+  cursor: pointer;
+  user-select: none;
+}
+
+.records-batch-privacy input[type='checkbox'] {
+  width: 14px;
+  height: 14px;
+  accent-color: var(--red-ink);
+  cursor: pointer;
+}
+
+.records-batch-export-btns {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 7px;
+}
+
+.record-batch-export-btn {
+  padding: 6px 12px;
+  font-size: 12.5px;
+  border-radius: 9px;
+}
+
+.record-item.is-batch-mode {
+  padding: 9px 11px;
+}
+
+.record-item.is-selected {
+  border-color: rgba(180, 60, 44, 0.52);
+  background: linear-gradient(180deg, #fffaf6 0%, #fdeee8 100%);
+  box-shadow: 0 2px 8px rgba(180, 60, 44, 0.1);
+}
+
+.record-select-box {
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 13px;
+  font-weight: 700;
+  color: #fff;
+  border: 1.6px solid var(--border-warm-strong);
+  background: #fffdf8;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.record-select-box.checked {
+  border-color: var(--red-ink);
+  background: var(--red-ink);
+}
+
 .records-cloud-bar {
   display: flex;
   align-items: center;

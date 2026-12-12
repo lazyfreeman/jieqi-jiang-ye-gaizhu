@@ -30,6 +30,27 @@ import type {
 } from '../engine/types';
 
 export const GAME_RECORD_VERSION = 1 as const;
+export const GAME_RECORD_EXPORT_SCHEMA = 'random-king-jieqi-records-v1' as const;
+
+export interface GameRecordBatchExportOptions {
+  exportedAt?: Date | number;
+  /** 是否保留联机对局的双方玩家信息（昵称 / UID），默认 false 以保护隐私 */
+  includePlayers?: boolean;
+  /** 可选标注导出时的筛选分类 */
+  filter?: string;
+  /** 可选标注数据来源 */
+  source?: string;
+}
+
+export interface GameRecordBatchExportPayload {
+  schema: typeof GAME_RECORD_EXPORT_SCHEMA;
+  version: typeof GAME_RECORD_VERSION;
+  exportedAt: string;
+  count: number;
+  filter?: string;
+  source?: string;
+  records: GameRecord[];
+}
 
 export interface PlayerInfo {
   name?: string;
@@ -563,6 +584,112 @@ export function exportGameRecordAsLogText(record: GameRecord): {
     filename: buildGameLogFilename(finalState, exportedAtDate),
     content: buildGameLogText(initialState, finalState, meta),
   };
+}
+
+export function stripRecordPlayers(record: GameRecord): GameRecord {
+  const clean = serializeGameRecord(record);
+  delete clean.redPlayer;
+  delete clean.blackPlayer;
+  return clean;
+}
+
+export function buildGameRecordBatchExportPayload(
+  records: GameRecord[],
+  options: GameRecordBatchExportOptions = {}
+): GameRecordBatchExportPayload {
+  const exportedAtDate =
+    options.exportedAt instanceof Date
+      ? options.exportedAt
+      : typeof options.exportedAt === 'number' && Number.isFinite(options.exportedAt)
+        ? new Date(options.exportedAt)
+        : new Date();
+  const includePlayers = Boolean(options.includePlayers);
+  const seen = new Set<string>();
+  const cleanedRecords: GameRecord[] = [];
+
+  for (const record of records) {
+    if (!record || typeof record.id !== 'string' || seen.has(record.id)) continue;
+    seen.add(record.id);
+    cleanedRecords.push(includePlayers ? serializeGameRecord(record) : stripRecordPlayers(record));
+  }
+
+  const payload: GameRecordBatchExportPayload = {
+    schema: GAME_RECORD_EXPORT_SCHEMA,
+    version: GAME_RECORD_VERSION,
+    exportedAt: exportedAtDate.toISOString(),
+    count: cleanedRecords.length,
+    records: cleanedRecords,
+  };
+  if (options.filter) {
+    payload.filter = options.filter;
+  }
+  if (options.source) {
+    payload.source = options.source;
+  }
+  return payload;
+}
+
+export function buildGameRecordBatchExportFilename(
+  count: number,
+  now: Date = new Date()
+): string {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const stamp = [
+    now.getFullYear(),
+    pad(now.getMonth() + 1),
+    pad(now.getDate()),
+    '-',
+    pad(now.getHours()),
+    pad(now.getMinutes()),
+    pad(now.getSeconds()),
+  ].join('');
+  const safeCount = Math.max(0, Math.floor(count));
+  return `jieqi-records-${stamp}-n${safeCount}.json`;
+}
+
+export function exportGameRecordsAsJson(
+  records: GameRecord[],
+  options: GameRecordBatchExportOptions = {}
+): {
+  filename: string;
+  content: string;
+  payload: GameRecordBatchExportPayload;
+} {
+  const exportedAtDate =
+    options.exportedAt instanceof Date
+      ? options.exportedAt
+      : typeof options.exportedAt === 'number' && Number.isFinite(options.exportedAt)
+        ? new Date(options.exportedAt)
+        : new Date();
+  const payload = buildGameRecordBatchExportPayload(records, {
+    ...options,
+    exportedAt: exportedAtDate,
+  });
+  return {
+    filename: buildGameRecordBatchExportFilename(payload.count, exportedAtDate),
+    content: JSON.stringify(payload, null, 2),
+    payload,
+  };
+}
+
+export function parseGameRecordBatchExportJson(rawText: string): GameRecord[] {
+  const parsed = JSON.parse(rawText) as unknown;
+  const list: unknown[] = Array.isArray(parsed)
+    ? parsed
+    : parsed &&
+        typeof parsed === 'object' &&
+        Array.isArray((parsed as { records?: unknown }).records)
+      ? ((parsed as { records: unknown[] }).records)
+      : [];
+  const records: GameRecord[] = [];
+  const seen = new Set<string>();
+  for (const item of list) {
+    const rec = parseGameRecord(item);
+    if (!rec || seen.has(rec.id)) continue;
+    seen.add(rec.id);
+    records.push(rec);
+  }
+  return records;
 }
 
 const DIFFICULTY_TEXT: Record<AiDifficulty, string> = {
