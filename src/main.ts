@@ -87,6 +87,11 @@ import {
   encodeReplayShareToken,
   extractReplayTokenFromLocation,
 } from './storage/replayShare';
+import {
+  CURRENT_UPDATE_NOTICE,
+  markUpdateNoticeSeen,
+  resolveAutoShowUpdateNoticeDecision,
+} from './storage/updateNotice';
 
 type AppView = 'home' | 'game' | 'replay';
 
@@ -214,6 +219,7 @@ interface AppStore {
   aiThinking: boolean;
   showMenu: boolean;
   showRulesModal: boolean;
+  showUpdateNoticeModal: boolean;
   showVictoryModal: boolean;
   showOnlineModal: boolean;
   toastMessage: string | null;
@@ -292,6 +298,7 @@ const store: AppStore = {
   aiThinking: false,
   showMenu: false,
   showRulesModal: false,
+  showUpdateNoticeModal: false,
   showVictoryModal: false,
   showOnlineModal: false,
   toastMessage: null,
@@ -388,7 +395,8 @@ function scheduleVictoryModal(delayMs = VICTORY_MODAL_DELAY_MS): void {
     if (
       store.view === 'game' &&
       (store.state.winner || store.state.draw) &&
-      !store.showRulesModal
+      !store.showRulesModal &&
+      !store.showUpdateNoticeModal
     ) {
       store.showVictoryModal = true;
       render();
@@ -3442,6 +3450,51 @@ function renderRulesModal(): string {
   `;
 }
 
+function renderUpdateNoticeModal(): string {
+  if (!store.showUpdateNoticeModal) return '';
+  const notice = CURRENT_UPDATE_NOTICE;
+  const itemsHtml = notice.items
+    .map(
+      (item) => `
+        <li class="update-notice-item">
+          <div class="update-notice-item-head">
+            <span class="update-notice-tag">${escapeHtml(item.tag)}</span>
+            <strong>${escapeHtml(item.title)}</strong>
+          </div>
+          <p class="update-notice-item-detail">${escapeHtml(item.detail)}</p>
+        </li>
+      `
+    )
+    .join('');
+
+  return `
+    <div class="modal-backdrop" data-action="close-update-notice">
+      <div
+        class="modal-box update-notice-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="update-notice-title"
+        data-stop-prop="true"
+      >
+        <div class="update-notice-head">
+          <span class="update-notice-seal" aria-hidden="true">${escapeHtml(notice.badgeText)}</span>
+          <div class="update-notice-titles">
+            <h2 id="update-notice-title">${escapeHtml(notice.title)}</h2>
+            <p class="update-notice-subtitle">${escapeHtml(notice.subtitle)}</p>
+          </div>
+        </div>
+        <ul class="update-notice-list">
+          ${itemsHtml}
+        </ul>
+        <p class="update-notice-footnote">${escapeHtml(notice.footnote)}</p>
+        <div class="modal-actions">
+          <button type="button" class="icon-btn primary" data-action="close-update-notice">我知道了</button>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
 function getShortResultReason(state: GameState): string {
   switch (state.lastEvents[0]?.kind) {
     case 'win_checkmate':
@@ -4042,6 +4095,7 @@ function renderHomeView(): string {
 
       <footer class="home-footer">
         <button type="button" class="icon-btn" data-action="open-rules">玩法规则</button>
+        <button type="button" class="icon-btn" data-action="open-update-notice">更新日志</button>
         <button type="button" class="icon-btn" data-action="toggle-sound">${sound.enabled ? '音效: 开' : '音效: 关'}</button>
       </footer>
     </div>
@@ -4974,6 +5028,7 @@ function render(): void {
       ${renderHomeView()}
       ${renderOnlineModal()}
       ${renderRulesModal()}
+      ${renderUpdateNoticeModal()}
       ${renderRecordsModal()}
       ${renderShareModal()}
       ${renderConfirmModal()}
@@ -4987,6 +5042,7 @@ function render(): void {
     ${renderGameView(state)}
     ${renderOnlineModal()}
     ${renderRulesModal()}
+    ${renderUpdateNoticeModal()}
     ${renderRecordsModal()}
     ${renderVictoryModal(state)}
     ${renderShareModal()}
@@ -5050,6 +5106,7 @@ document.addEventListener('click', (ev) => {
   const action = actionEl.dataset.action;
   if (
     (action === 'close-rules' ||
+      action === 'close-update-notice' ||
       action === 'close-victory' ||
       action === 'confirm-cancel' ||
       action === 'close-share-modal' ||
@@ -5384,6 +5441,19 @@ document.addEventListener('click', (ev) => {
       store.showRulesModal = false;
       render();
       break;
+    case 'open-update-notice':
+      store.showMenu = false;
+      store.showUpdateNoticeModal = true;
+      markUpdateNoticeSeen();
+      void gameRecordRepo.markUpdateNoticeSeenInCloud(CURRENT_UPDATE_NOTICE.version);
+      render();
+      break;
+    case 'close-update-notice':
+      store.showUpdateNoticeModal = false;
+      markUpdateNoticeSeen();
+      void gameRecordRepo.markUpdateNoticeSeenInCloud(CURRENT_UPDATE_NOTICE.version);
+      render();
+      break;
     case 'close-victory':
       store.showVictoryModal = false;
       render();
@@ -5579,6 +5649,11 @@ document.addEventListener('keydown', (ev) => {
     } else if (store.showRulesModal) {
       store.showRulesModal = false;
       render();
+    } else if (store.showUpdateNoticeModal) {
+      store.showUpdateNoticeModal = false;
+      markUpdateNoticeSeen();
+      void gameRecordRepo.markUpdateNoticeSeenInCloud(CURRENT_UPDATE_NOTICE.version);
+      render();
     } else if (store.showVictoryModal) {
       store.showVictoryModal = false;
       render();
@@ -5640,6 +5715,7 @@ document.addEventListener('keydown', (ev) => {
       !store.records.showModal &&
       !store.showOnlineModal &&
       !store.showRulesModal &&
+      !store.showUpdateNoticeModal &&
       !store.showVictoryModal &&
       canUndo()
     ) {
@@ -5669,19 +5745,62 @@ window.addEventListener('beforeunload', () => {
   }
 });
 
+let startupBlockedUpdateNotice = false;
+let hasWindowLoaded = typeof document !== 'undefined' && document.readyState === 'complete';
+
+function maybeAutoShowUpdateNotice(shouldRender: boolean): boolean {
+  if (startupBlockedUpdateNotice) return false;
+  if (
+    store.view !== 'home' ||
+    store.showOnlineModal ||
+    store.showRulesModal ||
+    store.showUpdateNoticeModal ||
+    store.records.showModal ||
+    store.confirmDialog ||
+    store.shareModal
+  ) {
+    return false;
+  }
+
+  const snap = gameRecordRepo.getStatusSnapshot();
+  const decision = resolveAutoShowUpdateNoticeDecision({
+    version: CURRENT_UPDATE_NOTICE.version,
+    env: snap.env,
+    cloudLoaded: gameRecordRepo.hasLoadedUpdateNoticeFromCloud(),
+    cloudSeenVersion: gameRecordRepo.getSeenUpdateNoticeVersion(),
+    cloudStatus: snap.status,
+    afterWindowLoad: hasWindowLoaded,
+  });
+  if (decision !== 'show') return false;
+
+  store.showUpdateNoticeModal = true;
+  markUpdateNoticeSeen(CURRENT_UPDATE_NOTICE.version);
+  void gameRecordRepo.markUpdateNoticeSeenInCloud(CURRENT_UPDATE_NOTICE.version);
+  if (shouldRender) {
+    render();
+  }
+  return true;
+}
+
 gameRecordRepo.subscribe(() => {
+  maybeAutoShowUpdateNotice(false);
   if (store.view === 'home' || store.records.showModal || store.showVictoryModal) {
     render();
   }
 });
 
 render();
-void gameRecordRepo.loadIndex();
+void gameRecordRepo.loadIndex().finally(() => {
+  maybeAutoShowUpdateNotice(true);
+});
 void refreshLocalPlayerInfo();
 window.addEventListener(
   'load',
   () => {
-    void gameRecordRepo.loadIndex();
+    hasWindowLoaded = true;
+    void gameRecordRepo.loadIndex().finally(() => {
+      maybeAutoShowUpdateNotice(true);
+    });
     void refreshLocalPlayerInfo();
   },
   { once: true }
@@ -5692,12 +5811,16 @@ if (typeof window !== 'undefined') {
     void tryOpenReplayFromLocation(true);
   });
 
-  if (!tryOpenReplayFromLocation(true) && window.location.search) {
+  const openedReplayFromUrl = tryOpenReplayFromLocation(true);
+  let joinedRoomFromUrl = false;
+
+  if (!openedReplayFromUrl && window.location.search) {
     try {
       const params = new URLSearchParams(window.location.search);
       const rawRoom = params.get('room');
       const parsedRoom = rawRoom ? extractRoomCode(rawRoom) : null;
       if (parsedRoom) {
+        joinedRoomFromUrl = true;
         params.delete('room');
         const nextSearch = params.toString();
         const nextUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}${window.location.hash}`;
@@ -5716,5 +5839,11 @@ if (typeof window !== 'undefined') {
     } catch {
       // ignore URL parse error
     }
+  }
+
+  if (openedReplayFromUrl || joinedRoomFromUrl) {
+    startupBlockedUpdateNotice = true;
+  } else {
+    maybeAutoShowUpdateNotice(true);
   }
 }

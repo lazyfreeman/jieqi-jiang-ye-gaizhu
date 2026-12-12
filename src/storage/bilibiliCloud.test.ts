@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { applyMove, createInitialStateFromSeed, getAllLegalMoves } from '../engine/rules';
 import {
   CLOUD_INDEX_KEY,
+  CLOUD_UPDATE_NOTICE_KEY,
   GameRecordRepository,
   MAX_CLOUD_KV_BYTES,
   TOY_NOT_LOGGED_IN_CODE,
@@ -98,7 +99,7 @@ describe('哔哩哔哩云存档棋谱仓库 (bilibiliCloud)', () => {
     });
 
     await repo.loadIndex();
-    expect(cloud.getCalls).toEqual([[CLOUD_INDEX_KEY]]);
+    expect(cloud.getCalls).toEqual([[CLOUD_INDEX_KEY, CLOUD_UPDATE_NOTICE_KEY]]);
 
     const rec = makeSampleRecord('rec_1', 1_700_000_001_000);
     const res = await repo.saveRecord(rec);
@@ -624,5 +625,48 @@ describe('哔哩哔哩云存档棋谱仓库 (bilibiliCloud)', () => {
     const cachedRes = await reader.loadRecordDetailsBatch(['batch_1', 'batch_2_long']);
     expect(cachedRes.records.map((r) => r.id)).toEqual(['batch_1', 'batch_2_long']);
     expect(cloud.getCalls.length).toBe(getCallsAfterFirst);
+  });
+
+  it('启动拉取索引时会顺带读取更新提示已读版本，并支持单次云端落盘与预览只读保护', async () => {
+    const cloud = createMockToyCloud();
+    const repo = new GameRecordRepository({
+      toyApi: cloud.api,
+      envMode: 'toy',
+      sleep: async () => {},
+    });
+
+    await repo.loadIndex();
+    expect(repo.hasLoadedUpdateNoticeFromCloud()).toBe(true);
+    expect(repo.getSeenUpdateNoticeVersion()).toBeNull();
+
+    const wroteFirst = await repo.markUpdateNoticeSeenInCloud('2026.12.12-ai-nnue-v2');
+    expect(wroteFirst).toBe(true);
+    expect(cloud.store.get(CLOUD_UPDATE_NOTICE_KEY)).toBe('2026.12.12-ai-nnue-v2');
+    expect(cloud.setCalls).toHaveLength(1);
+
+    // 同一版本再次标记直接命中内存缓存，不发重复请求
+    const wroteDup = await repo.markUpdateNoticeSeenInCloud('2026.12.12-ai-nnue-v2');
+    expect(wroteDup).toBe(true);
+    expect(cloud.setCalls).toHaveLength(1);
+
+    // 新设备读取云端可直接拿到已读版本
+    const deviceB = new GameRecordRepository({
+      toyApi: cloud.api,
+      envMode: 'toy',
+      sleep: async () => {},
+    });
+    await deviceB.loadIndex();
+    expect(deviceB.getSeenUpdateNoticeVersion()).toBe('2026.12.12-ai-nnue-v2');
+
+    // 预览只读模式不触发 setCloudStorage
+    const previewRepo = new GameRecordRepository({
+      toyApi: cloud.api,
+      envMode: 'toy_preview',
+      sleep: async () => {},
+    });
+    await previewRepo.loadIndex();
+    const wrotePreview = await previewRepo.markUpdateNoticeSeenInCloud('2026.12.20-next');
+    expect(wrotePreview).toBe(false);
+    expect(cloud.setCalls).toHaveLength(1);
   });
 });

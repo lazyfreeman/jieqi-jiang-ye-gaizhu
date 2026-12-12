@@ -79,6 +79,7 @@ export interface GameRecordRepositoryOptions {
 export const CLOUD_INDEX_KEY = 'jieqi_rec_idx';
 export const CLOUD_INDEX_SHARD_PREFIX = 'jieqi_rec_idx_';
 export const CLOUD_RECORD_KEY_PREFIX = 'jieqi_rec_';
+export const CLOUD_UPDATE_NOTICE_KEY = 'jieqi_seen_update_ver';
 export const DEFAULT_MAX_RECORDS = 30;
 /**
  * 单个云存储 KV 项（key + value 的 UTF-8 字节总长度）安全上限。
@@ -748,6 +749,7 @@ interface CloudIndexFetchResult {
   summaries: GameRecordSummary[];
   shardCount: number;
   chunkCounts: Map<string, number>;
+  seenUpdateNoticeVersion?: string | null;
 }
 
 export class GameRecordRepository {
@@ -763,6 +765,9 @@ export class GameRecordRepository {
   private detailChunkCounts = new Map<string, number>();
   private detailCache = new Map<string, GameRecord>();
   private hasLoadedCloud = false;
+  private seenUpdateNoticeVersion: string | null = null;
+  private hasLoadedUpdateNotice = false;
+  private updateNoticeSaveInFlight = new Map<string, Promise<boolean>>();
   private cloudLoadInFlight: Promise<GameRecordSummary[]> | null = null;
   private status: CloudSyncStatus = 'idle';
   private statusMessage = '';
@@ -848,18 +853,30 @@ export class GameRecordRepository {
   /**
    * 从云端拉取完整索引（兼容旧版 v1 数组格式与新版 v2 紧凑分片格式；多分片时单次批量拉取）
    */
-  private async fetchCloudIndex(api: BilibiliToyCloudApi): Promise<CloudIndexFetchResult> {
-    const res = await this.executeWithBackoff(() => api.getCloudStorage([CLOUD_INDEX_KEY]));
+  private async fetchCloudIndex(
+    api: BilibiliToyCloudApi,
+    includeUpdateNotice = false
+  ): Promise<CloudIndexFetchResult> {
+    const keys = includeUpdateNotice
+      ? [CLOUD_INDEX_KEY, CLOUD_UPDATE_NOTICE_KEY]
+      : [CLOUD_INDEX_KEY];
+    const res = await this.executeWithBackoff(() => api.getCloudStorage(keys));
+    const seenUpdateNoticeVersion = includeUpdateNotice
+      ? typeof res?.[CLOUD_UPDATE_NOTICE_KEY] === 'string' &&
+        res[CLOUD_UPDATE_NOTICE_KEY].length > 0
+        ? res[CLOUD_UPDATE_NOTICE_KEY]
+        : null
+      : undefined;
     const raw = res?.[CLOUD_INDEX_KEY];
     if (!raw) {
-      return { summaries: [], shardCount: 0, chunkCounts: new Map() };
+      return { summaries: [], shardCount: 0, chunkCounts: new Map(), seenUpdateNoticeVersion };
     }
 
     let parsed: unknown;
     try {
       parsed = JSON.parse(raw);
     } catch {
-      return { summaries: [], shardCount: 0, chunkCounts: new Map() };
+      return { summaries: [], shardCount: 0, chunkCounts: new Map(), seenUpdateNoticeVersion };
     }
 
     const summaries: GameRecordSummary[] = [];
@@ -905,6 +922,7 @@ export class GameRecordRepository {
         summaries: dedupeAndSortSummaries(summaries),
         shardCount,
         chunkCounts,
+        seenUpdateNoticeVersion,
       };
     }
 
@@ -919,6 +937,7 @@ export class GameRecordRepository {
       summaries: dedupeAndSortSummaries(summaries),
       shardCount: 1,
       chunkCounts,
+      seenUpdateNoticeVersion,
     };
   }
 
@@ -992,7 +1011,7 @@ export class GameRecordRepository {
 
     this.updateStatus('syncing', '正在加载哔哩哔哩云存档…');
 
-    const task = this.fetchCloudIndex(api)
+    const task = this.fetchCloudIndex(api, true)
       .then((fetched) => {
         const { kept: cloudList } = applyRetentionPolicy(
           fetched.summaries,
@@ -1014,6 +1033,8 @@ export class GameRecordRepository {
             this.detailCache.delete(cachedId);
           }
         }
+        this.seenUpdateNoticeVersion = fetched.seenUpdateNoticeVersion ?? null;
+        this.hasLoadedUpdateNotice = true;
         this.hasLoadedCloud = true;
         this.lastSyncedAt = Date.now();
         if (env === 'toy_preview') {
@@ -1665,6 +1686,53 @@ export class GameRecordRepository {
       const failedStatus = this.handleCloudError(error, favorite ? '收藏棋谱' : '取消收藏');
       return { updated: false, favorite: false, status: failedStatus };
     }
+  }
+
+  /**
+   * 获取云存档中已记录的「已看过更新提示版本号」
+   */
+  getSeenUpdateNoticeVersion(): string | null {
+    return this.seenUpdateNoticeVersion;
+  }
+
+  hasLoadedUpdateNoticeFromCloud(): boolean {
+    return this.hasLoadedUpdateNotice;
+  }
+
+  /**
+   * 将已看过的更新提示版本号写入 B站云存储（仅正式 Toy 环境执行，每个版本最多写一次，不打扰云存档主状态）
+   */
+  async markUpdateNoticeSeenInCloud(version: string): Promise<boolean> {
+    if (!version) return false;
+    if (this.seenUpdateNoticeVersion === version) {
+      return true;
+    }
+
+    const { env, api } = this.resolveEnv();
+    if (env !== 'toy' || !api) {
+      return false;
+    }
+
+    const inflight = this.updateNoticeSaveInFlight.get(version);
+    if (inflight) {
+      return inflight;
+    }
+
+    const task = this.executeWithBackoff(() =>
+      api.setCloudStorage({ [CLOUD_UPDATE_NOTICE_KEY]: version })
+    )
+      .then(() => {
+        this.seenUpdateNoticeVersion = version;
+        this.hasLoadedUpdateNotice = true;
+        return true;
+      })
+      .catch(() => false)
+      .finally(() => {
+        this.updateNoticeSaveInFlight.delete(version);
+      });
+
+    this.updateNoticeSaveInFlight.set(version, task);
+    return task;
   }
 
   /**
