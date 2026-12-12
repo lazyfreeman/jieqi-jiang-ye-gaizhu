@@ -1129,7 +1129,7 @@ static int eval_dynamic_king_safety(const PubSearch *ps, int side, int king_sq) 
   if (ps->palace_present[side]) {
     int safe_steps = 0;
     int unattacked_steps = 0;
-    int check_atk_esc = ps->is_faction && attackers >= 1;
+    int check_atk_esc = attackers >= 1;
     for (int d = 0; d < 4; d++) {
       int nr = kr + ORTHO_DR[d], nc = kc + ORTHO_DC[d];
       if (nr >= ps->palace_min_r[side] && nr <= ps->palace_max_r[side] &&
@@ -1138,7 +1138,7 @@ static int eval_dynamic_king_safety(const PubSearch *ps, int side, int king_sq) 
         int8_t t = board[nsq];
         if (t == EMPTY || can_capture(t, side, ps->is_faction)) {
           safe_steps++;
-          if (check_atk_esc && !is_square_attacked(board, ps->palace_present, ps->palace_min_r, ps->palace_max_r, ps->palace_min_c, ps->palace_max_c, nsq, enemy, 1)) {
+          if (check_atk_esc && !is_square_attacked(board, ps->palace_present, ps->palace_min_r, ps->palace_max_r, ps->palace_min_c, ps->palace_max_c, nsq, enemy, ps->is_faction)) {
             unattacked_steps++;
           }
         }
@@ -1167,13 +1167,13 @@ static int eval_dynamic_king_safety(const PubSearch *ps, int side, int king_sq) 
             if (blockers == 0 && pt == PT_CHARIOT) score -= 65;
             else if (blockers == 1 && pt == PT_CANNON) {
               score -= 55;
-              if (ps->is_faction && first_own_pt > 0) score -= 22;
+              if (first_own_pt > 0) score -= 22;
             } else if (blockers == 1 && pt == PT_CHARIOT) {
               score -= 22;
-              if (ps->is_faction && first_own_pt > 0) score -= (first_own_pt == PT_CHARIOT ? 20 : 32);
+              if (first_own_pt > 0) score -= (first_own_pt == PT_CHARIOT ? 20 : 32);
             } else if (blockers == 2 && pt == PT_CANNON) {
               score -= 18;
-              if (ps->is_faction && first_own_pt > 0) score -= 16;
+              if (first_own_pt > 0) score -= 16;
             }
           } else if (blockers == 0) {
             first_own_pt = pt;
@@ -1208,6 +1208,8 @@ static int eval_handcrafted(const PubSearch *ps) {
   int blk_kh = ps->pool_counts[7] > 0;
   int chk_red_exp = is_faction && red_kh && ps->hidden_by_side[SIDE_RED] > 0 && ps->hidden_by_side[SIDE_RED] <= 6;
   int chk_blk_exp = is_faction && blk_kh && ps->hidden_by_side[SIDE_BLACK] > 0 && ps->hidden_by_side[SIDE_BLACK] <= 6;
+  int chk_mix_red_snipe = !is_faction && red_kh && !blk_kh && ps->hidden_total > 0 && ps->hidden_total <= 16;
+  int chk_mix_blk_snipe = !is_faction && blk_kh && !red_kh && ps->hidden_total > 0 && ps->hidden_total <= 16;
 
   for (int sq = 0; sq < BOARD_SIZE; sq++) {
     int8_t p = ps->board[sq];
@@ -1253,7 +1255,7 @@ static int eval_handcrafted(const PubSearch *ps) {
         for (int cc = c + 1; cc < 9 && ps->board[r * 9 + cc] == EMPTY; cc++) open_steps++;
         if (open_steps > 10) open_steps = 10;
         val += open_steps * 4;
-        if (is_faction && open_steps <= 1) val -= 24;
+        if (open_steps <= 1) val -= 24;
       } else if (pt == PT_HORSE) {
         if (side == SIDE_RED) red_ho++; else blk_ho++;
         int free_legs = 0;
@@ -1262,7 +1264,7 @@ static int eval_handcrafted(const PubSearch *ps) {
         if (c > 0 && ps->board[r * 9 + (c - 1)] == EMPTY) free_legs++;
         if (c < 8 && ps->board[r * 9 + (c + 1)] == EMPTY) free_legs++;
         val += (free_legs - 2) * 10;
-      } else if (pt == PT_SOLDIER && is_faction) {
+      } else if (pt == PT_SOLDIER) {
         int is_bot = (side == SIDE_RED) ? (r == 0) : (r == 9);
         if (is_bot) {
           int en = 1 - side;
@@ -1272,7 +1274,7 @@ static int eval_handcrafted(const PubSearch *ps) {
         } else if (is_endgame && (side == SIDE_RED ? (r <= 4) : (r >= 5))) {
           val += 18;
         }
-      } else if ((pt == PT_ADVISOR || pt == PT_ELEPHANT) && is_faction && is_endgame) {
+      } else if ((pt == PT_ADVISOR || pt == PT_ELEPHANT) && is_endgame) {
         val += 14;
       }
 
@@ -1292,22 +1294,32 @@ static int eval_handcrafted(const PubSearch *ps) {
           int def = is_square_attacked(ps->board, ps->palace_present, ps->palace_min_r, ps->palace_max_r, ps->palace_min_c, ps->palace_max_c, sq, SIDE_BLACK, 1);
           sv -= (int)roundf((float)(def ? 95 : 185) / (float)ps->hidden_by_side[SIDE_BLACK]);
         }
+      } else if (chk_mix_red_snipe) {
+        if (is_square_attacked(ps->board, ps->palace_present, ps->palace_min_r, ps->palace_max_r, ps->palace_min_c, ps->palace_max_c, sq, SIDE_BLACK, 0)) {
+          int def = is_square_attacked(ps->board, ps->palace_present, ps->palace_min_r, ps->palace_max_r, ps->palace_min_c, ps->palace_max_c, sq, SIDE_RED, 0);
+          int denom_h = ps->hidden_total > 2 ? ps->hidden_total : 2;
+          red -= (int)roundf((float)(def ? 65 : 145) / (float)denom_h);
+        }
+      } else if (chk_mix_blk_snipe) {
+        if (is_square_attacked(ps->board, ps->palace_present, ps->palace_min_r, ps->palace_max_r, ps->palace_min_c, ps->palace_max_c, sq, SIDE_RED, 0)) {
+          int def = is_square_attacked(ps->board, ps->palace_present, ps->palace_min_r, ps->palace_max_r, ps->palace_min_c, ps->palace_max_c, sq, SIDE_BLACK, 0);
+          int denom_h = ps->hidden_total > 2 ? ps->hidden_total : 2;
+          black -= (int)roundf((float)(def ? 65 : 145) / (float)denom_h);
+        }
       }
       if (s == SIDE_RED) { red += sv; red_dark_slots++; }
       else { black += sv; black_dark_slots++; }
     }
   }
 
-  if (is_faction) {
-    if (red_ch >= 2) red += 42;
-    if (blk_ch >= 2) black += 42;
-    if (red_ch >= 1 && (red_ho >= 1 || red_ca >= 1)) red += 16;
-    if (blk_ch >= 1 && (blk_ho >= 1 || blk_ca >= 1)) black += 16;
-    if (red_ho >= 1 && red_ca >= 1) red += 12;
-    if (blk_ho >= 1 && blk_ca >= 1) black += 12;
-    if (red_ae >= 2 && ps->red_king_sq >= 0) red += 14;
-    if (blk_ae >= 2 && ps->black_king_sq >= 0) black += 14;
-  }
+  if (red_ch >= 2) red += 42;
+  if (blk_ch >= 2) black += 42;
+  if (red_ch >= 1 && (red_ho >= 1 || red_ca >= 1)) red += 16;
+  if (blk_ch >= 1 && (blk_ho >= 1 || blk_ca >= 1)) black += 16;
+  if (red_ho >= 1 && red_ca >= 1) red += 12;
+  if (blk_ho >= 1 && blk_ca >= 1) black += 12;
+  if (red_ae >= 2 && ps->red_king_sq >= 0) red += 14;
+  if (blk_ae >= 2 && ps->black_king_sq >= 0) black += 14;
 
   if (ps->red_king_sq >= 0) red += eval_dynamic_king_safety(ps, SIDE_RED, ps->red_king_sq);
   if (ps->black_king_sq >= 0) black += eval_dynamic_king_safety(ps, SIDE_BLACK, ps->black_king_sq);
@@ -1429,28 +1441,46 @@ static int would_enemy_piece_attack_king(const int8_t *board, int sq, int pt, in
   return 0;
 }
 
+static inline float score_to_win_prob_c(int score) {
+  if (score >= MATE_THRESHOLD) return 1.0f;
+  if (score <= -MATE_THRESHOLD) return 0.0f;
+  float s = score > 4500 ? 4500.0f : (score < -4500 ? -4500.0f : (float)score);
+  return 1.0f / (1.0f + expf(-s / 420.0f));
+}
+
+static inline int win_prob_to_score_c(float prob) {
+  if (prob >= 0.99999f) return MATE_SCORE - 200;
+  if (prob <= 0.00001f) return -(MATE_SCORE - 200);
+  float raw = 420.0f * logf(prob / (1.0f - prob));
+  if (raw > 4500.0f) raw = 4500.0f;
+  if (raw < -4500.0f) raw = -4500.0f;
+  return (int)roundf(raw);
+}
+
 static inline int combine_risk(int cont_score, float p_win, float p_lose) {
   if (p_win >= 0.9999f) return MATE_SCORE - 50;
   if (p_lose >= 0.9999f) return -(MATE_SCORE - 50);
   if (p_win <= 0.0f && p_lose <= 0.0f) return cont_score;
+  if (p_win <= 0.0f && cont_score <= -MATE_THRESHOLD) return cont_score;
+  if (p_lose <= 0.0f && cont_score >= MATE_THRESHOLD) return cont_score;
   float stay = 1.0f - p_win - p_lose;
   if (stay < 0.0f) stay = 0.0f;
-  float w_cont = cont_score >= 4000 ? 0.99993f : (cont_score <= -4000 ? 0.00007f : 1.0f / (1.0f + expf(-(float)cont_score / 420.0f)));
+  float w_cont = score_to_win_prob_c(cont_score);
   float w_eff = p_win + stay * w_cont;
-  if (w_eff >= 0.99993f) return MATE_SCORE - 200;
-  if (w_eff <= 0.00007f) return -(MATE_SCORE - 200);
-  return (int)(420.0f * logf(w_eff / (1.0f - w_eff)));
+  return win_prob_to_score_c(w_eff);
 }
 
 static inline int invert_risk_bound(int target, float p_win, float p_lose) {
   if (p_win <= 0.0f && p_lose <= 0.0f) return target;
+  if (p_win <= 0.0f && target <= -MATE_THRESHOLD) return target;
+  if (p_lose <= 0.0f && target >= MATE_THRESHOLD) return target;
   float stay = 1.0f - p_win - p_lose;
   if (stay <= 1e-6f) return target > 0 ? INF : -INF;
-  float w_t = target >= 4000 ? 0.99993f : (target <= -4000 ? 0.00007f : 1.0f / (1.0f + expf(-(float)target / 420.0f)));
+  float w_t = score_to_win_prob_c(target);
   float w_need = (w_t - p_win) / stay;
-  if (w_need >= 0.99993f) return INF;
-  if (w_need <= 0.00007f) return -INF;
-  return (int)roundf(420.0f * logf(w_need / (1.0f - w_need)));
+  if (w_need >= 0.99999f) return INF;
+  if (w_need <= 0.00001f) return -INF;
+  return win_prob_to_score_c(w_need);
 }
 
 static inline int risk_child_alpha(int beta, int delta, float p_win, float p_lose) {
@@ -1559,7 +1589,7 @@ static void eval_dark_risk(
     if (nk_den < 1) nk_den = 1;
     int o_sum = (mover == SIDE_RED ? ps->red_pool_val : ps->black_pool_val) - (ps->pool_counts[own_off] > 0 ? hk_val : 0);
     int e_sum = (enemy == SIDE_RED ? ps->red_pool_val : ps->black_pool_val) - (ps->pool_counts[en_off] > 0 ? hk_val : 0);
-    delta += ((float)(e_sum - o_sum) / (float)nk_den) * 0.55f + (apparent_side(captured) == enemy ? 36.0f : -30.0f);
+    delta += ((float)(e_sum - o_sum) / (float)nk_den) * 0.55f + (apparent_side(captured) == enemy ? 8.0f : -8.0f);
   }
   if (is_dark(moved)) {
     int own_ksq = mover == SIDE_RED ? ps->red_king_sq : ps->black_king_sq;
@@ -1574,7 +1604,7 @@ static void eval_dark_risk(
       } else {
         int tr = to_sq / 9;
         int own_home_dist = mover == SIDE_RED ? (9 - tr) : tr;
-        delta += p_ok * (float)(40 - own_home_dist * 18);
+        delta += p_ok * (float)(46 - own_home_dist * 20 + (to_def ? 18 : 0));
       }
     }
     if (p_ek > 0.0f) {
@@ -1596,12 +1626,13 @@ static void eval_dark_risk(
     }
     float o_ev = (mover == SIDE_RED ? ps->red_pool_val : ps->black_pool_val) * scale;
     float e_ev = (enemy == SIDE_RED ? ps->red_pool_val : ps->black_pool_val) * scale;
-    float b_disc = (to_def && !to_atk) ? 0.55f : (to_atk ? 1.15f : 0.85f);
-    float a_disc = to_atk ? (to_def ? 0.72f : 0.45f) : 1.0f;
+    float b_disc = (to_def && !to_atk) ? 0.82f : (to_atk ? 1.18f : 1.0f);
+    float a_disc = to_atk ? (to_def ? 0.72f : 0.42f) : 1.0f;
     float o_rat = (mover == SIDE_RED ? ps->red_pool_cnt : ps->black_pool_cnt) * scale;
     float e_rat = (enemy == SIDE_RED ? ps->red_pool_cnt : ps->black_pool_cnt) * scale;
     float placeholder_val = (float)(ps->piece_val[PT_SOLDIER] + 10);
-    delta += (o_ev * a_disc - e_ev * b_disc - placeholder_val) * 0.72f + (o_rat - e_rat) * 55.0f + 18.0f;
+    float info_b = (o_rat - e_rat) * 55.0f + ((to_def && !to_atk) ? 16.0f : (!to_atk ? 6.0f : 0.0f));
+    delta += (o_ev * a_disc - e_ev * b_disc) * 0.85f + info_b - placeholder_val;
   }
   *out_pwin = fminf(1.0f, fmaxf(0.0f, pw));
   *out_plose = fminf(1.0f, fmaxf(0.0f, pl));
@@ -1689,7 +1720,11 @@ static int qsearch(PubSearch *ps, int alpha, int beta, int ply, int qd) {
       if (ps->is_faction) {
         int snipe_g = ek_hid ? (1200 / (ps->hidden_by_side[enemy] > 0 ? ps->hidden_by_side[enemy] : 1)) : 0;
         if (sp + ps->faction_dark_nk_val[enemy] + snipe_g + 220 < alpha) continue;
-      } else if (!(ek_hid && !ok_hid)) {
+      } else if (ek_hid && !ok_hid) {
+        if (qd <= 2 && ps->hidden_total > 6) continue;
+        int snipe_g = 1100 / (ps->hidden_total > 0 ? ps->hidden_total : 1);
+        if (sp + 140 + snipe_g + 220 < alpha) continue;
+      } else {
         continue;
       }
     }

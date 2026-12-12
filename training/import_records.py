@@ -234,22 +234,24 @@ def run_engine_processing(
         import torch
 
         ckpt = torch.load(model_path, map_location="cpu", weights_only=False)
-        model = train_nnue.NnueNet(
+        output_scale = float(ckpt.get("output_scale", train_nnue.DEFAULT_OUTPUT_SCALE))
+        is_faction_ckpt = bool(ckpt.get("is_faction", False))
+        model = train_nnue.JieqiNnueV2Net(
+            sparse_dim=ckpt.get("sparse_dim", train_nnue.NNUE_SPARSE_DIM),
             h1=ckpt.get("h1", train_nnue.DEFAULT_H1),
             h2=ckpt.get("h2", train_nnue.DEFAULT_H2),
-            sparse_dim=ckpt.get("sparse_dim", train_nnue.NNUE_SPARSE_DIM),
-            version=ckpt.get("version", train_nnue.NNUE_VERSION),
+            output_scale=output_scale,
+            is_faction=is_faction_ckpt,
         )
-        model.load_state_dict(ckpt["model_state_dict"])
+        state_dict = ckpt.get("state_dict") or ckpt.get("model_state_dict")
+        model.load_state_dict(state_dict)
         model.eval()
         piece_values = ckpt.get("piece_values")
         blend_weight = float(ckpt.get("blend_weight", 1.0))
-        output_scale = float(ckpt.get("output_scale", train_nnue.DEFAULT_OUTPUT_SCALE))
         train_nnue.load_model_into_c(
             lib,
             slot=0,
             model=model,
-            output_scale=output_scale,
             blend_weight=blend_weight,
             piece_values=piece_values,
         )

@@ -355,15 +355,17 @@ function isInTraditionalPalace(r: number, c: number, side: number): boolean {
 const WIN_PROB_SCALE = 420;
 
 function scoreToWinProb(score: number): number {
-  if (score >= 4000) return 0.99993;
-  if (score <= -4000) return 0.00007;
-  return 1 / (1 + Math.exp(-score / WIN_PROB_SCALE));
+  if (score >= MATE_THRESHOLD) return 1.0;
+  if (score <= -MATE_THRESHOLD) return 0.0;
+  const clamped = score > 4500 ? 4500 : score < -4500 ? -4500 : score;
+  return 1 / (1 + Math.exp(-clamped / WIN_PROB_SCALE));
 }
 
 function winProbToScore(prob: number): number {
-  if (prob >= 0.99993) return MATE_SCORE - 200;
-  if (prob <= 0.00007) return -(MATE_SCORE - 200);
-  return WIN_PROB_SCALE * Math.log(prob / (1 - prob));
+  if (prob >= 0.99999) return MATE_SCORE - 200;
+  if (prob <= 0.00001) return -(MATE_SCORE - 200);
+  const raw = WIN_PROB_SCALE * Math.log(prob / (1 - prob));
+  return raw > 4500 ? 4500 : raw < -4500 ? -4500 : raw;
 }
 
 /**
@@ -371,12 +373,19 @@ function winProbToScore(prob: number): number {
  * 触发直接判负的概率 pLose，计算精确的风险调整期望分数：
  * - 大优时赌 50/50 会被严厉扣分（稳健守胜）；
  * - 大劣时赌 50/50 会获得正向收益（劣势搏杀盲狙）；
- * - 单向风险（只可能赢或只可能输）自动给出极强奖惩。
+ * - 单向风险（只可能赢或只可能输）自动给出极强奖惩；
+ * - 严格保留必杀/被杀步数距离，避免“1步必死暗翻”反超“多步顽抗防守”。
  */
 function combineRiskAdjustedScore(contScore: number, pWin: number, pLose: number): number {
   if (pWin >= 0.99999) return MATE_SCORE - 50;
   if (pLose >= 0.99999) return -(MATE_SCORE - 50);
   if (pWin <= 0 && pLose <= 0) return contScore;
+  if (pWin <= 0 && contScore <= -MATE_THRESHOLD) {
+    return contScore;
+  }
+  if (pLose <= 0 && contScore >= MATE_THRESHOLD) {
+    return contScore;
+  }
 
   const stay = Math.max(0, 1 - pWin - pLose);
   const wCont = scoreToWinProb(contScore);
@@ -391,12 +400,14 @@ function combineRiskAdjustedScore(contScore: number, pWin: number, pLose: number
  */
 function invertRiskBound(target: number, pWin: number, pLose: number): number {
   if (pWin <= 0 && pLose <= 0) return target;
+  if (pWin <= 0 && target <= -MATE_THRESHOLD) return target;
+  if (pLose <= 0 && target >= MATE_THRESHOLD) return target;
   const stay = 1 - pWin - pLose;
   if (stay <= 1e-6) return target > 0 ? INF : -INF;
   const wTarget = scoreToWinProb(target);
   const wNeed = (wTarget - pWin) / stay;
-  if (wNeed >= 0.99993) return INF;
-  if (wNeed <= 0.00007) return -INF;
+  if (wNeed >= 0.99999) return INF;
+  if (wNeed <= 0.00001) return -INF;
   return Math.round(winProbToScore(wNeed));
 }
 
@@ -540,6 +551,7 @@ interface SearchContext {
   // 搜索控制
   nodes: number;
   maxNodes: number;
+  extLimit: number;
   aborted: boolean;
   contempt: number;
 }
@@ -806,6 +818,7 @@ function buildSearchContext(state: GameState): SearchContext {
     nnueAccPly: 0,
     nodes: 0,
     maxNodes: 200000,
+    extLimit: 10,
     aborted: false,
     contempt: 0,
   };
@@ -1692,6 +1705,7 @@ function evaluateDarkMoveRisk(
   let pWin = 0;
   let pLose = 0;
   let expectedDelta = 0;
+  let accountingDelta = 0;
 
   // 1) 盲吃暗子：决定是否盲狙敌将 / 误杀己将，以及暗子池预期损益
   if (isDark(capturedCode)) {
@@ -1705,8 +1719,8 @@ function evaluateDarkMoveRisk(
     const enemyNonKingSum = pool.counts[enemyOffset] > 0 ? (enemy === SIDE_RED ? pool.redValueSum - hkVal : pool.blackValueSum - hkVal) : (enemy === SIDE_RED ? pool.redValueSum : pool.blackValueSum);
     const evCaptureMaterial = (enemyNonKingSum - ownNonKingSum) / nonKingDenom;
 
-    // 吃掉敌方半场暗子额外夺取对方机动槽位；自吃己方半场暗子损失己方槽位
-    const slotSwing = apparentSideOf(capturedCode) === enemy ? 36 : -30;
+    // 静态评估已移除了被吃暗子的 DARK_SLOT_VAL，此处仅保留微幅先手偏好，避免重复计分导致无脑盲吃
+    const slotSwing = apparentSideOf(capturedCode) === enemy ? 8 : -8;
     expectedDelta += evCaptureMaterial * 0.55 + slotSwing;
   }
 
@@ -1727,10 +1741,10 @@ function evaluateDarkMoveRisk(
       if (ownKingInstantLose) {
         pLose += pOwnKing * (1 - pWin - pLose);
       } else {
-        // 安全翻出己将：落点在己方底线/边角更安全，暴露在中腹危险
+        // 安全翻出己将：落点在己方底线/受护处更安全，暴露在中腹/敌阵极易被围杀
         const tr = (toSq / 9) | 0;
         const ownHomeDist = mover === SIDE_RED ? 9 - tr : tr;
-        expectedDelta += pOwnKing * (40 - ownHomeDist * 18);
+        expectedDelta += pOwnKing * (46 - ownHomeDist * 20 + (toDefendedByOwn ? 18 : 0));
       }
     }
 
@@ -1760,32 +1774,34 @@ function evaluateDarkMoveRisk(
       }
     }
 
-    // 2d) 常规翻子期望子力修正：
-    // 在搜索盘面中我们用“己方明兵”作为占位符（约 145 + pst 分），
-    // 这里把“实际翻出的期望子力”减去占位兵分，使估算无偏。
+    // 2d) 常规翻子期望子力修正（严格会计守恒）：
+    // 在搜索盘面中我们用“己方明兵”作为占位符，必须刚性全额扣除 placeholderValue（不乘 0.72、不随 ply 折现），
+    // 彻底消除每次翻子凭空多出 +40~+100cp 虚假子力导致 AI 盲目乱翻边兵的偏差。
     const ownRatio = (mover === SIDE_RED ? pool.redCount : pool.blackCount) * scale;
     const enemyRatio = (enemy === SIDE_RED ? pool.redCount : pool.blackCount) * scale;
     const ownExpVal = (mover === SIDE_RED ? pool.redValueSum : pool.blackValueSum) * scale;
     const enemyExpVal = (enemy === SIDE_RED ? pool.redValueSum : pool.blackValueSum) * scale;
 
-    // 落点防守保护折减：如果 toSq 处于我方保护下，即便翻出敌子下回合也常能反吃，叛变损失减轻
-    const betrayalDiscount = toDefendedByOwn && !toAttackedByEnemy ? 0.55 : toAttackedByEnemy ? 1.15 : 0.85;
-    // 如果落点正在敌方火力下，翻出己方大子也会白送
-    const allyRiskDiscount = toAttackedByEnemy ? (toDefendedByOwn ? 0.72 : 0.45) : 1.0;
+    // 翻出敌方卧底后轮到对手先动，即便落点有己方保护对手也能先逃或反击，折扣不可过度乐观
+    const betrayalDiscount =
+      toDefendedByOwn && !toAttackedByEnemy ? 0.82 : toAttackedByEnemy ? 1.18 : 1.0;
+    // 如果落点正在敌方火力下，翻出己方大子会被白吃或被迫亏兑
+    const allyRiskDiscount = toAttackedByEnemy ? (toDefendedByOwn ? 0.72 : 0.42) : 1.0;
 
     const netFlipMaterial = ownExpVal * allyRiskDiscount - enemyExpVal * betrayalDiscount;
-    // 减去占位己方明兵的估算值（由模型学习到的兵种价值自适应推导）
     const placeholderValue = ctx.pieceVal[PT_SOLDIER] + 10;
-    // 轻微鼓励主动翻开信息优势（尤其是我方池占比高时）
-    const infoBonus = (ownRatio - enemyRatio) * 55 + 18;
-    expectedDelta += (netFlipMaterial - placeholderValue) * 0.72 + infoBonus;
+    accountingDelta = -placeholderValue;
+    const infoBonus =
+      (ownRatio - enemyRatio) * 55 +
+      (toDefendedByOwn && !toAttackedByEnemy ? 16 : !toAttackedByEnemy ? 6 : 0);
+    expectedDelta += netFlipMaterial * 0.85 + infoBonus;
   }
 
   return {
     pWin: Math.min(1, Math.max(0, pWin)),
     pLose: Math.min(1, Math.max(0, pLose)),
     expectedDelta: Math.round(expectedDelta),
-    accountingDelta: 0,
+    accountingDelta,
   };
 }
 
@@ -2188,11 +2204,11 @@ function evalDynamicKingSafety(
     score -= 36;
   }
 
-  // 2. 九宫内老将可逃生格数量
+  // 2. 九宫内老将可逃生格数量（混洗与阵营分洗均检测受攻逃生格，精准识别绝杀网）
   if (palace.present) {
     let safeSteps = 0;
     let unattackedSteps = 0;
-    const checkAttackedEscape = ctx.isFaction && attackers >= 1;
+    const checkAttackedEscape = attackers >= 1;
     for (let d = 0; d < 4; d++) {
       const nr = kr + ORTHO_DR[d];
       const nc = kc + ORTHO_DC[d];
@@ -2239,15 +2255,15 @@ function evalDynamicKingSafety(
             if (blockers === 0 && pt === PT_CHARIOT) score -= 65;
             else if (blockers === 1 && pt === PT_CANNON) {
               score -= 55;
-              if (ctx.isFaction && firstOwnRevealedPt > 0) score -= 22; // 炮架牵制
+              if (firstOwnRevealedPt > 0) score -= 22; // 炮架牵制
             } else if (blockers === 1 && pt === PT_CHARIOT) {
               score -= 22;
-              if (ctx.isFaction && firstOwnRevealedPt > 0) {
+              if (firstOwnRevealedPt > 0) {
                 score -= firstOwnRevealedPt === PT_CHARIOT ? 20 : 32; // 车钉死己子
               }
             } else if (blockers === 2 && pt === PT_CANNON) {
               score -= 18;
-              if (ctx.isFaction && firstOwnRevealedPt > 0) score -= 16;
+              if (firstOwnRevealedPt > 0) score -= 16;
             }
           } else if (blockers === 0) {
             firstOwnRevealedPt = pt;
@@ -2299,6 +2315,9 @@ function evaluateHandcrafted(ctx: SearchContext): number {
   const blackKingHidden = ctx.rootPool.counts[7] > 0;
   const checkRedDarkExposed = isFaction && redKingHidden && ctx.hiddenBySide[SIDE_RED] > 0 && ctx.hiddenBySide[SIDE_RED] <= 6;
   const checkBlackDarkExposed = isFaction && blackKingHidden && ctx.hiddenBySide[SIDE_BLACK] > 0 && ctx.hiddenBySide[SIDE_BLACK] <= 6;
+  // 全盘混洗非对称盲狙预警：一方明将已出而另一方暗将未现身时，受明将方攻击的暗子面临 1/N 免费盲狙威胁
+  const checkMixedRedSniped = !isFaction && redKingHidden && !blackKingHidden && ctx.hiddenTotal > 0 && ctx.hiddenTotal <= 16;
+  const checkMixedBlackSniped = !isFaction && blackKingHidden && !redKingHidden && ctx.hiddenTotal > 0 && ctx.hiddenTotal <= 16;
 
   for (let sq = 0; sq < BOARD_SIZE; sq++) {
     const p = board[sq];
@@ -2353,7 +2372,7 @@ function evaluateHandcrafted(ctx: SearchContext): number {
         for (let cc = c - 1; cc >= 0 && board[r * 9 + cc] === EMPTY; cc--) openSteps++;
         for (let cc = c + 1; cc < 9 && board[r * 9 + cc] === EMPTY; cc++) openSteps++;
         val += Math.min(openSteps, 10) * 4;
-        if (isFaction && openSteps <= 1) val -= 24; // 被严重封锁的暗角车
+        if (openSteps <= 1) val -= 24; // 被严重封锁的暗角车
       } else if (pt === PT_HORSE) {
         if (side === SIDE_RED) redHorses++;
         else blackHorses++;
@@ -2365,25 +2384,23 @@ function evaluateHandcrafted(ctx: SearchContext): number {
         if (c < 8 && board[r * 9 + (c + 1)] === EMPTY) freeLegs++;
         val += (freeLegs - 2) * 10;
       } else if (pt === PT_SOLDIER) {
-        if (isFaction) {
-          const isBottomRank = side === SIDE_RED ? r === 0 : r === 9;
-          if (isBottomRank) {
-            const enemyPal = side === SIDE_RED ? blackPalace : redPalace;
-            if (
-              enemyPal.present &&
-              (side === SIDE_RED ? enemyPal.minRow > 0 : enemyPal.maxRow < 9)
-            ) {
-              // 敌将九宫不在底线时的底兵（老兵）无法后退，实战威力大幅下降
-              val -= 48;
-            }
-          } else if (isEndgame && (side === SIDE_RED ? r <= 4 : r >= 5)) {
-            val += 18;
+        const isBottomRank = side === SIDE_RED ? r === 0 : r === 9;
+        if (isBottomRank) {
+          const enemyPal = side === SIDE_RED ? blackPalace : redPalace;
+          if (
+            enemyPal.present &&
+            (side === SIDE_RED ? enemyPal.minRow > 0 : enemyPal.maxRow < 9)
+          ) {
+            // 敌将九宫不在底线时的底兵（老兵）无法后退，实战威力大幅下降
+            val -= 48;
           }
+        } else if (isEndgame && (side === SIDE_RED ? r <= 4 : r >= 5)) {
+          val += 18;
         }
       } else if (pt === PT_ADVISOR || pt === PT_ELEPHANT) {
         if (side === SIDE_RED) redAdvEle++;
         else blackAdvEle++;
-        if (isFaction && isEndgame) {
+        if (isEndgame) {
           val += 14; // 揭棋自由仕/过河象在残局全盘游走极强
         }
       }
@@ -2407,6 +2424,16 @@ function evaluateHandcrafted(ctx: SearchContext): number {
           const def = isSquareAttacked(ctx, sq, SIDE_BLACK);
           slotVal -= Math.round((def ? 95 : 185) / ctx.hiddenBySide[SIDE_BLACK]);
         }
+      } else if (checkMixedRedSniped) {
+        if (isSquareAttacked(ctx, sq, SIDE_BLACK)) {
+          const def = isSquareAttacked(ctx, sq, SIDE_RED);
+          redScore -= Math.round((def ? 65 : 145) / Math.max(2, ctx.hiddenTotal));
+        }
+      } else if (checkMixedBlackSniped) {
+        if (isSquareAttacked(ctx, sq, SIDE_RED)) {
+          const def = isSquareAttacked(ctx, sq, SIDE_BLACK);
+          blackScore -= Math.round((def ? 65 : 145) / Math.max(2, ctx.hiddenTotal));
+        }
       }
 
       if (slotSide === SIDE_RED) {
@@ -2419,17 +2446,15 @@ function evaluateHandcrafted(ctx: SearchContext): number {
     }
   }
 
-  // 阵营分洗协同子力加分（双车、车马炮联攻、双仕双相）
-  if (isFaction) {
-    if (redChariots >= 2) redScore += 42;
-    if (blackChariots >= 2) blackScore += 42;
-    if (redChariots >= 1 && (redHorses >= 1 || redCannons >= 1)) redScore += 16;
-    if (blackChariots >= 1 && (blackHorses >= 1 || blackCannons >= 1)) blackScore += 16;
-    if (redHorses >= 1 && redCannons >= 1) redScore += 12;
-    if (blackHorses >= 1 && blackCannons >= 1) blackScore += 12;
-    if (redAdvEle >= 2 && ctx.redKingSq >= 0) redScore += 14;
-    if (blackAdvEle >= 2 && ctx.blackKingSq >= 0) blackScore += 14;
-  }
+  // 协同子力加分（双车、车马炮联攻、双仕双相）
+  if (redChariots >= 2) redScore += 42;
+  if (blackChariots >= 2) blackScore += 42;
+  if (redChariots >= 1 && (redHorses >= 1 || redCannons >= 1)) redScore += 16;
+  if (blackChariots >= 1 && (blackHorses >= 1 || blackCannons >= 1)) blackScore += 16;
+  if (redHorses >= 1 && redCannons >= 1) redScore += 12;
+  if (blackHorses >= 1 && blackCannons >= 1) blackScore += 12;
+  if (redAdvEle >= 2 && ctx.redKingSq >= 0) redScore += 14;
+  if (blackAdvEle >= 2 && ctx.blackKingSq >= 0) blackScore += 14;
 
   // 动态九宫王安全评估
   if (ctx.redKingSq >= 0) {
@@ -2695,7 +2720,7 @@ function evaluatePosition(ctx: SearchContext): number {
 
 function swapPieceValue(ctx: SearchContext, code: number): number {
   if (!isRevealed(code)) {
-    return ctx.isFaction ? ctx.factionDarkNonKingVal[apparentSideOf(code)] : 280;
+    return ctx.isFaction ? ctx.factionDarkNonKingVal[apparentSideOf(code)] : 140;
   }
   const pt = moveTypeOf(code);
   return pt === PT_KING ? 12000 : ctx.pieceVal[pt];
@@ -2839,7 +2864,6 @@ function seeCapture(ctx: SearchContext, fromSq: number, toSq: number): number {
   const board = ctx.board;
   const target = board[toSq];
   if (target === EMPTY) return 0;
-  if (!isRevealed(target) && !ctx.isFaction) return 0;
 
   const gain = ctx.seeGain;
   const remSq = ctx.seeRemSq;
@@ -2963,14 +2987,21 @@ function scoreMoves(
           s = -100000 + see + snipeBonus;
         }
       } else {
-        // 盲吃暗子排序：仅敌将未现身时最高优；仅己将未现身时排后面避免盲目送命
+        // 盲吃暗子排序：仅敌将未现身时结合 SEE 与盲狙收益分层排序；仅己将未现身时排后面避免盲目送命
         const enemySlot = apparentSideOf(target) !== side;
         if (enemyKingHidden && !ownKingHidden) {
-          s = 1200000 + (enemySlot ? 5000 : 0);
+          const atkType = moveTypeOf(attacker);
+          const snipeBonus = Math.round(1100 / Math.max(1, ctx.hiddenTotal));
+          const see = seeCapture(ctx, fromSq, toSq);
+          if (see + snipeBonus >= 0) {
+            s = 1200000 + (enemySlot ? 5000 : 0) + see - MVV_VAL[atkType];
+          } else {
+            s = -80000 + see + snipeBonus + (enemySlot ? 2000 : 0);
+          }
         } else if (!enemyKingHidden && ownKingHidden) {
           s = -200000 + (enemySlot ? 2000 : -5000);
         } else {
-          s = enemySlot ? 550000 : 120000;
+          s = enemySlot ? 420000 : 80000;
         }
       }
     } else if (mv === killer1) {
@@ -3074,7 +3105,15 @@ function quiescence(
         if (standPat + gain + 220 < alpha) continue;
         const see = seeCapture(ctx, moveFrom(mv), toSq);
         if (see + snipeGain < -30) continue;
-      } else if (!(enemyKingHidden && !ownKingHidden)) {
+      } else if (enemyKingHidden && !ownKingHidden) {
+        // 全盘混洗免费盲狙：限制静态层数并用 Delta + SEE 过滤白送大子的盲吃，彻底杜绝深层静态搜索节点爆炸
+        if (qDepth <= 4 && ctx.hiddenTotal > 6) continue;
+        const snipeGain = Math.round(1100 / Math.max(1, ctx.hiddenTotal));
+        const gain = 140 + snipeGain;
+        if (standPat + gain + 220 < alpha) continue;
+        const see = seeCapture(ctx, moveFrom(mv), toSq);
+        if (see + snipeGain < -40) continue;
+      } else {
         continue;
       }
     }
@@ -3150,8 +3189,8 @@ function search(
   const side = ctx.turn;
   const inCheckNow = isInCheck(ctx, side);
 
-  // 将军延伸（防止错过杀棋组合）
-  if (inCheckNow && depth < 1 && ply < MAX_PLY - 4) {
+  // 将军延伸（受限于当前迭代层级的 extLimit，彻底杜绝浅层无限连续将军导致的节点爆炸）
+  if (inCheckNow && depth < 1 && ply < ctx.extLimit) {
     depth = 1;
   }
 
@@ -3246,7 +3285,7 @@ function search(
 
   let bestScore = -INF;
   let bestMove = 0;
-  const oneReplyExt = inCheckNow && count === 1 && ply < MAX_PLY - 6 ? 1 : 0;
+  const oneReplyExt = inCheckNow && count === 1 && ply < ctx.extLimit ? 1 : 0;
   const quietBase = ply * MAX_MOVES;
   let quietTriedCount = 0;
   const enemy = 1 - side;
@@ -3304,7 +3343,7 @@ function search(
         continue;
       }
 
-      const ext = Math.min(1, (givesCheck && ply < MAX_PLY - 6 ? 1 : 0) + oneReplyExt);
+      const ext = Math.min(1, (givesCheck && ply < ctx.extLimit ? 1 : 0) + oneReplyExt);
       const nextDepth = depth - 1 + ext;
 
       // 精确单调逆映射子节点窗口，彻底消除高概率盲狙/自曝下的虚假 fail-high 误截断
@@ -3449,8 +3488,8 @@ const DIFFICULTY_CONFIG: Record<AiDifficulty, DifficultyConfig> = {
     blunderRate: 0,
   },
   master: {
-    maxDepth: 7,
-    maxNodes: 180000,
+    maxDepth: 8,
+    maxNodes: 240000,
     qMaxDepth: 8,
     noiseRange: 0,
     blunderMargin: 0,
@@ -3551,6 +3590,8 @@ function evaluateRootDarkFlipExpectimax(
   const savedAccPly = ctx.nnueAccPly;
   const branchDepth = Math.max(1, depth - 2);
   const branchQDepth = Math.min(qMaxDepth, depth <= 2 ? 2 : 3);
+  const savedExtLimit = ctx.extLimit;
+  ctx.extLimit = Math.min(MAX_PLY - 6, branchDepth + (depth <= 2 ? 2 : 4));
 
   // ============================================================================
   // 阵营分洗专属多分支 Expectimax：
@@ -3588,26 +3629,37 @@ function evaluateRootDarkFlipExpectimax(
       ctx.hashHi = (savedHashHi ^ ZOBRIST_PIECE_HI[oldZ] ^ ZOBRIST_PIECE_HI[newZ]) >>> 0;
       pushNnueAccReplaceSquare(ctx, toSq, placeholderCode, repCode);
 
-      const sc =
-        -search(ctx, bDepth, -INF, INF, 1, true, branchQDepth, mv) +
-        poolCorrection +
-        repCheckWarnPenalty;
+      const rawSc = -search(ctx, bDepth, -INF, INF, 1, true, branchQDepth, mv);
 
       board[toSq] = placeholderCode;
       ctx.hashLo = savedHashLo;
       ctx.hashHi = savedHashHi;
       ctx.nnueAccPly = savedAccPly;
-      return sc;
+      if (Math.abs(rawSc) >= MATE_THRESHOLD) {
+        return rawSc;
+      }
+      return rawSc + poolCorrection + repCheckWarnPenalty;
     };
 
     let wTotal = pCapWin;
+    let hasNonMateBranch = pCapWin > 0;
+    let bestMateBranch = -MATE_SCORE;
+
+    const accumFactionBranch = (weight: number, sc: number): void => {
+      if (sc > -MATE_THRESHOLD) {
+        hasNonMateBranch = true;
+      } else if (sc > bestMateBranch) {
+        bestMateBranch = sc;
+      }
+      wTotal += weight * scoreToWinProb(sc);
+    };
 
     // 分支 1：己方车（高价值核心主力，单独展开捕捉将杀/捉子战术）
     const cChariot = pool.counts[ownOff + PT_CHARIOT - 1];
     if (cChariot > 0 && survCap > 0) {
       const sc = runNonKingBranch(PT_CHARIOT);
       if (ctx.aborted) return 0;
-      wTotal += survCap * (cChariot * scale) * scoreToWinProb(sc);
+      accumFactionBranch(survCap * (cChariot * scale), sc);
     }
 
     // 分支 2：己方炮 / 马（仅对前 4 强候选在深层分拆，兼顾战术精度与深层节点预算）
@@ -3618,15 +3670,15 @@ function evaluateRootDarkFlipExpectimax(
       if (splitMid) {
         const scCan = runNonKingBranch(PT_CANNON);
         if (ctx.aborted) return 0;
-        wTotal += survCap * (cCannon * scale) * scoreToWinProb(scCan);
+        accumFactionBranch(survCap * (cCannon * scale), scCan);
         const scHor = runNonKingBranch(PT_HORSE);
         if (ctx.aborted) return 0;
-        wTotal += survCap * (cHorse * scale) * scoreToWinProb(scHor);
+        accumFactionBranch(survCap * (cHorse * scale), scHor);
       } else {
         const repPt = cCannon >= cHorse ? PT_CANNON : PT_HORSE;
         const sc = runNonKingBranch(repPt);
         if (ctx.aborted) return 0;
-        wTotal += survCap * ((cCannon + cHorse) * scale) * scoreToWinProb(sc);
+        accumFactionBranch(survCap * ((cCannon + cHorse) * scale), sc);
       }
     }
 
@@ -3638,7 +3690,7 @@ function evaluateRootDarkFlipExpectimax(
       const repPt = cAdvEle >= cSol ? PT_ADVISOR : PT_SOLDIER;
       const sc = runNonKingBranch(repPt);
       if (ctx.aborted) return 0;
-      wTotal += survCap * ((cAdvEle + cSol) * scale) * scoreToWinProb(sc);
+      accumFactionBranch(survCap * ((cAdvEle + cSol) * scale), sc);
     }
 
     // 分支 4：己方暗将（真实落地生成 3×3 动态九宫，精准检测落宫即杀与盲狙风险清零收益！）
@@ -3672,8 +3724,8 @@ function evaluateRootDarkFlipExpectimax(
         }
 
         const kingDepth = ownTotal >= 10 ? 1 : branchDepth;
-        const kingSc =
-          -search(ctx, kingDepth, -INF, INF, 1, true, branchQDepth, mv) + repCheckWarnPenalty;
+        const rawKingSc = -search(ctx, kingDepth, -INF, INF, 1, true, branchQDepth, mv);
+        const kingSc = Math.abs(rawKingSc) >= MATE_THRESHOLD ? rawKingSc : rawKingSc + repCheckWarnPenalty;
 
         board[toSq] = placeholderCode;
         if (mover === SIDE_RED) ctx.redKingSq = savedOwnKingSq;
@@ -3685,16 +3737,28 @@ function evaluateRootDarkFlipExpectimax(
         ctx.nnueAccPly = savedAccPly;
 
         if (ctx.aborted) return 0;
-        wTotal += survCap * (cOwnK * scale) * scoreToWinProb(kingSc);
+        accumFactionBranch(survCap * (cOwnK * scale), kingSc);
       }
       // 若 ownKInstantLose === true，则该分支胜率为 0（即死）
     }
 
     void movedCode;
+    ctx.extLimit = savedExtLimit;
+    if (!hasNonMateBranch) {
+      return bestMateBranch > -MATE_SCORE ? bestMateBranch : -(MATE_SCORE - 1);
+    }
     return Math.round(winProbToScore(wTotal));
   }
 
-  // 全盘混洗模式原三分支 Expectimax
+  // ============================================================================
+  // 全盘混洗高精度多分支 Expectimax（6 细分支）：
+  // 1) 己方车（独立展开，避免马/炮假冒车挡杀！）
+  // 2) 己方炮 / 马（深层前列分拆，精准区分炮架与马腿战术）
+  // 3) 己方仕相兵
+  // 4) 己方暗将（真实生成 3×3 动态九宫并检查落宫安全！）
+  // 5) 敌方卧底大子（车/炮/马，真实暴露翻出敌车/敌炮反手捉双或将杀的毁灭风险！）
+  // 6) 敌方卧底小兵仕相（含未直接照面的敌将）
+  // ============================================================================
   const scale = total > 0 ? 1 / total : 0;
 
   let pCapWin = 0;
@@ -3720,7 +3784,7 @@ function evaluateRootDarkFlipExpectimax(
         : enemy === SIDE_RED
           ? pool.redValueSum
           : pool.blackValueSum;
-    const slotSwing = apparentSideOf(capturedCode) === enemy ? 36 : -30;
+    const slotSwing = apparentSideOf(capturedCode) === enemy ? 8 : -8;
     capMatDelta = Math.round(((enemyNonKingSum - ownNonKingSum) / nonKingDenom) * 0.55 + slotSwing);
   }
 
@@ -3730,68 +3794,7 @@ function evaluateRootDarkFlipExpectimax(
   const toAttackedByEnemy = isSquareAttacked(ctx, toSq, enemy);
   const toDefendedByOwn = isSquareAttacked(ctx, toSq, mover);
 
-  let majCnt = 0;
-  let majVal = 0;
-  let minCnt = 0;
-  let minVal = 0;
-  let enCnt = 0;
-  let enVal = 0;
-
-  // 1. 己方暗将
-  const cOwnK = pool.counts[ownOff];
-  if (cOwnK > 0) {
-    let ownKInstantLose = toAttackedByEnemy;
-    if (!ownKInstantLose && enemyKingSq >= 0) {
-      ownKInstantLose = wouldFlippedEnemyPieceAttackKing(board, toSq, PT_KING, enemy, enemyKingSq);
-    }
-    if (!ownKInstantLose) {
-      const tr = (toSq / 9) | 0;
-      const ownHomeDist = mover === SIDE_RED ? 9 - tr : tr;
-      minCnt += cOwnK;
-      minVal += cOwnK * (hkVal + 40 - ownHomeDist * 18);
-    }
-  }
-
-  // 2. 己方大子（车/炮/马）
-  for (const pt of [PT_HORSE, PT_CHARIOT, PT_CANNON]) {
-    const c = pool.counts[ownOff + pt - 1];
-    if (c > 0) {
-      majCnt += c;
-      majVal += c * pval[pt];
-    }
-  }
-
-  // 3. 己方小兵仕相
-  for (const pt of [PT_ADVISOR, PT_ELEPHANT, PT_SOLDIER]) {
-    const c = pool.counts[ownOff + pt - 1];
-    if (c > 0) {
-      minCnt += c;
-      minVal += c * pval[pt];
-    }
-  }
-
-  // 4 & 5. 敌方暗子（全盘混洗模式下可能翻出敌方卧底）
-  const cEnK = pool.counts[enemyOff];
-  if (cEnK > 0) {
-    const enKInstantLose =
-      ownKingSq >= 0 && wouldFlippedEnemyPieceAttackKing(board, toSq, PT_KING, enemy, ownKingSq);
-    if (!enKInstantLose) {
-      enCnt += cEnK;
-      enVal += cEnK * (hkVal + (toDefendedByOwn && !toAttackedByEnemy ? 95 : 0));
-    }
-  }
-
-  for (let pt = PT_ADVISOR; pt <= PT_SOLDIER; pt++) {
-    const c = pool.counts[enemyOff + pt - 1];
-    if (c <= 0) continue;
-    if (ownKingSq >= 0 && wouldFlippedEnemyPieceAttackKing(board, toSq, pt, enemy, ownKingSq)) {
-      continue;
-    }
-    enCnt += c;
-    enVal += c * pval[pt];
-  }
-
-  const runBranch = (repCode: number, matAdj: number): number => {
+  const runBranch = (repCode: number, matAdj: number, bDepth = branchDepth): number => {
     board[toSq] = repCode;
     const oldZ = placeholderCode * BOARD_SIZE + toSq;
     const newZ = repCode * BOARD_SIZE + toSq;
@@ -3799,72 +3802,383 @@ function evaluateRootDarkFlipExpectimax(
     ctx.hashHi = (savedHashHi ^ ZOBRIST_PIECE_HI[oldZ] ^ ZOBRIST_PIECE_HI[newZ]) >>> 0;
     pushNnueAccReplaceSquare(ctx, toSq, placeholderCode, repCode);
 
-    const sc =
-      -search(ctx, branchDepth, -INF, INF, 1, true, branchQDepth, mv) +
-      matAdj +
-      capMatDelta +
-      repCheckWarnPenalty;
+    const rawSc = -search(ctx, bDepth, -INF, INF, 1, true, branchQDepth, mv);
 
     board[toSq] = placeholderCode;
     ctx.hashLo = savedHashLo;
     ctx.hashHi = savedHashHi;
     ctx.nnueAccPly = savedAccPly;
-    return sc;
+    if (Math.abs(rawSc) >= MATE_THRESHOLD) {
+      return rawSc;
+    }
+    return rawSc + matAdj + capMatDelta + repCheckWarnPenalty;
   };
 
   let wTotal = pCapWin;
+  let hasNonMateBranch = pCapWin > 0;
+  let bestMateBranch = -MATE_SCORE;
 
-  // 分支 A：己方大子
-  if (majCnt > 0 && survCap > 0) {
-    const avgVal = majVal / majCnt;
-    const cChariot = pool.counts[ownOff + PT_CHARIOT - 1];
-    const cCannon = pool.counts[ownOff + PT_CANNON - 1];
-    const cHorse = pool.counts[ownOff + PT_HORSE - 1];
-    const repPt =
-      cChariot > 0 && avgVal >= 700 ? PT_CHARIOT : cCannon >= cHorse ? PT_CANNON : PT_HORSE;
-    const branchScore = runBranch(revealedCode(mover, repPt), Math.round(avgVal - pval[repPt]));
-    if (ctx.aborted) return 0;
-    wTotal += survCap * (majCnt * scale) * scoreToWinProb(branchScore);
-  }
+  const accumMixedBranch = (weight: number, sc: number): void => {
+    if (sc > -MATE_THRESHOLD) {
+      hasNonMateBranch = true;
+    } else if (sc > bestMateBranch) {
+      bestMateBranch = sc;
+    }
+    wTotal += weight * scoreToWinProb(sc);
+  };
 
-  // 分支 B：己方小兵仕相（含安全己将）
-  if (minCnt > 0 && survCap > 0) {
-    const avgVal = minVal / minCnt;
-    const cAdvEle =
-      pool.counts[ownOff + PT_ADVISOR - 1] + pool.counts[ownOff + PT_ELEPHANT - 1];
-    const repPt = cAdvEle > 0 ? PT_ADVISOR : PT_SOLDIER;
-    const branchScore = runBranch(revealedCode(mover, repPt), Math.round(avgVal - pval[repPt]));
-    if (ctx.aborted) return 0;
-    wTotal += survCap * (minCnt * scale) * scoreToWinProb(branchScore);
-  }
+  // 浅层 depth<=2 使用精简 4 分支（己大子/己小子/敌大子/敌小子）保证中低算力预算极速完成；
+  // 深层 depth>=3 展开全 6 细分支（独立己车、炮/马、己将动态建宫、敌车/炮/马、敌小子）。
+  const shallowMixed = depth <= 2;
 
-  // 分支 C：未直接照将的敌方卧底
-  if (enCnt > 0 && survCap > 0) {
-    const avgVal = enVal / enCnt;
-    const candidates =
-      avgVal >= 380
-        ? [PT_HORSE, PT_ADVISOR, PT_SOLDIER, PT_ELEPHANT]
-        : avgVal >= 220
-          ? [PT_ADVISOR, PT_SOLDIER, PT_ELEPHANT]
-          : [PT_SOLDIER, PT_ADVISOR, PT_ELEPHANT];
-    let repPt = 0;
-    for (const pt of candidates) {
-      if (ownKingSq < 0 || !wouldFlippedEnemyPieceAttackKing(board, toSq, pt, enemy, ownKingSq)) {
-        repPt = pt;
-        break;
+  if (shallowMixed) {
+    let ownMajCnt = 0;
+    let ownMajVal = 0;
+    for (const pt of [PT_CHARIOT, PT_CANNON, PT_HORSE]) {
+      const c = pool.counts[ownOff + pt - 1];
+      if (c > 0) {
+        ownMajCnt += c;
+        ownMajVal += c * pval[pt];
       }
     }
-    if (repPt > 0) {
-      const branchScore = runBranch(
-        revealedCode(enemy, repPt),
-        -Math.round(avgVal - pval[repPt])
-      );
-      if (ctx.aborted) return 0;
-      wTotal += survCap * (enCnt * scale) * scoreToWinProb(branchScore);
+    if (ownMajCnt > 0 && survCap > 0) {
+      const avgVal = ownMajVal / ownMajCnt;
+      const cCh = pool.counts[ownOff + PT_CHARIOT - 1];
+      const cCa = pool.counts[ownOff + PT_CANNON - 1];
+      const cHo = pool.counts[ownOff + PT_HORSE - 1];
+      const repPt = cCh > 0 && avgVal >= 700 ? PT_CHARIOT : cCa >= cHo ? PT_CANNON : PT_HORSE;
+      const sc = runBranch(revealedCode(mover, repPt), Math.round(avgVal - pval[repPt]));
+      if (ctx.aborted) {
+        ctx.extLimit = savedExtLimit;
+        return 0;
+      }
+      accumMixedBranch(survCap * (ownMajCnt * scale), sc);
+    }
+
+    let ownMinCnt = 0;
+    let ownMinVal = 0;
+    const cOwnK = pool.counts[ownOff];
+    if (cOwnK > 0) {
+      let ownKInstantLose = toAttackedByEnemy;
+      if (!ownKInstantLose && enemyKingSq >= 0) {
+        ownKInstantLose = wouldFlippedEnemyPieceAttackKing(board, toSq, PT_KING, enemy, enemyKingSq);
+      }
+      if (!ownKInstantLose) {
+        const tr = (toSq / 9) | 0;
+        const ownHomeDist = mover === SIDE_RED ? 9 - tr : tr;
+        ownMinCnt += cOwnK;
+        ownMinVal += cOwnK * (hkVal + 46 - ownHomeDist * 20);
+      }
+    }
+    for (const pt of [PT_ADVISOR, PT_ELEPHANT, PT_SOLDIER]) {
+      const c = pool.counts[ownOff + pt - 1];
+      if (c > 0) {
+        ownMinCnt += c;
+        ownMinVal += c * pval[pt];
+      }
+    }
+    if (ownMinCnt > 0 && survCap > 0) {
+      const avgVal = ownMinVal / ownMinCnt;
+      const cAdvEle =
+        pool.counts[ownOff + PT_ADVISOR - 1] + pool.counts[ownOff + PT_ELEPHANT - 1];
+      const repPt = cAdvEle >= pool.counts[ownOff + PT_SOLDIER - 1] ? PT_ADVISOR : PT_SOLDIER;
+      const sc = runBranch(revealedCode(mover, repPt), Math.round(avgVal - pval[repPt]));
+      if (ctx.aborted) {
+        ctx.extLimit = savedExtLimit;
+        return 0;
+      }
+      accumMixedBranch(survCap * (ownMinCnt * scale), sc);
+    }
+  } else {
+    // 分支 1：己方车（单独展开，杜绝马/炮冒充车挡杀！）
+    const cOwnChariot = pool.counts[ownOff + PT_CHARIOT - 1];
+    if (cOwnChariot > 0 && survCap > 0) {
+      const sc = runBranch(revealedCode(mover, PT_CHARIOT), 0);
+      if (ctx.aborted) {
+        ctx.extLimit = savedExtLimit;
+        return 0;
+      }
+      accumMixedBranch(survCap * (cOwnChariot * scale), sc);
+    }
+
+    // 分支 2：己方炮 / 马
+    const cOwnCannon = pool.counts[ownOff + PT_CANNON - 1];
+    const cOwnHorse = pool.counts[ownOff + PT_HORSE - 1];
+    if (cOwnCannon + cOwnHorse > 0 && survCap > 0) {
+      const splitMid = cOwnCannon > 0 && cOwnHorse > 0 && moveIndex < 4 && depth >= 4;
+      if (splitMid) {
+        const scCan = runBranch(revealedCode(mover, PT_CANNON), 0);
+        if (ctx.aborted) {
+          ctx.extLimit = savedExtLimit;
+          return 0;
+        }
+        accumMixedBranch(survCap * (cOwnCannon * scale), scCan);
+        const scHor = runBranch(revealedCode(mover, PT_HORSE), 0);
+        if (ctx.aborted) {
+          ctx.extLimit = savedExtLimit;
+          return 0;
+        }
+        accumMixedBranch(survCap * (cOwnHorse * scale), scHor);
+      } else {
+        const repPt = cOwnCannon >= cOwnHorse ? PT_CANNON : PT_HORSE;
+        const avgVal = (cOwnCannon * pval[PT_CANNON] + cOwnHorse * pval[PT_HORSE]) / (cOwnCannon + cOwnHorse);
+        const sc = runBranch(revealedCode(mover, repPt), Math.round(avgVal - pval[repPt]));
+        if (ctx.aborted) {
+          ctx.extLimit = savedExtLimit;
+          return 0;
+        }
+        accumMixedBranch(survCap * ((cOwnCannon + cOwnHorse) * scale), sc);
+      }
+    }
+
+    // 分支 3：己方小兵仕相
+    let ownMinCnt = 0;
+    let ownMinVal = 0;
+    for (const pt of [PT_ADVISOR, PT_ELEPHANT, PT_SOLDIER]) {
+      const c = pool.counts[ownOff + pt - 1];
+      if (c > 0) {
+        ownMinCnt += c;
+        ownMinVal += c * pval[pt];
+      }
+    }
+    if (ownMinCnt > 0 && survCap > 0) {
+      const avgVal = ownMinVal / ownMinCnt;
+      const cAdvEle =
+        pool.counts[ownOff + PT_ADVISOR - 1] + pool.counts[ownOff + PT_ELEPHANT - 1];
+      const repPt = cAdvEle >= pool.counts[ownOff + PT_SOLDIER - 1] ? PT_ADVISOR : PT_SOLDIER;
+      const sc = runBranch(revealedCode(mover, repPt), Math.round(avgVal - pval[repPt]));
+      if (ctx.aborted) {
+        ctx.extLimit = savedExtLimit;
+        return 0;
+      }
+      accumMixedBranch(survCap * (ownMinCnt * scale), sc);
+    }
+
+    // 分支 4：己方暗将（真实生成 3×3 动态九宫，精准检测落入敌阵即被围杀的风险！）
+    const cOwnK = pool.counts[ownOff];
+    if (cOwnK > 0 && survCap > 0) {
+      let ownKInstantLose = toAttackedByEnemy;
+      if (!ownKInstantLose && enemyKingSq >= 0) {
+        ownKInstantLose = wouldFlippedEnemyPieceAttackKing(board, toSq, PT_KING, enemy, enemyKingSq);
+      }
+      if (!ownKInstantLose) {
+        const kingCode = revealedCode(mover, PT_KING);
+        const savedOwnKingSq = mover === SIDE_RED ? ctx.redKingSq : ctx.blackKingSq;
+        const savedOwnPalace = ctx.palaces[mover];
+        const savedOwnKingCount = pool.counts[ownOff];
+        const newPalace = computeDynamicPalaceBoundsFromSq(toSq);
+
+        board[toSq] = kingCode;
+        if (mover === SIDE_RED) ctx.redKingSq = toSq;
+        else ctx.blackKingSq = toSq;
+        ctx.palaces[mover] = newPalace;
+        pool.counts[ownOff] = 0;
+
+        const oldZ = placeholderCode * BOARD_SIZE + toSq;
+        const newZ = kingCode * BOARD_SIZE + toSq;
+        const palZIdx = palaceZobristIndex(mover, newPalace);
+        ctx.hashLo = (savedHashLo ^ ZOBRIST_PIECE_LO[oldZ] ^ ZOBRIST_PIECE_LO[newZ] ^ ZOBRIST_PALACE_LO[palZIdx]) >>> 0;
+        ctx.hashHi = (savedHashHi ^ ZOBRIST_PIECE_HI[oldZ] ^ ZOBRIST_PIECE_HI[newZ] ^ ZOBRIST_PALACE_HI[palZIdx]) >>> 0;
+        if (ctx.nnueNet) {
+          refreshNnueAccAtPly(ctx, ctx.nnueAccPly + 1);
+          ctx.nnueAccPly++;
+        }
+
+        const kingDepth = total >= 16 ? 1 : branchDepth;
+        const rawKingSc = -search(ctx, kingDepth, -INF, INF, 1, true, branchQDepth, mv);
+        const kingSc =
+          Math.abs(rawKingSc) >= MATE_THRESHOLD
+            ? rawKingSc
+            : rawKingSc + capMatDelta + repCheckWarnPenalty;
+
+        board[toSq] = placeholderCode;
+        if (mover === SIDE_RED) ctx.redKingSq = savedOwnKingSq;
+        else ctx.blackKingSq = savedOwnKingSq;
+        ctx.palaces[mover] = savedOwnPalace;
+        pool.counts[ownOff] = savedOwnKingCount;
+        ctx.hashLo = savedHashLo;
+        ctx.hashHi = savedHashHi;
+        ctx.nnueAccPly = savedAccPly;
+
+        if (ctx.aborted) {
+          ctx.extLimit = savedExtLimit;
+          return 0;
+        }
+        accumMixedBranch(survCap * (cOwnK * scale), kingSc);
+      }
+    }
+  }
+
+  if (shallowMixed) {
+    // 浅层 depth<=2 合并敌方卧底为单一代表分支，保证中低难度（medium 24k 节点）稳健完成 depth>=2
+    let enCnt = 0;
+    let enVal = 0;
+    const cEnK = pool.counts[enemyOff];
+    if (cEnK > 0) {
+      const enKInstantLose =
+        ownKingSq >= 0 && wouldFlippedEnemyPieceAttackKing(board, toSq, PT_KING, enemy, ownKingSq);
+      if (!enKInstantLose) {
+        enCnt += cEnK;
+        enVal += cEnK * (hkVal + (toDefendedByOwn && !toAttackedByEnemy ? 95 : 0));
+      }
+    }
+    for (let pt = PT_ADVISOR; pt <= PT_SOLDIER; pt++) {
+      const c = pool.counts[enemyOff + pt - 1];
+      if (c <= 0) continue;
+      if (ownKingSq >= 0 && wouldFlippedEnemyPieceAttackKing(board, toSq, pt, enemy, ownKingSq)) {
+        continue;
+      }
+      enCnt += c;
+      enVal += c * pval[pt];
+    }
+    if (enCnt > 0 && survCap > 0) {
+      const avgVal = enVal / enCnt;
+      const candidates =
+        avgVal >= 380
+          ? [PT_HORSE, PT_ADVISOR, PT_SOLDIER, PT_ELEPHANT]
+          : avgVal >= 220
+            ? [PT_ADVISOR, PT_SOLDIER, PT_ELEPHANT]
+            : [PT_SOLDIER, PT_ADVISOR, PT_ELEPHANT];
+      for (const pt of candidates) {
+        if (ownKingSq < 0 || !wouldFlippedEnemyPieceAttackKing(board, toSq, pt, enemy, ownKingSq)) {
+          const sc = runBranch(revealedCode(enemy, pt), -Math.round(avgVal - pval[pt]));
+          if (ctx.aborted) {
+            ctx.extLimit = savedExtLimit;
+            return 0;
+          }
+          accumMixedBranch(survCap * (enCnt * scale), sc);
+          break;
+        }
+      }
+    }
+  } else {
+    // 分支 5：未直接照将的敌方卧底大子（车/炮/马，真实暴露翻出敌车/敌炮的战术灾难！）
+    let enMajCnt = 0;
+    let enMajVal = 0;
+    let enChariotSafe = 0;
+    let enCannonSafe = 0;
+    let enHorseSafe = 0;
+    for (const pt of [PT_CHARIOT, PT_CANNON, PT_HORSE]) {
+      const c = pool.counts[enemyOff + pt - 1];
+      if (c <= 0) continue;
+      if (ownKingSq >= 0 && wouldFlippedEnemyPieceAttackKing(board, toSq, pt, enemy, ownKingSq)) {
+        continue; // 反水直接照将即死，贡献胜率 0
+      }
+      enMajCnt += c;
+      enMajVal += c * pval[pt];
+      if (pt === PT_CHARIOT) enChariotSafe = c;
+      else if (pt === PT_CANNON) enCannonSafe = c;
+      else enHorseSafe = c;
+    }
+    if (enMajCnt > 0 && survCap > 0) {
+      const splitEnChariot =
+        enChariotSafe > 0 && enCannonSafe + enHorseSafe > 0 && moveIndex < 4 && depth >= 4;
+      if (splitEnChariot) {
+        const scR = runBranch(revealedCode(enemy, PT_CHARIOT), 0);
+        if (ctx.aborted) {
+          ctx.extLimit = savedExtLimit;
+          return 0;
+        }
+        accumMixedBranch(survCap * (enChariotSafe * scale), scR);
+
+        const restCnt = enCannonSafe + enHorseSafe;
+        const restAvg = (enCannonSafe * pval[PT_CANNON] + enHorseSafe * pval[PT_HORSE]) / restCnt;
+        const repPt = enCannonSafe >= enHorseSafe ? PT_CANNON : PT_HORSE;
+        const scCH = runBranch(revealedCode(enemy, repPt), -Math.round(restAvg - pval[repPt]));
+        if (ctx.aborted) {
+          ctx.extLimit = savedExtLimit;
+          return 0;
+        }
+        accumMixedBranch(survCap * (restCnt * scale), scCH);
+      } else {
+        const avgVal = enMajVal / enMajCnt;
+        const repPt =
+          enChariotSafe > 0 && avgVal >= 650
+            ? PT_CHARIOT
+            : enCannonSafe >= enHorseSafe && enCannonSafe > 0
+              ? PT_CANNON
+              : enHorseSafe > 0
+                ? PT_HORSE
+                : PT_CHARIOT;
+        const sc = runBranch(revealedCode(enemy, repPt), -Math.round(avgVal - pval[repPt]));
+        if (ctx.aborted) {
+          ctx.extLimit = savedExtLimit;
+          return 0;
+        }
+        accumMixedBranch(survCap * (enMajCnt * scale), sc);
+      }
+    }
+
+    // 分支 6：未直接照将的敌方卧底小兵仕相 + 非照面敌将
+    let enMinCnt = 0;
+    let enMinVal = 0;
+    const cEnK = pool.counts[enemyOff];
+    if (cEnK > 0) {
+      const enKInstantLose =
+        ownKingSq >= 0 && wouldFlippedEnemyPieceAttackKing(board, toSq, PT_KING, enemy, ownKingSq);
+      if (!enKInstantLose) {
+        enMinCnt += cEnK;
+        enMinVal += cEnK * (hkVal + (toDefendedByOwn && !toAttackedByEnemy ? 95 : 0));
+      }
+    }
+    let enAdvSafe = 0;
+    let enEleSafe = 0;
+    let enSolSafe = 0;
+    for (const pt of [PT_ADVISOR, PT_ELEPHANT, PT_SOLDIER]) {
+      const c = pool.counts[enemyOff + pt - 1];
+      if (c <= 0) continue;
+      if (ownKingSq >= 0 && wouldFlippedEnemyPieceAttackKing(board, toSq, pt, enemy, ownKingSq)) {
+        continue;
+      }
+      enMinCnt += c;
+      enMinVal += c * pval[pt];
+      if (pt === PT_ADVISOR) enAdvSafe = c;
+      else if (pt === PT_ELEPHANT) enEleSafe = c;
+      else enSolSafe = c;
+    }
+    if (enMinCnt > 0 && survCap > 0) {
+      const avgVal = enMinVal / enMinCnt;
+      const repPt =
+        enAdvSafe + enEleSafe >= enSolSafe
+          ? enAdvSafe > 0
+            ? PT_ADVISOR
+            : enEleSafe > 0
+              ? PT_ELEPHANT
+              : PT_SOLDIER
+          : enSolSafe > 0
+            ? PT_SOLDIER
+            : enAdvSafe > 0
+              ? PT_ADVISOR
+              : PT_ELEPHANT;
+      if (ownKingSq < 0 || !wouldFlippedEnemyPieceAttackKing(board, toSq, repPt, enemy, ownKingSq)) {
+        const sc = runBranch(revealedCode(enemy, repPt), -Math.round(avgVal - pval[repPt]));
+        if (ctx.aborted) {
+          ctx.extLimit = savedExtLimit;
+          return 0;
+        }
+        accumMixedBranch(survCap * (enMinCnt * scale), sc);
+      } else {
+        // 兜底寻找未照将的小子代表
+        for (const pt of [PT_SOLDIER, PT_ADVISOR, PT_ELEPHANT]) {
+          if (!wouldFlippedEnemyPieceAttackKing(board, toSq, pt, enemy, ownKingSq)) {
+            const sc = runBranch(revealedCode(enemy, pt), -Math.round(avgVal - pval[pt]));
+            if (ctx.aborted) {
+              ctx.extLimit = savedExtLimit;
+              return 0;
+            }
+            accumMixedBranch(survCap * (enMinCnt * scale), sc);
+            break;
+          }
+        }
+      }
     }
   }
 
   void movedCode;
+  ctx.extLimit = savedExtLimit;
+  if (!hasNonMateBranch) {
+    return bestMateBranch > -MATE_SCORE ? bestMateBranch : -(MATE_SCORE - 1);
+  }
   return Math.round(winProbToScore(wTotal));
 }
 
@@ -4022,6 +4336,7 @@ export function chooseAiMoveWithStats(
   const needMultiMoveExact = rootMargin > 0;
 
   for (let depth = 1; depth <= cfg.maxDepth; depth++) {
+    ctx.extLimit = Math.min(MAX_PLY - 6, depth + (depth <= 2 ? 3 : 5));
     let alpha = -INF;
     let beta = INF;
     let aspDelta = 80;
@@ -4078,10 +4393,11 @@ export function chooseAiMoveWithStats(
             depth >= 2 &&
             (ctx.isFaction ? flipPoolCount >= 1 : flipPoolCount >= 2) &&
             !(depth >= 4 && curAlpha >= MATE_THRESHOLD - 100);
-          // 阵营分洗深层选择性 Expectimax：前 6 强候选（或浅层 depth<=3）直接精算多分支 Expectimax；
+          // 深层选择性 Expectimax（全盘混洗与阵营分洗统一启用）：
+          // 前 6 强候选（或浅层 depth<=3）直接精算多分支 Expectimax；
           // 靠后候选先用极速 PVS 零窗口试探，若超出阈值再自动升级为全量 Expectimax，显著提升平均搜索深度！
           const runExpectimaxDirectly =
-            canExpectimax && (!ctx.isFaction || depth <= 3 || i < 6 || needMultiMoveExact);
+            canExpectimax && (depth <= 3 || i < 6 || needMultiMoveExact);
           if (enemyLegalCount === 0) {
             score = MATE_SCORE - 2;
           } else if (runExpectimaxDirectly) {
@@ -4127,7 +4443,9 @@ export function chooseAiMoveWithStats(
               const raw = -search(ctx, depth - 1, cAlpha, cBeta, 1, true, cfg.qMaxDepth, mv) + delta;
               score = hasRisk ? combineRiskAdjustedScore(raw, pWin, pLose) : raw;
             } else {
-              const probeBound = canExpectimax ? Math.max(-INF, curAlpha - 60) : curAlpha;
+              const probeBound = canExpectimax
+                ? Math.max(-INF, curAlpha - (ctx.isFaction ? 60 : 85))
+                : curAlpha;
               let zwAlpha = computeRiskChildAlpha(probeBound + 1, delta, pWin, pLose);
               let zwBeta = computeRiskChildBeta(probeBound, delta, pWin, pLose);
               if (zwAlpha >= zwBeta) {

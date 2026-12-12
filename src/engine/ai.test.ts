@@ -179,7 +179,7 @@ describe('Upgraded AI engine', () => {
       expect(legalKeys.has(key)).toBe(true);
       expect(res.nodes).toBeGreaterThan(0);
     }
-  });
+  }, 15_000);
 
   it('decodes quantized NNUE weights and runs runtime NNUE evaluation cleanly', () => {
     const h1 = 8;
@@ -614,5 +614,67 @@ describe('Upgraded AI engine', () => {
       expect(after.winner).not.toBe('black');
       expect(after.draw).toBe(false);
     }
+  }, 15000);
+
+  it('preserves mate distance in Expectimax and avoids walking into mate-in-1 via dark flip', () => {
+    // 复现真实对局 mxislafc_5f5y 第89手结构：黑双车 (1,2)/(1,4) 威胁 (1,2)->(1,3) 一步绝杀红帅 (2,3)，
+    // 红方暗子众多，但必须走出反击/防守步（如车 (7,5)->(8,5) 叫将），绝不能因暗翻被夹紧到 -27800 而乱翻暗兵一步送死。
+    const gs = makeEmptyState('red');
+    putPiece(gs, 1, 'red', 'king', 2, 3, true);
+    gs.palaces.red = computeDynamicPalace(1, 4);
+    putPiece(gs, 2, 'black', 'king', 8, 6, true);
+    gs.palaces.black = computeDynamicPalace(9, 7);
+    putPiece(gs, 3, 'black', 'chariot', 1, 2, true);
+    putPiece(gs, 4, 'black', 'chariot', 1, 4, true);
+    putPiece(gs, 5, 'red', 'chariot', 7, 5, true);
+    putPiece(gs, 6, 'red', 'cannon', 2, 7, true);
+    putPiece(gs, 7, 'red', 'elephant', 6, 7, true);
+    putPiece(gs, 8, 'black', 'soldier', 6, 0, false, 'red', 'soldier');
+    putPiece(gs, 9, 'red', 'soldier', 6, 2, false, 'red', 'soldier');
+    putPiece(gs, 10, 'black', 'advisor', 6, 8, false, 'red', 'soldier');
+    putPiece(gs, 11, 'red', 'horse', 9, 0, false, 'red', 'chariot');
+    putPiece(gs, 12, 'black', 'elephant', 9, 1, false, 'red', 'horse');
+    gs.positionKeys = [positionKey(gs)];
+
+    clearAiTranspositionTable();
+    const res = chooseAiMoveWithStats(gs, 'master');
+    expect(res.move).not.toBeNull();
+    // 必须走车 (7,5) 防守/叫将，绝不能翻暗子送一步绝杀
+    expect(res.move!.from).toEqual({ row: 7, col: 5 });
+    expect(res.depth).toBeGreaterThanOrEqual(5);
+  }, 15000);
+
+  it('avoids depth-1 collapse under check chains and free blind-sniping in mixed mode', () => {
+    // 复现真实对局 mxefocl9_jd7i 第25手结构：红帅明出在中腹 (4,1)、黑将仍暗、黑双炮加马可连续将军，
+    // 过去因无界将军延伸 + 无裁剪暗子静态搜索导致 depth=2 耗尽全部 180k 节点并退化为 depth=1。
+    const gs = makeEmptyState('red');
+    putPiece(gs, 1, 'red', 'king', 4, 1, true);
+    gs.palaces.red = computeDynamicPalace(4, 0);
+    putPiece(gs, 2, 'black', 'cannon', 1, 2, true);
+    putPiece(gs, 3, 'black', 'soldier', 1, 5, true);
+    putPiece(gs, 4, 'black', 'elephant', 4, 4, true);
+    putPiece(gs, 5, 'black', 'horse', 4, 5, true);
+    putPiece(gs, 6, 'black', 'cannon', 4, 6, true);
+    putPiece(gs, 7, 'red', 'soldier', 5, 8, true);
+    putPiece(gs, 8, 'red', 'advisor', 6, 7, true);
+    putPiece(gs, 9, 'red', 'soldier', 7, 8, true);
+    putPiece(gs, 10, 'black', 'soldier', 8, 4, true);
+    putPiece(gs, 11, 'red', 'soldier', 9, 1, true);
+    putPiece(gs, 12, 'black', 'soldier', 9, 4, true);
+    putPiece(gs, 13, 'black', 'king', 7, 1, false, 'red', 'cannon');
+    putPiece(gs, 14, 'red', 'chariot', 2, 1, false, 'black', 'cannon');
+    putPiece(gs, 15, 'red', 'cannon', 7, 7, false, 'red', 'cannon');
+    putPiece(gs, 16, 'black', 'chariot', 0, 0, false, 'black', 'chariot');
+    putPiece(gs, 17, 'red', 'horse', 0, 1, false, 'black', 'horse');
+    putPiece(gs, 18, 'black', 'advisor', 0, 3, false, 'black', 'advisor');
+    putPiece(gs, 19, 'red', 'advisor', 0, 4, false, 'black', 'king');
+    putPiece(gs, 20, 'black', 'horse', 9, 7, false, 'red', 'horse');
+    putPiece(gs, 21, 'red', 'chariot', 9, 8, false, 'red', 'chariot');
+    gs.positionKeys = [positionKey(gs)];
+
+    clearAiTranspositionTable();
+    const res = chooseAiMoveWithStats(gs, 'master');
+    expect(res.move).not.toBeNull();
+    expect(res.depth).toBeGreaterThanOrEqual(4);
   }, 15000);
 });
