@@ -1101,14 +1101,14 @@ function tryOpenReplayFromLocation(showErrorToast = false): boolean {
   const candidates: Array<{ hash?: string; search?: string }> = [window.location];
   try {
     if (window.parent && window.parent !== window) {
-      candidates.push(window.parent.location);
+      candidates.push({ hash: window.parent.location.hash, search: window.parent.location.search });
     }
   } catch {
     // 跨域 iframe 无法访问 parent.location
   }
   try {
     if (window.top && window.top !== window && window.top !== window.parent) {
-      candidates.push(window.top.location);
+      candidates.push({ hash: window.top.location.hash, search: window.top.location.search });
     }
   } catch {
     // 跨域 iframe 无法访问 top.location
@@ -1124,7 +1124,11 @@ function tryOpenReplayFromLocation(showErrorToast = false): boolean {
 
   let token: string | null = null;
   for (const loc of candidates) {
-    token = extractReplayTokenFromLocation(loc);
+    try {
+      token = extractReplayTokenFromLocation(loc);
+    } catch {
+      token = null;
+    }
     if (token) break;
   }
   if (!token) return false;
