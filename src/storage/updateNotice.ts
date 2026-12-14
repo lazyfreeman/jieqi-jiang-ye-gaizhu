@@ -34,28 +34,28 @@ export type AutoShowUpdateNoticeDecision = 'show' | 'skip' | 'wait';
 export const UPDATE_NOTICE_STORAGE_KEY = 'jieqi_seen_update_version';
 
 export const CURRENT_UPDATE_NOTICE: UpdateNoticeConfig = {
-  version: '2026.12.12-ai-nnue-v2',
+  version: '2026.12.14-p2p-cn-brokers',
   badgeText: '新',
-  title: 'AI 棋力重磅升级',
-  subtitle: '基于实战棋谱复盘与新一轮深度学习强化，全盘混洗模式 AI 迎来大幅提升。',
+  title: '联机体验优化',
+  subtitle: '新增中国大陆及亚太公共信令节点，大幅提升国内玩家联机房间的接入速度与成功率。',
   items: [
     {
-      tag: '棋力飞跃',
-      title: '全盘混洗「大师」AI 全面强化',
+      tag: '联机优化',
+      title: '新增国内与亚太公共信令节点',
       detail:
-        '大幅提升搜索深度与算力预算，换装新一代神经网络（NNUE v2）评估权重，开局判断与中残局大局观显著增强。',
+        '优先接入中国大陆及亚太地区公共节点（含 EMQX 国内节点与 MQTTGo），替代原本高延迟的海外测试节点。',
     },
     {
-      tag: '攻防更稳',
-      title: '减少漏杀、送子与盲翻失误',
+      tag: '更稳连接',
+      title: '放宽弱网握手超时时间',
       detail:
-        '强化连将延伸、杀棋步数计算与暗子吃翻风险评估，关键局面的应将防守与斩杀嗅觉更敏锐。',
+        '将公共节点连接超时从 7 秒放宽至 10 秒，降低国内跨运营商网络波动导致的接入失败率。',
     },
     {
-      tag: '贴心提示',
-      title: '更懂动态九宫与局势细微变化',
+      tag: '温馨提示',
+      title: '请双方均使用最新版联机',
       detail:
-        '细化明将逃生、牵制、困车与残局子力配合评估，欢迎前往「全盘混洗 · 大师」重新挑战！',
+        '由于国内节点与海外节点集群互相独立，建议房主与好友均刷新页面加载最新版后再创建或加入房间。',
     },
   ],
   footnote: '此提示仅自动弹出一次，后续可随时在首页底部「更新日志」再次查看。',

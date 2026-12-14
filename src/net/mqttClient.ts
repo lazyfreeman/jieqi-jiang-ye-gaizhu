@@ -1,16 +1,17 @@
 import type { Side } from '../engine/types';
 
 export const DEFAULT_MQTT_BROKERS: readonly string[] = [
+  'wss://broker-cn.emqx.io:8084/mqtt',
+  'wss://broker.mqttgo.io:8084/mqtt',
   'wss://broker.emqx.io:8084/mqtt',
-  'wss://broker.hivemq.com:8884/mqtt',
   'wss://mqtt.eclipseprojects.io:443/mqtt',
-  'wss://test.mosquitto.org:8081',
+  'wss://broker.hivemq.com:8884/mqtt',
 ];
 
 const ROOM_TOPIC_PREFIX = 'jieqi-rk-p2p/v1/room/';
 const ROOM_CODE_ALPHABET_RE = /^[A-Za-z0-9]{4,12}$/;
 const PING_INTERVAL_MS = 20000;
-const DEFAULT_CONNECT_TIMEOUT_MS = 7000;
+const DEFAULT_CONNECT_TIMEOUT_MS = 10000;
 
 const utf8Encoder = new TextEncoder();
 const utf8Decoder = new TextDecoder();
