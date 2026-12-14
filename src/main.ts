@@ -47,6 +47,9 @@ import {
   extractRoomCode,
   formatRoomCodeDisplay,
   generateRoomCode,
+  probeMqttBrokers,
+  type BrokerProbeHandle,
+  type BrokerProbeSnapshot,
 } from './net/mqttClient';
 import {
   P2PSession,
@@ -185,6 +188,8 @@ interface OnlineStoreState {
   roomCode: string;
   roomInput: string;
   readyBrokers: number;
+  brokerProbe: BrokerProbeSnapshot | null;
+  brokerProbeCheckedAt: number | null;
   generatedCode: string;
   inputCode: string;
   errorMessage: string | null;
@@ -323,6 +328,8 @@ const store: AppStore = {
     roomCode: '',
     roomInput: '',
     readyBrokers: 0,
+    brokerProbe: null,
+    brokerProbeCheckedAt: null,
     generatedCode: '',
     inputCode: '',
     errorMessage: null,
@@ -355,6 +362,9 @@ const store: AppStore = {
 
 let onlineSession: P2PSession | null = null;
 let roomSignaling: RoomSignalingHandle | null = null;
+let brokerProbeHandle: BrokerProbeHandle | null = null;
+let brokerProbeSeq = 0;
+const BROKER_PROBE_CACHE_MS = 30_000;
 
 let aiTimer: number | null = null;
 let toastTimer: number | null = null;
@@ -504,6 +514,187 @@ function closeRoomSignaling(): void {
   }
 }
 
+function stopBrokerProbe(): void {
+  brokerProbeSeq += 1;
+  if (brokerProbeHandle) {
+    brokerProbeHandle.cancel();
+    brokerProbeHandle = null;
+  }
+  if (store.online.brokerProbe && !store.online.brokerProbe.done) {
+    store.online.brokerProbe = null;
+    store.online.brokerProbeCheckedAt = null;
+  }
+}
+
+function shouldShowBrokerProbe(o: OnlineStoreState): boolean {
+  if (!P2PSession.isSupported()) return false;
+  if (o.method !== 'room') return false;
+  if (store.mode === 'online' && o.status === 'connected') return false;
+  return o.status === 'idle' || o.status === 'disconnected' || o.status === 'failed';
+}
+
+function renderBrokerProbeCard(o: OnlineStoreState): string {
+  if (!shouldShowBrokerProbe(o)) return '';
+
+  if (typeof WebSocket === 'undefined') {
+    return `
+      <div class="online-broker-probe tone-error" role="status" aria-live="polite">
+        <div class="broker-probe-head">
+          <div class="broker-probe-summary">
+            <span class="broker-probe-dot" aria-hidden="true"></span>
+            <strong>当前环境不支持 WebSocket，无法连接公共节点</strong>
+          </div>
+        </div>
+        <div class="broker-probe-guide">房间号联机依赖公共节点，建议改用「手动口令直连」。</div>
+        ${o.errorMessage
+        ? ''
+        : `<button type="button" class="online-error-fallback-btn" data-action="online-method-manual">改用手动口令直连</button>`
+      }
+      </div>
+    `;
+  }
+
+  const probe = o.brokerProbe;
+  let toneClass = 'tone-checking';
+  let summaryText = '正在检测公共节点连通性…';
+  let guideText = '';
+  let showFallbackBtn = false;
+  let showRetryBtn = false;
+
+  if (probe) {
+    if (probe.readyCount > 0) {
+      toneClass = 'tone-ok';
+      if (probe.done) {
+        const latencyPart = probe.bestLatencyMs !== null ? ` · 最快 ${probe.bestLatencyMs}ms` : '';
+        summaryText = `公共节点可连通：${probe.readyCount}/${probe.totalCount} 个可用${latencyPart}`;
+        showRetryBtn = true;
+      } else {
+        summaryText = `公共节点可连通：已连上 ${probe.readyCount}/${probe.totalCount} 个（其余检测中…）`;
+      }
+    } else if (probe.done) {
+      toneClass = 'tone-error';
+      summaryText = `公共节点均无法连接（0/${probe.totalCount}）`;
+      guideText = '当前网络暂无法连通公共信令节点，创建或加入房间号可能失败，建议改用「手动口令直连」。';
+      showFallbackBtn = !o.errorMessage;
+      showRetryBtn = true;
+    } else {
+      toneClass = 'tone-checking';
+      summaryText =
+        probe.failedCount > 0
+          ? `正在检测公共节点连通性…（已检测 ${probe.failedCount}/${probe.totalCount}）`
+          : `正在检测 ${probe.totalCount} 个公共节点连通性…`;
+    }
+  }
+
+  const nodesHtml =
+    probe && probe.items.length > 0
+      ? `
+        <div class="broker-probe-nodes" aria-label="各公共节点连接状态">
+          ${probe.items
+        .map((item) => {
+          const stateClass =
+            item.status === 'ok'
+              ? 'is-ok'
+              : item.status === 'failed'
+                ? 'is-failed'
+                : 'is-checking';
+          const stateIcon = item.status === 'ok' ? '✓' : item.status === 'failed' ? '×' : '…';
+          const detail =
+            item.status === 'ok' && item.latencyMs !== null ? ` ${item.latencyMs}ms` : '';
+          const title =
+            item.status === 'ok'
+              ? `${item.label}（${item.url}）：可连接${detail}`
+              : item.status === 'failed'
+                ? `${item.label}（${item.url}）：连接失败`
+                : `${item.label}（${item.url}）：检测中`;
+          return `<span class="broker-chip ${stateClass}" title="${escapeHtml(title)}"><span class="broker-chip-icon" aria-hidden="true">${stateIcon}</span>${escapeHtml(item.label)}${detail}</span>`;
+        })
+        .join('')}
+        </div>
+      `
+      : '';
+
+  return `
+    <div class="online-broker-probe ${toneClass}" role="status" aria-live="polite">
+      <div class="broker-probe-head">
+        <div class="broker-probe-summary">
+          <span class="broker-probe-dot" aria-hidden="true"></span>
+          <strong>${summaryText}</strong>
+        </div>
+        ${showRetryBtn
+      ? `<button type="button" class="broker-probe-retry-btn" data-action="online-recheck-brokers">重新检测</button>`
+      : ''
+    }
+      </div>
+      ${nodesHtml}
+      ${guideText ? `<div class="broker-probe-guide">${guideText}</div>` : ''}
+      ${showFallbackBtn
+      ? `<button type="button" class="online-error-fallback-btn" data-action="online-method-manual">改用手动口令直连</button>`
+      : ''
+    }
+    </div>
+  `;
+}
+
+function updateBrokerProbeDom(): void {
+  if (!store.showOnlineModal || typeof document === 'undefined') return;
+  const slot = document.querySelector<HTMLElement>('[data-broker-probe-slot="true"]');
+  if (slot) {
+    slot.innerHTML = renderBrokerProbeCard(store.online);
+  }
+}
+
+function startBrokerProbe(force = false): void {
+  if (!store.showOnlineModal || !shouldShowBrokerProbe(store.online)) return;
+  if (typeof WebSocket === 'undefined') {
+    updateBrokerProbeDom();
+    return;
+  }
+
+  if (!force) {
+    if (brokerProbeHandle !== null) return;
+    const prev = store.online.brokerProbe;
+    const checkedAt = store.online.brokerProbeCheckedAt;
+    if (
+      prev &&
+      prev.done &&
+      prev.readyCount > 0 &&
+      checkedAt !== null &&
+      Date.now() - checkedAt < BROKER_PROBE_CACHE_MS
+    ) {
+      return;
+    }
+  }
+
+  stopBrokerProbe();
+  const runId = ++brokerProbeSeq;
+  const handle = probeMqttBrokers({
+    onUpdate: (snapshot) => {
+      if (runId !== brokerProbeSeq) return;
+      store.online.brokerProbe = snapshot;
+      if (snapshot.done) {
+        store.online.brokerProbeCheckedAt = Date.now();
+        if (brokerProbeHandle === handle) {
+          brokerProbeHandle = null;
+        }
+      }
+      updateBrokerProbeDom();
+    },
+  });
+
+  if (runId === brokerProbeSeq && !store.online.brokerProbe?.done) {
+    brokerProbeHandle = handle;
+  }
+}
+
+function maybeStartBrokerProbe(force = false): void {
+  if (store.showOnlineModal && shouldShowBrokerProbe(store.online)) {
+    startBrokerProbe(force);
+  } else {
+    stopBrokerProbe();
+  }
+}
+
 function buildInviteUrl(roomCode: string): string | null {
   if (typeof window === 'undefined') return null;
   const proto = window.location.protocol;
@@ -547,6 +738,8 @@ function resetOnlineSession(keepTab = true, notifyPeer = true): void {
   const prevHostSideChoice = store.online.hostSideChoice;
   const prevHostVariantChoice = store.online.hostVariantChoice;
   const prevLocalPlayer = store.online.localPlayer;
+  const prevBrokerProbe = store.online.brokerProbe;
+  const prevBrokerProbeCheckedAt = store.online.brokerProbeCheckedAt;
   store.online = {
     method: keepTab ? prevMethod : 'room',
     tab: keepTab ? prevTab : 'host',
@@ -561,6 +754,8 @@ function resetOnlineSession(keepTab = true, notifyPeer = true): void {
     roomCode: '',
     roomInput: '',
     readyBrokers: 0,
+    brokerProbe: prevBrokerProbe,
+    brokerProbeCheckedAt: prevBrokerProbeCheckedAt,
     generatedCode: '',
     inputCode: '',
     errorMessage: null,
@@ -1252,6 +1447,7 @@ function startOnlineMatch(
   store.showMenu = false;
   store.showVictoryModal = false;
   store.showOnlineModal = false;
+  stopBrokerProbe();
   store.lastSpawnedPalaceSide = null;
   store.lastFlippedCoord = null;
   store.animateLastMove = false;
@@ -1303,6 +1499,7 @@ function resumeOnlineMatchFromSnapshot(
   store.showMenu = false;
   store.showVictoryModal = false;
   store.showOnlineModal = false;
+  stopBrokerProbe();
   store.lastSpawnedPalaceSide = null;
   store.lastFlippedCoord = null;
   store.animateLastMove = false;
@@ -1645,6 +1842,7 @@ function createOnlineSession(role: P2PRole, intent: 'new' | 'resume'): P2PSessio
             store.online.pendingIncoming = null;
             store.online.modalIntent = 'new';
             store.showOnlineModal = false;
+            stopBrokerProbe();
             store.view = 'game';
             const variant = getGameVariant(store.state);
             session.send({
@@ -1825,6 +2023,7 @@ async function handleJoinWithHostOffer(): Promise<void> {
 
 function handleCreateHostRoom(): void {
   if (!P2PSession.isSupported() || store.online.busy) return;
+  stopBrokerProbe();
   const intent =
     store.online.modalIntent === 'resume' && hasResumableOnlineMatch() ? 'resume' : 'new';
   const hostSide = intent === 'resume' ? store.humanSide : store.online.hostSideChoice;
@@ -1882,6 +2081,7 @@ function handleJoinRoomByCode(): void {
   const intent =
     store.online.modalIntent === 'resume' && hasResumableOnlineMatch() ? 'resume' : 'new';
 
+  stopBrokerProbe();
   clearOnlineHandshake(false);
   store.online.role = 'guest';
   store.online.roomCode = code;
@@ -2188,6 +2388,7 @@ function resumeGame(): void {
   clearToast();
   store.showMenu = false;
   store.showOnlineModal = false;
+  stopBrokerProbe();
   store.view = 'game';
   render();
   maybeTriggerAi();
@@ -3989,6 +4190,10 @@ function renderOnlineModal(): string {
           <button type="button" class="seg-btn ${o.tab === 'guest' ? 'active' : ''}" role="tab" aria-selected="${o.tab === 'guest'}" data-action="online-tab-guest">${isResumeMode ? (o.method === 'room' ? '加入续盘房间' : '响应重连（粘贴口令）') : '加入房间'}</button>
         </div>
         ${statusText ? `<div class="online-status-line">${statusText}</div>` : ''}
+        ${shouldShowBrokerProbe(o)
+      ? `<div class="online-broker-probe-slot" data-broker-probe-slot="true">${renderBrokerProbeCard(o)}</div>`
+      : ''
+    }
         ${errorBoxHtml}
         ${bodyHtml}
       </div>
@@ -5144,6 +5349,7 @@ document.addEventListener('click', (ev) => {
       }
       store.showOnlineModal = true;
       render();
+      maybeStartBrokerProbe();
       break;
     case 'online-reconnect':
       store.showMenu = false;
@@ -5155,14 +5361,17 @@ document.addEventListener('click', (ev) => {
       }
       store.showOnlineModal = true;
       render();
+      maybeStartBrokerProbe();
       break;
     case 'online-switch-new':
       store.online.modalIntent = 'new';
       clearOnlineHandshake(true);
       render();
+      maybeStartBrokerProbe();
       break;
     case 'close-online':
       store.showOnlineModal = false;
+      stopBrokerProbe();
       render();
       break;
     case 'online-method-room':
@@ -5173,6 +5382,7 @@ document.addEventListener('click', (ev) => {
         store.online.method = 'room';
         store.online.errorMessage = null;
         render();
+        maybeStartBrokerProbe();
       }
       break;
     case 'online-method-manual':
@@ -5180,10 +5390,14 @@ document.addEventListener('click', (ev) => {
         if (store.online.status !== 'connected' && (onlineSession || roomSignaling)) {
           clearOnlineHandshake(false);
         }
+        stopBrokerProbe();
         store.online.method = 'manual';
         store.online.errorMessage = null;
         render();
       }
+      break;
+    case 'online-recheck-brokers':
+      startBrokerProbe(true);
       break;
     case 'online-tab-host':
       if (store.online.tab !== 'host') {
@@ -5193,6 +5407,7 @@ document.addEventListener('click', (ev) => {
         store.online.tab = 'host';
         store.online.errorMessage = null;
         render();
+        maybeStartBrokerProbe();
       }
       break;
     case 'online-tab-guest':
@@ -5203,6 +5418,7 @@ document.addEventListener('click', (ev) => {
         store.online.tab = 'guest';
         store.online.errorMessage = null;
         render();
+        maybeStartBrokerProbe();
       }
       break;
     case 'online-host-side-red':
@@ -5271,6 +5487,7 @@ document.addEventListener('click', (ev) => {
         resetOnlineSession(true, true);
       }
       render();
+      maybeStartBrokerProbe();
       break;
     case 'offer-draw':
       handleOfferDraw();
@@ -5649,6 +5866,7 @@ document.addEventListener('keydown', (ev) => {
       render();
     } else if (store.showOnlineModal) {
       store.showOnlineModal = false;
+      stopBrokerProbe();
       render();
     } else if (store.showRulesModal) {
       store.showRulesModal = false;
@@ -5742,6 +5960,7 @@ document.addEventListener('keydown', (ev) => {
 
 window.addEventListener('beforeunload', () => {
   stopReplayAutoPlay();
+  stopBrokerProbe();
   closeRoomSignaling();
   if (onlineSession) {
     onlineSession.close(true);

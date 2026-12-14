@@ -1,17 +1,37 @@
 import type { Side } from '../engine/types';
 
-export const DEFAULT_MQTT_BROKERS: readonly string[] = [
-  'wss://broker-cn.emqx.io:8084/mqtt',
-  'wss://broker.mqttgo.io:8084/mqtt',
-  'wss://broker.emqx.io:8084/mqtt',
-  'wss://mqtt.eclipseprojects.io:443/mqtt',
-  'wss://broker.hivemq.com:8884/mqtt',
+export interface MqttBrokerEndpoint {
+  url: string;
+  label: string;
+}
+
+export const DEFAULT_MQTT_BROKER_ENDPOINTS: readonly MqttBrokerEndpoint[] = [
+  { url: 'wss://broker-cn.emqx.io:8084/mqtt', label: 'EMQX 国内' },
+  { url: 'wss://broker.mqttgo.io:8084/mqtt', label: 'MQTTGo' },
+  { url: 'wss://broker.emqx.io:8084/mqtt', label: 'EMQX 全球' },
+  { url: 'wss://mqtt.eclipseprojects.io:443/mqtt', label: 'Eclipse' },
+  { url: 'wss://broker.hivemq.com:8884/mqtt', label: 'HiveMQ' },
+  { url: 'wss://test.mosquitto.org:8081', label: 'Mosquitto' },
 ];
+
+export const DEFAULT_MQTT_BROKERS: readonly string[] =
+  DEFAULT_MQTT_BROKER_ENDPOINTS.map((item) => item.url);
+
+export function getBrokerDisplayLabel(url: string): string {
+  const matched = DEFAULT_MQTT_BROKER_ENDPOINTS.find((item) => item.url === url);
+  if (matched) return matched.label;
+  try {
+    return new URL(url).hostname || url;
+  } catch {
+    return url;
+  }
+}
 
 const ROOM_TOPIC_PREFIX = 'jieqi-rk-p2p/v1/room/';
 const ROOM_CODE_ALPHABET_RE = /^[A-Za-z0-9]{4,12}$/;
 const PING_INTERVAL_MS = 20000;
 const DEFAULT_CONNECT_TIMEOUT_MS = 10000;
+const DEFAULT_PROBE_TIMEOUT_MS = 7000;
 
 const utf8Encoder = new TextEncoder();
 const utf8Decoder = new TextDecoder();
@@ -623,4 +643,231 @@ export class MultiBrokerMqttChannel {
       }
     }
   }
+}
+
+export type BrokerProbeItemStatus = 'checking' | 'ok' | 'failed';
+
+export interface BrokerProbeItem {
+  url: string;
+  label: string;
+  status: BrokerProbeItemStatus;
+  latencyMs: number | null;
+}
+
+export interface BrokerProbeSnapshot {
+  items: BrokerProbeItem[];
+  totalCount: number;
+  readyCount: number;
+  failedCount: number;
+  checkingCount: number;
+  done: boolean;
+  bestLatencyMs: number | null;
+}
+
+export interface BrokerProbeHandle {
+  cancel: () => void;
+}
+
+export interface ProbeMqttBrokersOptions {
+  brokers?: readonly string[];
+  timeoutMs?: number;
+  webSocketFactory?: (url: string) => WebSocketLike;
+  now?: () => number;
+  onUpdate: (snapshot: BrokerProbeSnapshot) => void;
+}
+
+function buildProbeSnapshot(items: readonly BrokerProbeItem[]): BrokerProbeSnapshot {
+  let readyCount = 0;
+  let failedCount = 0;
+  let checkingCount = 0;
+  let bestLatencyMs: number | null = null;
+
+  for (const item of items) {
+    if (item.status === 'ok') {
+      readyCount += 1;
+      if (item.latencyMs !== null && (bestLatencyMs === null || item.latencyMs < bestLatencyMs)) {
+        bestLatencyMs = item.latencyMs;
+      }
+    } else if (item.status === 'failed') {
+      failedCount += 1;
+    } else {
+      checkingCount += 1;
+    }
+  }
+
+  return {
+    items: items.map((item) => ({ ...item })),
+    totalCount: items.length,
+    readyCount,
+    failedCount,
+    checkingCount,
+    done: checkingCount === 0,
+    bestLatencyMs,
+  };
+}
+
+/**
+ * 并发探测公共 MQTT 节点连通性（完成 WebSocket 握手 + MQTT CONNECT/CONNACK），
+ * 每次节点状态更新时回调 onUpdate，探测完成后立即断开，不保持长连接。
+ */
+export function probeMqttBrokers(options: ProbeMqttBrokersOptions): BrokerProbeHandle {
+  const brokers = options.brokers ?? DEFAULT_MQTT_BROKERS;
+  const timeoutMs = options.timeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS;
+  const factory =
+    options.webSocketFactory ?? ((url: string) => new WebSocket(url, 'mqtt') as unknown as WebSocketLike);
+  const now = options.now ?? (() => Date.now());
+  const prefix = `jqp_${randomShortSuffix()}`;
+
+  let cancelled = false;
+  const items: BrokerProbeItem[] = brokers.map((url) => ({
+    url,
+    label: getBrokerDisplayLabel(url),
+    status: 'checking',
+    latencyMs: null,
+  }));
+
+  interface ProbeSlotCleanup {
+    ws: WebSocketLike | null;
+    timer: ReturnType<typeof setTimeout> | null;
+    settled: boolean;
+  }
+
+  const cleanups: ProbeSlotCleanup[] = [];
+
+  const emit = (): void => {
+    if (cancelled) return;
+    options.onUpdate(buildProbeSnapshot(items));
+  };
+
+  const closeSlotSocket = (slot: ProbeSlotCleanup, sendDisconnect: boolean): void => {
+    if (slot.timer !== null) {
+      globalThis.clearTimeout(slot.timer);
+      slot.timer = null;
+    }
+    const ws = slot.ws;
+    if (!ws) return;
+    slot.ws = null;
+    ws.onopen = null;
+    ws.onmessage = null;
+    ws.onerror = null;
+    ws.onclose = null;
+    if (sendDisconnect) {
+      try {
+        if (ws.readyState === WS_OPEN) {
+          ws.send(encodeDisconnectPacket());
+        }
+      } catch {
+        // ignore disconnect send errors
+      }
+    }
+    try {
+      ws.close();
+    } catch {
+      // ignore close errors
+    }
+  };
+
+  emit();
+
+  if (brokers.length === 0) {
+    return {
+      cancel: () => {
+        cancelled = true;
+      },
+    };
+  }
+
+  brokers.forEach((url, index) => {
+    const slot: ProbeSlotCleanup = {
+      ws: null,
+      timer: null,
+      settled: false,
+    };
+    cleanups.push(slot);
+
+    const settle = (status: 'ok' | 'failed', latencyMs: number | null): void => {
+      if (slot.settled) return;
+      slot.settled = true;
+      closeSlotSocket(slot, status === 'ok');
+      if (cancelled) return;
+      items[index].status = status;
+      items[index].latencyMs = latencyMs;
+      emit();
+    };
+
+    const startedAt = now();
+    let ws: WebSocketLike;
+    try {
+      ws = factory(url);
+      ws.binaryType = 'arraybuffer';
+    } catch {
+      settle('failed', null);
+      return;
+    }
+
+    slot.ws = ws;
+    const parser = new MqttPacketParser();
+    const clientId = `${prefix}_${index}`.slice(0, 23);
+
+    slot.timer = globalThis.setTimeout(() => {
+      slot.timer = null;
+      settle('failed', null);
+    }, timeoutMs);
+
+    ws.onopen = () => {
+      if (cancelled || slot.settled || slot.ws !== ws) return;
+      try {
+        ws.send(encodeConnectPacket(clientId, 15));
+      } catch {
+        settle('failed', null);
+      }
+    };
+
+    ws.onmessage = (ev) => {
+      if (cancelled || slot.settled || slot.ws !== ws) return;
+      const bytes = toUint8(ev.data);
+      if (!bytes) return;
+
+      let packets: MqttDecodedPacket[];
+      try {
+        packets = parser.feed(bytes);
+      } catch {
+        settle('failed', null);
+        return;
+      }
+
+      for (const pkt of packets) {
+        if (pkt.type === 'connack') {
+          if (pkt.returnCode === 0) {
+            const elapsed = Math.max(1, Math.round(now() - startedAt));
+            settle('ok', elapsed);
+          } else {
+            settle('failed', null);
+          }
+          return;
+        }
+      }
+    };
+
+    ws.onerror = () => {
+      if (cancelled || slot.settled || slot.ws !== ws) return;
+      settle('failed', null);
+    };
+
+    ws.onclose = () => {
+      if (cancelled || slot.settled || slot.ws !== ws) return;
+      settle('failed', null);
+    };
+  });
+
+  return {
+    cancel: () => {
+      if (cancelled) return;
+      cancelled = true;
+      for (const slot of cleanups) {
+        slot.settled = true;
+        closeSlotSocket(slot, false);
+      }
+    },
+  };
 }
