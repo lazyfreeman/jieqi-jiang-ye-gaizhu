@@ -69,6 +69,7 @@ import {
 import { buildCapturedDisplayItems } from './ui/captureDisplay';
 import { computeMoveDurationMs, sampleMoveAnimationFrame } from './ui/moveAnimation';
 import { sound } from './ui/sound';
+import { initToySafeArea } from './ui/safeArea';
 import { DEFAULT_MAX_RECORDS, fetchToyUserInfo, gameRecordRepo } from './storage/bilibiliCloud';
 import {
   createGameRecord,
@@ -6012,6 +6013,18 @@ gameRecordRepo.subscribe(() => {
   }
 });
 
+const toySafeArea = initToySafeArea();
+void toySafeArea.sync();
+if (typeof window !== 'undefined') {
+  window.addEventListener(
+    'beforeunload',
+    () => {
+      toySafeArea.destroy();
+    },
+    { once: true }
+  );
+}
+
 render();
 void gameRecordRepo.loadIndex().finally(() => {
   maybeAutoShowUpdateNotice(true);
@@ -6021,6 +6034,7 @@ window.addEventListener(
   'load',
   () => {
     hasWindowLoaded = true;
+    void toySafeArea.sync();
     void gameRecordRepo.loadIndex().finally(() => {
       maybeAutoShowUpdateNotice(true);
     });

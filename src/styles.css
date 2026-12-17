@@ -37,6 +37,14 @@
 
   --font-serif: 'STKaiti', 'KaiTi', 'Kaiti SC', 'Songti SC', 'SimSun', serif;
   --font-sans: -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', sans-serif;
+
+  /* B站 Toy App 容器安全区与可用视口（默认回退到浏览器 env() / dvw / dvh，App 内由 SDK 实时同步） */
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-right: env(safe-area-inset-right, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --safe-left: env(safe-area-inset-left, 0px);
+  --app-vw: 100dvw;
+  --app-vh: 100dvh;
 }
 
 * {
@@ -177,26 +185,38 @@ body {
 .game-shell {
   max-width: none;
   width: 100%;
-  min-height: 100dvh;
-  padding: clamp(8px, 1.1dvh, 16px) clamp(8px, 1.2dvw, 20px);
+  min-height: var(--app-vh);
+  --shell-pad-top: clamp(8px, 1.1dvh, 16px);
+  --shell-pad-bottom: clamp(8px, 1.1dvh, 16px);
+  --shell-pad-x: clamp(8px, 1.2dvw, 20px);
+  padding:
+    calc(var(--safe-top) + var(--shell-pad-top))
+    calc(var(--safe-right) + var(--shell-pad-x))
+    calc(var(--safe-bottom) + var(--shell-pad-bottom))
+    calc(var(--safe-left) + var(--shell-pad-x));
   justify-content: center;
   align-items: center;
   --stage-gap: clamp(6px, 0.9dvh, 14px);
   --topbar-h: clamp(34px, 4.4dvh, 60px);
   --strip-h: clamp(26px, 3.6dvh, 46px);
   --stage-chrome-h: calc(
-    var(--topbar-h) + var(--strip-h) * 2 + var(--stage-gap) * 3 + clamp(20px, 2.6dvh, 40px)
+    var(--topbar-h) + var(--strip-h) * 2 + var(--stage-gap) * 3 +
+    var(--safe-top) + var(--safe-bottom) + var(--shell-pad-top) + var(--shell-pad-bottom) + 8px
   );
   --board-max-w: max(
     260px,
-    min(calc(100dvw - clamp(16px, 2.4dvw, 40px)), calc((100dvh - var(--stage-chrome-h)) * 0.9))
+    min(
+      calc(var(--app-vw) - var(--safe-left) - var(--safe-right) - var(--shell-pad-x) * 2),
+      calc((var(--app-vh) - var(--stage-chrome-h)) * 0.9)
+    )
   );
 }
 
 .game-shell.has-rule-warning,
 .game-shell.has-top-banner {
   --stage-chrome-h: calc(
-    var(--topbar-h) + var(--strip-h) * 2 + var(--stage-gap) * 4 + clamp(58px, 7dvh, 96px)
+    var(--topbar-h) + var(--strip-h) * 2 + var(--stage-gap) * 4 +
+    var(--safe-top) + var(--safe-bottom) + var(--shell-pad-top) + var(--shell-pad-bottom) + clamp(46px, 5.8dvh, 72px)
   );
 }
 
@@ -1418,9 +1438,13 @@ body {
 .home-shell {
   width: 100%;
   max-width: clamp(680px, 66dvw, 1080px);
-  min-height: 100dvh;
+  min-height: var(--app-vh);
   margin: 0 auto;
-  padding: clamp(20px, 3dvh, 40px) clamp(14px, 2dvw, 28px) clamp(26px, 3.6dvh, 48px);
+  padding:
+    calc(var(--safe-top) + clamp(16px, 2.6dvh, 40px))
+    calc(var(--safe-right) + clamp(14px, 2dvw, 28px))
+    calc(var(--safe-bottom) + clamp(24px, 3.4dvh, 48px))
+    calc(var(--safe-left) + clamp(14px, 2dvw, 28px));
   display: flex;
   flex-direction: column;
   justify-content: center;
@@ -1744,7 +1768,7 @@ body {
 .home-toast {
   position: fixed;
   left: 50%;
-  bottom: 24px;
+  bottom: calc(var(--safe-bottom) + 24px);
   transform: translateX(-50%);
   padding: 9px 18px;
   border-radius: 999px;
@@ -1767,14 +1791,18 @@ body {
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 16px;
+  padding:
+    calc(var(--safe-top) + 14px)
+    calc(var(--safe-right) + 14px)
+    calc(var(--safe-bottom) + 14px)
+    calc(var(--safe-left) + 14px);
   z-index: 50;
 }
 
 .modal-box {
   width: 100%;
   max-width: 440px;
-  max-height: calc(100dvh - 32px);
+  max-height: calc(var(--app-vh) - var(--safe-top) - var(--safe-bottom) - 28px);
   overflow-y: auto;
   background: var(--surface-ivory);
   border: 1px solid var(--border-warm-strong);
@@ -2145,7 +2173,9 @@ body {
 /* 移动端适配（B站 App 竖屏 WebView 重点优化） */
 @media (max-width: 860px) {
   .game-shell {
-    padding: 8px 8px 10px;
+    --shell-pad-top: 8px;
+    --shell-pad-bottom: 10px;
+    --shell-pad-x: 8px;
   }
 
   .rule-warning-banner {
@@ -2163,7 +2193,11 @@ body {
 
 @media (max-width: 640px) {
   .home-shell {
-    padding: 20px 12px 26px;
+    padding:
+      calc(var(--safe-top) + 12px)
+      calc(var(--safe-right) + 12px)
+      calc(var(--safe-bottom) + 20px)
+      calc(var(--safe-left) + 12px);
     gap: 16px;
   }
 
@@ -3039,7 +3073,9 @@ body {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  max-height: min(54dvh, 430px);
+  flex: 1 1 auto;
+  min-height: 140px;
+  max-height: min(50dvh, 430px);
   overflow-y: auto;
   padding-right: 2px;
 }
@@ -3263,7 +3299,8 @@ body {
 .replay-shell {
   --replay-ctrl-h: clamp(86px, 11.5dvh, 112px);
   --stage-chrome-h: calc(
-    var(--topbar-h) + var(--strip-h) * 2 + var(--replay-ctrl-h) + var(--stage-gap) * 4 + clamp(18px, 2.2dvh, 32px)
+    var(--topbar-h) + var(--strip-h) * 2 + var(--replay-ctrl-h) + var(--stage-gap) * 4 +
+    var(--safe-top) + var(--safe-bottom) + var(--shell-pad-top) + var(--shell-pad-bottom) + 8px
   );
 }
 
