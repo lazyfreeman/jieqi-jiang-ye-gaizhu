@@ -23,7 +23,6 @@ import {
   getGameVariant,
   getLegalMovesForPiece,
   getPseudoLegalMovesForPiece,
-  getRemainingHiddenPool,
   getRuleWarning,
   oppositeSide,
   PIECE_LABELS,
@@ -70,6 +69,14 @@ import { buildCapturedDisplayItems } from './ui/captureDisplay';
 import { computeMoveDurationMs, sampleMoveAnimationFrame } from './ui/moveAnimation';
 import { sound } from './ui/sound';
 import { initToySafeArea } from './ui/safeArea';
+import {
+  buildBottomGameMenuItems,
+  GAME_VARIANT_PRESETS,
+  getVariantPreset,
+  isValidGameVariant,
+  loadHomePreferences,
+  saveHomePreferences,
+} from './ui/variantPresets';
 import { DEFAULT_MAX_RECORDS, fetchToyUserInfo, gameRecordRepo } from './storage/bilibiliCloud';
 import {
   createGameRecord,
@@ -164,6 +171,13 @@ type ConfirmDialogState =
     message: string;
     confirmLabel: string;
     confirmTone: 'danger';
+  }
+  | {
+    kind: 'online_disconnect';
+    title: string;
+    message: string;
+    confirmLabel: string;
+    confirmTone: 'danger';
   };
 
 type OnlineConnectMethod = 'room' | 'manual';
@@ -179,6 +193,7 @@ interface OnlineStoreState {
   method: OnlineConnectMethod;
   tab: P2PRole;
   modalIntent: 'new' | 'resume';
+  editingConfig: boolean;
   hostSideChoice: Side;
   hostVariantChoice: GameVariant;
   hostSide: Side;
@@ -206,10 +221,11 @@ interface OnlineStoreState {
 
 interface AppStore {
   view: AppView;
+  homeModeTab: GameMode;
   mode: GameMode;
   variant: GameVariant;
   difficulty: AiDifficulty;
-  pveSide: Side; // 首页人机卡片选择的执棋方
+  pveSide: Side; // 首页人机配置选择的执棋方
   humanSide: Side; // 当前人机/联机对局本地玩家实际执棋方
   flippedView: boolean;
   initialState: GameState;
@@ -221,9 +237,8 @@ interface AppStore {
   blockedTargets: Coord[];
   targetRisks: Map<string, MoveCaptureRisk>;
   inspectedThreat: InspectedThreat | null;
-  captureHintEnabled: boolean;
   aiThinking: boolean;
-  showMenu: boolean;
+  showBottomMenu: boolean;
   showRulesModal: boolean;
   showUpdateNoticeModal: boolean;
   showVictoryModal: boolean;
@@ -241,55 +256,17 @@ interface AppStore {
   replay: ReplayStoreState | null;
 }
 
-const CAPTURE_HINT_STORAGE_KEY = 'jieqi_capture_hint';
-const VARIANT_STORAGE_KEY = 'jieqi_variant';
-
-function loadCaptureHintEnabled(): boolean {
-  try {
-    const raw = window.localStorage.getItem(CAPTURE_HINT_STORAGE_KEY);
-    if (raw === '0' || raw === 'false') return false;
-    return true;
-  } catch {
-    return true;
-  }
-}
-
-function saveCaptureHintEnabled(enabled: boolean): void {
-  try {
-    window.localStorage.setItem(CAPTURE_HINT_STORAGE_KEY, enabled ? '1' : '0');
-  } catch {
-    // 忽略隐私模式等存储异常
-  }
-}
-
-function loadGameVariant(): GameVariant {
-  try {
-    const raw = window.localStorage.getItem(VARIANT_STORAGE_KEY);
-    if (raw === 'faction') return 'faction';
-    return 'mixed';
-  } catch {
-    return 'mixed';
-  }
-}
-
-function saveGameVariant(variant: GameVariant): void {
-  try {
-    window.localStorage.setItem(VARIANT_STORAGE_KEY, variant);
-  } catch {
-    // 忽略隐私模式等存储异常
-  }
-}
-
-const initialVariant = loadGameVariant();
-const initialGameState = createInitialState(Math.random, initialVariant);
+const initialHomePrefs = loadHomePreferences();
+const initialGameState = createInitialState(Math.random, initialHomePrefs.variant);
 
 const store: AppStore = {
   view: 'home',
+  homeModeTab: initialHomePrefs.homeModeTab,
   mode: 'pve',
-  variant: initialVariant,
-  difficulty: 'medium',
-  pveSide: 'red',
-  humanSide: 'red',
+  variant: initialHomePrefs.variant,
+  difficulty: initialHomePrefs.difficulty,
+  pveSide: initialHomePrefs.pveSide,
+  humanSide: initialHomePrefs.pveSide,
   flippedView: false,
   initialState: initialGameState,
   gameStartedAt: new Date().toISOString(),
@@ -300,9 +277,8 @@ const store: AppStore = {
   blockedTargets: [],
   targetRisks: new Map(),
   inspectedThreat: null,
-  captureHintEnabled: loadCaptureHintEnabled(),
   aiThinking: false,
-  showMenu: false,
+  showBottomMenu: false,
   showRulesModal: false,
   showUpdateNoticeModal: false,
   showVictoryModal: false,
@@ -319,10 +295,11 @@ const store: AppStore = {
     method: 'room',
     tab: 'host',
     modalIntent: 'new',
-    hostSideChoice: 'red',
-    hostVariantChoice: initialVariant,
+    editingConfig: false,
+    hostSideChoice: initialHomePrefs.onlineHostSide,
+    hostVariantChoice: initialHomePrefs.variant,
     hostSide: 'red',
-    variant: initialVariant,
+    variant: initialHomePrefs.variant,
     role: 'host',
     status: 'idle',
     busy: false,
@@ -451,8 +428,18 @@ function clearSelection(): void {
   store.inspectedThreat = null;
 }
 
+function persistHomePreferences(): void {
+  saveHomePreferences({
+    homeModeTab: store.homeModeTab,
+    variant: store.variant,
+    pveSide: store.pveSide,
+    difficulty: store.difficulty,
+    onlineHostSide: store.online.hostSideChoice,
+  });
+}
+
 function refreshSelectionTargetRisks(): void {
-  if (!store.captureHintEnabled || !store.selected) {
+  if (!store.selected) {
     store.targetRisks = new Map();
     return;
   }
@@ -745,6 +732,7 @@ function resetOnlineSession(keepTab = true, notifyPeer = true): void {
     method: keepTab ? prevMethod : 'room',
     tab: keepTab ? prevTab : 'host',
     modalIntent: 'new',
+    editingConfig: false,
     hostSideChoice: keepTab ? prevHostSideChoice : 'red',
     hostVariantChoice: keepTab ? prevHostVariantChoice : store.variant,
     hostSide: 'red',
@@ -985,7 +973,7 @@ function enterReplayView(
   const defaultFlipped =
     (record.mode === 'pve' || record.mode === 'online') && record.humanSide === 'black';
 
-  store.showMenu = false;
+  store.showBottomMenu = false;
   store.showVictoryModal = false;
   store.records.showModal = false;
   store.replay = {
@@ -1022,7 +1010,7 @@ function exitReplayView(): void {
 }
 
 function openRecordsModal(): void {
-  store.showMenu = false;
+  store.showBottomMenu = false;
   store.showVictoryModal = false;
   store.records.showModal = true;
   render();
@@ -1413,7 +1401,7 @@ function resetGame(): void {
   store.state = freshState;
   store.undoStack = [];
   clearSelection();
-  store.showMenu = false;
+  store.showBottomMenu = false;
   store.showVictoryModal = false;
   store.lastSpawnedPalaceSide = null;
   store.lastFlippedCoord = null;
@@ -1445,7 +1433,7 @@ function startOnlineMatch(
   store.state = freshState;
   store.undoStack = [];
   clearSelection();
-  store.showMenu = false;
+  store.showBottomMenu = false;
   store.showVictoryModal = false;
   store.showOnlineModal = false;
   stopBrokerProbe();
@@ -1455,6 +1443,7 @@ function startOnlineMatch(
   store.ruleWarning = null;
   store.pvpDrawOfferBy = null;
   store.confirmDialog = null;
+  store.online.editingConfig = false;
   store.online.hostSide = hostSide;
   store.online.variant = variant;
   store.online.seed = seed;
@@ -1497,7 +1486,7 @@ function resumeOnlineMatchFromSnapshot(
   store.undoStack = replayed.undoStack;
   store.ruleWarning = getRuleWarning(replayed.state);
   clearSelection();
-  store.showMenu = false;
+  store.showBottomMenu = false;
   store.showVictoryModal = false;
   store.showOnlineModal = false;
   stopBrokerProbe();
@@ -1506,6 +1495,7 @@ function resumeOnlineMatchFromSnapshot(
   store.animateLastMove = false;
   store.pvpDrawOfferBy = null;
   store.confirmDialog = null;
+  store.online.editingConfig = false;
   store.online.hostSide = msg.hostSide;
   store.online.variant = variant;
   store.online.seed = msg.seed;
@@ -1573,7 +1563,7 @@ function applyResignState(resigningSide: Side): void {
   store.state = next;
   store.ruleWarning = null;
   clearSelection();
-  store.showMenu = false;
+  store.showBottomMenu = false;
   store.confirmDialog = null;
   store.pvpDrawOfferBy = null;
   store.online.pendingOutgoing = null;
@@ -1591,7 +1581,7 @@ function applyAgreedDrawState(): void {
   store.state = next;
   store.ruleWarning = null;
   clearSelection();
-  store.showMenu = false;
+  store.showBottomMenu = false;
   store.confirmDialog = null;
   store.pvpDrawOfferBy = null;
   store.online.pendingOutgoing = null;
@@ -1932,6 +1922,7 @@ async function handleCreateHostOffer(): Promise<void> {
   const hostSide = intent === 'resume' ? store.humanSide : store.online.hostSideChoice;
 
   store.online.busy = true;
+  store.online.editingConfig = false;
   store.online.errorMessage = null;
   store.online.generatedCode = '';
   store.online.inputCode = '';
@@ -2035,6 +2026,7 @@ function handleCreateHostRoom(): void {
   store.online.roomCode = code;
   store.online.status = 'signaling';
   store.online.busy = true;
+  store.online.editingConfig = false;
   store.online.readyBrokers = 0;
   store.online.errorMessage = null;
   render();
@@ -2089,6 +2081,7 @@ function handleJoinRoomByCode(): void {
   store.online.roomInput = code;
   store.online.status = 'signaling';
   store.online.busy = true;
+  store.online.editingConfig = false;
   store.online.readyBrokers = 0;
   store.online.errorMessage = null;
   render();
@@ -2132,7 +2125,7 @@ function handleOnlineDrawRequest(): void {
     return;
   }
   store.online.pendingOutgoing = 'draw';
-  store.showMenu = false;
+  store.showBottomMenu = false;
   render();
   showToast('已向对方发出求和请求');
 }
@@ -2162,7 +2155,7 @@ function canResign(): boolean {
 
 function handleOfferDraw(): void {
   if (!canOfferDraw()) return;
-  store.showMenu = false;
+  store.showBottomMenu = false;
 
   if (store.mode === 'online') {
     store.confirmDialog = {
@@ -2198,7 +2191,7 @@ function handlePvpDrawRespond(accepted: boolean): void {
 
 function handleRequestResign(): void {
   if (!canResign()) return;
-  store.showMenu = false;
+  store.showBottomMenu = false;
   const resigningSide = store.mode === 'pvp' ? store.state.turn : store.humanSide;
   const message =
     store.mode === 'online'
@@ -2245,6 +2238,29 @@ function sendOnlineUndoRequest(): void {
   showToast('已发送悔棋请求，等待对方同意');
 }
 
+function handleRequestOnlineDisconnect(): void {
+  store.showBottomMenu = false;
+  const isLiveOngoing =
+    store.mode === 'online' &&
+    store.online.status === 'connected' &&
+    !store.state.winner &&
+    !store.state.draw;
+  if (isLiveOngoing) {
+    store.confirmDialog = {
+      kind: 'online_disconnect',
+      title: '确认断开联机',
+      message: '当前对局尚未结束，确定断开好友联机并返回首页吗？',
+      confirmLabel: '断开联机',
+      confirmTone: 'danger',
+    };
+    render();
+    return;
+  }
+  resetOnlineSession(true, true);
+  goHome();
+  showToast('已断开联机');
+}
+
 function handleConfirmDialogAccept(): void {
   const dialog = store.confirmDialog;
   if (!dialog) return;
@@ -2257,6 +2273,13 @@ function handleConfirmDialogAccept(): void {
       const snap = gameRecordRepo.getStatusSnapshot();
       showToast(res.deletedFromCloud ? '已从云存档删除该局棋谱' : snap.message);
     });
+    return;
+  }
+
+  if (dialog.kind === 'online_disconnect') {
+    resetOnlineSession(true, true);
+    goHome();
+    showToast('已断开联机');
     return;
   }
 
@@ -2379,7 +2402,7 @@ function startMode(mode: GameMode): void {
   } else {
     store.flippedView = false;
   }
-  store.showMenu = false;
+  store.showBottomMenu = false;
   store.pvpDrawOfferBy = null;
   store.confirmDialog = null;
   resetGame();
@@ -2387,7 +2410,7 @@ function startMode(mode: GameMode): void {
 
 function resumeGame(): void {
   clearToast();
-  store.showMenu = false;
+  store.showBottomMenu = false;
   store.showOnlineModal = false;
   stopBrokerProbe();
   store.view = 'game';
@@ -2401,7 +2424,7 @@ function goHome(): void {
   cancelActiveMoveAnimation(false);
   clearToast();
   clearSelection();
-  store.showMenu = false;
+  store.showBottomMenu = false;
   store.showVictoryModal = false;
   store.pvpDrawOfferBy = null;
   store.confirmDialog = null;
@@ -2601,7 +2624,7 @@ function executeMove(from: Coord, to: Coord, source: 'local' | 'remote' = 'local
   store.animateLastMove = true;
   clearVictoryModalTimer();
   if (next.winner || next.draw) {
-    store.showMenu = false;
+    store.showBottomMenu = false;
     autoSaveFinishedGameIfNeeded(next);
     scheduleVictoryModal();
   }
@@ -2968,7 +2991,7 @@ function getActiveThreatVisual(
       };
     }
   }
-  if (store.captureHintEnabled && store.selected && isHumanTurn() && !store.aiThinking) {
+  if (store.selected && isHumanTurn() && !store.aiThinking) {
     const hit = threatenedPieces.find(
       (t) => t.coord.row === store.selected!.row && t.coord.col === store.selected!.col
     );
@@ -3340,9 +3363,7 @@ function renderBoardCells(
               : `提示：走此步将触发${triggerMove.reason}`;
           inner += `<span class="rep-target-dot ${badgeClass}" title="${badgeTitle}">${badgeChar}</span>`;
         } else {
-          const risk = store.captureHintEnabled
-            ? store.targetRisks.get(coordKey({ row: r, col: c }))
-            : undefined;
+          const risk = store.targetRisks.get(coordKey({ row: r, col: c }));
           if (piece) {
             const isOwnDarkTarget = !piece.revealed && piece.slotSide === state.turn;
             inner += `<span class="capture-ring${isOwnDarkTarget ? ' own-dark' : ''}"></span>`;
@@ -3461,41 +3482,7 @@ function renderCaptureStrip(position: 'top' | 'bottom', state: GameState): strin
     .join('');
 
   const stripActionsHtml =
-    position === 'bottom'
-      ? `
-      <div class="strip-actions">
-        <button
-          type="button"
-          class="undo-btn strip-action-btn"
-          data-action="undo"
-          ${!canUndo() ? 'disabled' : ''}
-          aria-label="悔棋"
-          title="悔棋 (Ctrl+Z)"
-        >悔棋</button>
-        ${store.mode !== 'pve'
-        ? `
-          <button
-            type="button"
-            class="undo-btn strip-action-btn"
-            data-action="offer-draw"
-            ${!canOfferDraw() ? 'disabled' : ''}
-            aria-label="提和"
-            title="提议和棋"
-          >提和</button>
-        `
-        : ''
-      }
-        <button
-          type="button"
-          class="undo-btn strip-action-btn danger"
-          data-action="request-resign"
-          ${!canResign() ? 'disabled' : ''}
-          aria-label="认输"
-          title="认输"
-        >认输</button>
-      </div>
-    `
-      : '';
+    position === 'bottom' ? renderBottomGameMenu() : '';
 
   return `
     <div class="capture-strip pos-${position}">
@@ -3518,105 +3505,103 @@ function renderBackIconSvg(): string {
   `;
 }
 
-function renderMenuIconSvg(isOpen: boolean): string {
-  if (isOpen) {
-    return `
-      <svg width="17" height="17" viewBox="0 0 18 18" fill="none" aria-hidden="true">
-        <path d="M4.5 4.5L13.5 13.5M13.5 4.5L4.5 13.5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+function renderBottomMenuChevronSvg(isOpen: boolean): string {
+  return isOpen
+    ? `
+      <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+        <path d="M4.2 6.4L8 10.2L11.8 6.4" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+      </svg>
+    `
+    : `
+      <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+        <path d="M4.2 9.6L8 5.8L11.8 9.6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
       </svg>
     `;
-  }
+}
+
+function renderBottomGameMenu(): string {
+  const items = buildBottomGameMenuItems({
+    mode: store.mode,
+    canUndo: canUndo(),
+    canOfferDraw: canOfferDraw(),
+    canResign: canResign(),
+    onlineStatus: store.online.status,
+  });
+
+  const menuHtml = store.showBottomMenu
+    ? `
+      <div class="menu-backdrop" data-action="close-bottom-menu"></div>
+      <div class="bottom-action-menu" role="menu" aria-label="对局操作">
+        ${items
+          .map(
+            (item) => `
+              ${item.dividerBefore ? '<div class="bottom-menu-divider" role="separator"></div>' : ''}
+              <button
+                type="button"
+                class="bottom-menu-item ${item.tone === 'danger' ? 'danger' : ''}"
+                role="menuitem"
+                data-action="${item.action}"
+                ${item.disabled ? 'disabled' : ''}
+                ${item.title ? `title="${escapeHtml(item.title)}"` : ''}
+              >${escapeHtml(item.label)}</button>
+            `
+          )
+          .join('')}
+      </div>
+    `
+    : '';
+
   return `
-    <svg width="17" height="17" viewBox="0 0 18 18" fill="none" aria-hidden="true">
-      <path d="M3 5H15M3 9H15M3 13H15" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
-    </svg>
+    <div class="bottom-menu-anchor">
+      <button
+        type="button"
+        class="undo-btn bottom-menu-trigger ${store.showBottomMenu ? 'open' : ''}"
+        data-action="toggle-bottom-menu"
+        aria-label="对局操作菜单"
+        aria-expanded="${store.showBottomMenu ? 'true' : 'false'}"
+        aria-haspopup="menu"
+        title="对局操作"
+      >
+        <span>操作</span>
+        ${renderBottomMenuChevronSvg(store.showBottomMenu)}
+      </button>
+      ${menuHtml}
+    </div>
   `;
 }
 
-function renderActionMenu(state: GameState): string {
-  if (!store.showMenu) return '';
-  const pool = getRemainingHiddenPool(state);
-  const currentVariant = getGameVariant(state);
-  const currentVariantText = variantName(currentVariant);
-
-  if (store.mode === 'online') {
-    const isConnected = store.online.status === 'connected';
-    const isOver = Boolean(state.winner || state.draw);
-    const connText = isConnected ? 'P2P 已连接' : '连接已断开';
-    const roomMeta =
-      store.online.method === 'room' && store.online.roomCode
-        ? ` · 房间 ${store.online.roomCode}`
-        : '';
-
-    return `
-      <div class="menu-backdrop" data-action="close-menu"></div>
-      <div class="action-menu" role="menu">
-        <div class="action-menu-meta">联机${roomMeta} · ${currentVariantText} · ${connText} · 第 ${state.moveCount} 步 · 余暗子 ${pool.total}</div>
-        <button type="button" class="action-menu-item" role="menuitem" data-action="flip-view">翻转棋盘</button>
-        ${isOver
-        ? `<button type="button" class="action-menu-item primary" role="menuitem" data-action="online-rematch" ${isConnected ? '' : 'disabled'}>再来一局</button>`
-        : ''
-      }
-        <div class="action-menu-divider"></div>
-        <button type="button" class="action-menu-item" role="menuitem" data-action="toggle-capture-hint">${store.captureHintEnabled ? '吃子提示：开' : '吃子提示：关'}</button>
-        <button type="button" class="action-menu-item" role="menuitem" data-action="toggle-sound">${sound.enabled ? '音效：开' : '音效：关'}</button>
-        <button type="button" class="action-menu-item" role="menuitem" data-action="open-records">历史棋谱</button>
-        <button type="button" class="action-menu-item" role="menuitem" data-action="open-rules">玩法规则</button>
-        <div class="action-menu-divider"></div>
-        <button type="button" class="action-menu-item" role="menuitem" data-action="online-disconnect">断开联机</button>
-        <button type="button" class="action-menu-item" role="menuitem" data-action="go-home">返回首页</button>
-      </div>
-    `;
-  }
-
+function renderVariantCardGrid(
+  selectedVariant: GameVariant,
+  action: 'select-variant' | 'online-select-variant',
+  options?: { compact?: boolean; disabled?: boolean }
+): string {
+  const compact = options?.compact ?? false;
+  const disabled = options?.disabled ?? false;
   return `
-    <div class="menu-backdrop" data-action="close-menu"></div>
-    <div class="action-menu" role="menu">
-      <div class="action-menu-meta">${currentVariantText} · 第 ${state.moveCount} 步 · 余暗子 ${pool.total}</div>
-      <button type="button" class="action-menu-item" role="menuitem" data-action="flip-view">翻转棋盘</button>
-      <button type="button" class="action-menu-item primary" role="menuitem" data-action="restart">重新开始</button>
-      <div class="action-menu-divider"></div>
-      <div class="action-menu-row">
-        <span class="action-menu-label">玩法</span>
-        <div class="seg-group" role="group" aria-label="游戏玩法">
-          <button type="button" class="seg-btn ${store.variant === 'mixed' ? 'active' : ''}" data-action="menu-variant-mixed">全盘混洗</button>
-          <button type="button" class="seg-btn ${store.variant === 'faction' ? 'active' : ''}" data-action="menu-variant-faction">阵营分洗</button>
-        </div>
-      </div>
-      <div class="action-menu-row">
-        <span class="action-menu-label">模式</span>
-        <div class="seg-group" role="group" aria-label="对战模式">
-          <button type="button" class="seg-btn ${store.mode === 'pve' ? 'active' : ''}" data-action="mode-pve">人机</button>
-          <button type="button" class="seg-btn ${store.mode === 'pvp' ? 'active' : ''}" data-action="mode-pvp">双人</button>
-        </div>
-      </div>
-      ${store.mode === 'pve'
-      ? `
-        <div class="action-menu-row">
-          <span class="action-menu-label">执棋</span>
-          <div class="seg-group" role="group" aria-label="选择执红或执黑">
-            <button type="button" class="seg-btn ${store.humanSide === 'red' ? 'active side-red' : ''}" data-action="side-red">执红</button>
-            <button type="button" class="seg-btn ${store.humanSide === 'black' ? 'active side-black' : ''}" data-action="side-black">执黑</button>
-          </div>
-        </div>
-        <div class="action-menu-row">
-          <span class="action-menu-label">难度</span>
-          <div class="seg-group" role="group" aria-label="AI难度">
-            <button type="button" class="seg-btn ${store.difficulty === 'easy' ? 'active' : ''}" data-action="diff-easy">入门</button>
-            <button type="button" class="seg-btn ${store.difficulty === 'medium' ? 'active' : ''}" data-action="diff-medium">进阶</button>
-            <button type="button" class="seg-btn ${store.difficulty === 'hard' ? 'active' : ''}" data-action="diff-hard">高手</button>
-            <button type="button" class="seg-btn ${store.difficulty === 'master' ? 'active' : ''}" data-action="diff-master">大师</button>
-          </div>
-        </div>
-      `
-      : ''
-    }
-      <button type="button" class="action-menu-item" role="menuitem" data-action="toggle-capture-hint">${store.captureHintEnabled ? '吃子提示：开' : '吃子提示：关'}</button>
-      <button type="button" class="action-menu-item" role="menuitem" data-action="toggle-sound">${sound.enabled ? '音效：开' : '音效：关'}</button>
-      <button type="button" class="action-menu-item" role="menuitem" data-action="open-records">历史棋谱</button>
-      <div class="action-menu-divider"></div>
-      <button type="button" class="action-menu-item" role="menuitem" data-action="open-rules">玩法规则</button>
-      <button type="button" class="action-menu-item" role="menuitem" data-action="go-home">返回首页</button>
+    <div class="variant-card-grid ${compact ? 'is-compact' : ''}" role="radiogroup" aria-label="选择游戏玩法">
+      ${GAME_VARIANT_PRESETS.map((preset) => {
+        const isSelected = preset.id === selectedVariant;
+        const traitsHtml = preset.traits
+          .map((trait) => `<span class="variant-trait">${escapeHtml(trait)}</span>`)
+          .join('');
+        return `
+          <button
+            type="button"
+            class="variant-card ${isSelected ? 'active' : ''}"
+            role="radio"
+            aria-checked="${isSelected ? 'true' : 'false'}"
+            data-action="${action}"
+            data-variant="${preset.id}"
+            ${disabled ? 'disabled' : ''}
+          >
+            <span class="variant-card-head">
+              <span class="variant-card-name">${escapeHtml(preset.name)}</span>
+              <span class="variant-card-check" aria-hidden="true">${isSelected ? '✓' : ''}</span>
+            </span>
+            <span class="variant-trait-list">${traitsHtml}</span>
+          </button>
+        `;
+      }).join('')}
     </div>
   `;
 }
@@ -3625,16 +3610,16 @@ function renderRulesModal(): string {
   if (!store.showRulesModal) return '';
   const activeVariant =
     store.view === 'game' ? getGameVariant(store.state) : store.variant;
-  const isFaction = activeVariant === 'faction';
+  const presetsListHtml = GAME_VARIANT_PRESETS.map((preset) => {
+    const currentTag = preset.id === activeVariant ? '（当前）' : '';
+    return `<br/>· <strong>${escapeHtml(preset.name)}${currentTag}</strong>：${escapeHtml(preset.detail)}`;
+  }).join('');
   return `
     <div class="modal-backdrop" data-action="close-rules">
       <div class="modal-box rules-modal" data-stop-prop="true">
         <h2>动态九宫揭棋 · 玩法规则</h2>
         <ul class="rules-core-list">
-          <li><strong>两种玩法</strong>：
-            <br/>· <strong>全盘混洗${!isFaction ? '（当前）' : ''}</strong>：32 枚棋子（含红帅黑将）全盘随机暗置，可能翻出对方卧底，且可直接吃掉场上任意暗子（含己方半场暗子）。
-            <br/>· <strong>阵营分洗${isFaction ? '（当前）' : ''}</strong>：红黑双方各自洗自己的 16 枚棋子（含红帅黑将），己方地盘只能翻出己方棋子，不可吃己方暗子，动态九宫规则完全不变。
-          </li>
+          <li><strong>玩法模式</strong>：${presetsListHtml}</li>
           <li><strong>走位翻子</strong>：暗子按初始位置走法走一步后翻开（全盘混洗下若为敌子则立即归对方所有）。</li>
           <li><strong>随机定宫</strong>：翻出红帅或黑将时，以落点为中心生成专属 3×3 九宫格（靠边角自动贴边）。</li>
           <li><strong>自由仕相</strong>：翻出的仕可全盘斜走，相可过河走田字（仍判塞象眼）。</li>
@@ -3643,7 +3628,7 @@ function renderRulesModal(): string {
           <summary>胜负与判和细则</summary>
           <ul>
             <li><strong>应将与将死</strong>：明将现身后不可送将、被将须应将；绝杀将死或困毙立即判负。</li>
-            <li><strong>暗将盲狙与误杀</strong>：吃掉敌方暗将直接获胜；全盘混洗模式下若误吃己方暗帅/暗将直接判负（阵营分洗模式无己方卧底且不可吃己方暗子）。</li>
+            <li><strong>暗将盲狙与误杀</strong>：吃掉敌方暗将直接获胜；全盘混洗模式下若误吃己方暗帅/暗将直接判负（阵营分洗模式无己方卧底且仅可吃敌方暗子）。</li>
             <li><strong>飞将照面</strong>：双将现身后同行或同列无阻隔即构成照将，不可主动走成该局面。</li>
             <li><strong>重复与自然限着</strong>：同局面三次出现时，长将或一将一捉判负（双方长打判和），长捉与普通重复判和；连续 60 回合无吃翻判和。</li>
           </ul>
@@ -3827,6 +3812,45 @@ function renderVictoryModal(state: GameState): string {
   `;
 }
 
+function renderOnlineHostConfigSection(o: OnlineStoreState, canEditSide: boolean): string {
+  const preset = getVariantPreset(o.hostVariantChoice);
+  const sideLabel = o.hostSideChoice === 'red' ? '房主执红先手' : '房主执黑后手';
+  const showEditor = canEditSide && o.editingConfig;
+  return `
+    <div class="online-config-box">
+      <div class="online-config-summary">
+        <div class="online-config-summary-text">
+          <span class="online-config-kicker">对局配置</span>
+          <span class="online-config-value">
+            <strong>${escapeHtml(preset.name)}</strong>
+            <span class="online-config-sep" aria-hidden="true">·</span>
+            <span>${sideLabel}</span>
+          </span>
+        </div>
+        ${canEditSide
+      ? `<button type="button" class="online-config-edit-btn" data-action="online-toggle-config" aria-expanded="${showEditor ? 'true' : 'false'}">${showEditor ? '收起' : '修改'}</button>`
+      : ''
+    }
+      </div>
+      ${showEditor
+      ? `
+        <div class="online-config-editor">
+          ${renderVariantCardGrid(o.hostVariantChoice, 'online-select-variant', { compact: true })}
+          <div class="online-side-row">
+            <span class="online-field-label">房主执棋</span>
+            <div class="seg-group" role="group" aria-label="选择房主执棋方">
+              <button type="button" class="seg-btn ${o.hostSideChoice === 'red' ? 'active side-red' : ''}" data-action="online-host-side-red">执红先手</button>
+              <button type="button" class="seg-btn ${o.hostSideChoice === 'black' ? 'active side-black' : ''}" data-action="online-host-side-black">执黑后手</button>
+            </div>
+          </div>
+        </div>
+      `
+      : ''
+    }
+    </div>
+  `;
+}
+
 function renderOnlineModal(): string {
   if (!store.showOnlineModal) return '';
 
@@ -3959,22 +3983,7 @@ function renderOnlineModal(): string {
         <div class="online-step-card">
           ${isResumeMode
           ? `<p class="online-hint">续盘将保留你继续执<strong>${store.humanSide === 'red' ? '红方' : '黑方'}</strong>（第 ${store.state.moveCount} 步）。</p>`
-          : `
-            <div class="online-side-row">
-              <span class="online-field-label">房主执棋</span>
-              <div class="seg-group" role="group" aria-label="选择房主执棋方">
-                <button type="button" class="seg-btn ${o.hostSideChoice === 'red' ? 'active side-red' : ''}" data-action="online-host-side-red" ${canEditSide ? '' : 'disabled'}>执红先手</button>
-                <button type="button" class="seg-btn ${o.hostSideChoice === 'black' ? 'active side-black' : ''}" data-action="online-host-side-black" ${canEditSide ? '' : 'disabled'}>执黑后手</button>
-              </div>
-            </div>
-            <div class="online-side-row">
-              <span class="online-field-label">对局玩法</span>
-              <div class="seg-group" role="group" aria-label="选择对局玩法">
-                <button type="button" class="seg-btn ${o.hostVariantChoice === 'mixed' ? 'active' : ''}" data-action="online-host-variant-mixed" ${canEditSide ? '' : 'disabled'}>全盘混洗</button>
-                <button type="button" class="seg-btn ${o.hostVariantChoice === 'faction' ? 'active' : ''}" data-action="online-host-variant-faction" ${canEditSide ? '' : 'disabled'}>阵营分洗</button>
-              </div>
-            </div>
-          `
+          : renderOnlineHostConfigSection(o, canEditSide)
         }
           ${hasActiveRoom
           ? `
@@ -4038,26 +4047,11 @@ function renderOnlineModal(): string {
       <div class="online-step-card">
         <div class="online-step-head">
           <span class="online-step-num">1</span>
-          <span class="online-step-title">${isResumeMode ? '生成续盘邀请口令' : '选择房主执棋并生成邀请口令'}</span>
+          <span class="online-step-title">${isResumeMode ? '生成续盘邀请口令' : '确认配置并生成邀请口令'}</span>
         </div>
         ${isResumeMode
         ? `<p class="online-hint">续盘将保留你继续执<strong>${store.humanSide === 'red' ? '红方' : '黑方'}</strong>（第 ${store.state.moveCount} 步）。</p>`
-        : `
-          <div class="online-side-row">
-            <span class="online-field-label">房主执棋</span>
-            <div class="seg-group" role="group" aria-label="选择房主执棋方">
-              <button type="button" class="seg-btn ${o.hostSideChoice === 'red' ? 'active side-red' : ''}" data-action="online-host-side-red" ${canEditSide ? '' : 'disabled'}>执红先手</button>
-              <button type="button" class="seg-btn ${o.hostSideChoice === 'black' ? 'active side-black' : ''}" data-action="online-host-side-black" ${canEditSide ? '' : 'disabled'}>执黑后手</button>
-            </div>
-          </div>
-          <div class="online-side-row">
-            <span class="online-field-label">对局玩法</span>
-            <div class="seg-group" role="group" aria-label="选择对局玩法">
-              <button type="button" class="seg-btn ${o.hostVariantChoice === 'mixed' ? 'active' : ''}" data-action="online-host-variant-mixed" ${canEditSide ? '' : 'disabled'}>全盘混洗</button>
-              <button type="button" class="seg-btn ${o.hostVariantChoice === 'faction' ? 'active' : ''}" data-action="online-host-variant-faction" ${canEditSide ? '' : 'disabled'}>阵营分洗</button>
-            </div>
-          </div>
-        `
+        : renderOnlineHostConfigSection(o, canEditSide)
       }
         <div class="online-btn-row">
           <button type="button" class="icon-btn primary" data-action="online-create-offer" ${o.busy ? 'disabled' : ''}>
@@ -4221,10 +4215,62 @@ function renderHomeView(): string {
       </div>
     `
     : '';
-  const variantDesc =
-    store.variant === 'faction'
-      ? '己方半场只翻己子、不可吃己方暗子、动态九宫'
-      : '己方半场可能翻出对方子、可吃己方暗子、动态九宫';
+
+  const activeTab = store.homeModeTab;
+  const modePanelHtml =
+    activeTab === 'pve'
+      ? `
+        <div class="setup-mode-panel" role="tabpanel" aria-label="人机对战参数">
+          <div class="setup-param-list">
+            <div class="setup-param-row">
+              <span class="setup-param-label">执棋</span>
+              <div class="seg-group setup-side-group" role="group" aria-label="选择执红或执黑">
+                <button type="button" class="seg-btn ${store.pveSide === 'red' ? 'active side-red' : ''}" data-action="home-side-red">执红先手</button>
+                <button type="button" class="seg-btn ${store.pveSide === 'black' ? 'active side-black' : ''}" data-action="home-side-black">执黑后手</button>
+              </div>
+            </div>
+            <div class="setup-param-row">
+              <span class="setup-param-label">AI 难度</span>
+              <div class="seg-group setup-diff-group" role="group" aria-label="选择AI难度">
+                <button type="button" class="seg-btn ${store.difficulty === 'easy' ? 'active' : ''}" data-action="diff-easy">入门</button>
+                <button type="button" class="seg-btn ${store.difficulty === 'medium' ? 'active' : ''}" data-action="diff-medium">进阶</button>
+                <button type="button" class="seg-btn ${store.difficulty === 'hard' ? 'active' : ''}" data-action="diff-hard">高手</button>
+                <button type="button" class="seg-btn ${store.difficulty === 'master' ? 'active' : ''}" data-action="diff-master">大师</button>
+              </div>
+            </div>
+          </div>
+          <div class="setup-cta-group">
+            <button type="button" class="setup-primary-btn" data-action="enter-pve">开始人机对局</button>
+          </div>
+        </div>
+      `
+      : activeTab === 'pvp'
+        ? `
+          <div class="setup-mode-panel" role="tabpanel" aria-label="双人同屏参数">
+            <p class="setup-mode-note">红黑双方在同一设备上轮流执棋，红方先手。</p>
+            <div class="setup-cta-group">
+              <button type="button" class="setup-primary-btn" data-action="enter-pvp">开始双人对局</button>
+            </div>
+          </div>
+        `
+        : `
+          <div class="setup-mode-panel" role="tabpanel" aria-label="好友联机参数">
+            <div class="setup-param-list">
+              <div class="setup-param-row">
+                <span class="setup-param-label">房主执棋</span>
+                <div class="seg-group setup-side-group" role="group" aria-label="选择房主执棋方">
+                  <button type="button" class="seg-btn ${store.online.hostSideChoice === 'red' ? 'active side-red' : ''}" data-action="online-host-side-red">执红先手</button>
+                  <button type="button" class="seg-btn ${store.online.hostSideChoice === 'black' ? 'active side-black' : ''}" data-action="online-host-side-black">执黑后手</button>
+                </div>
+              </div>
+            </div>
+            <div class="setup-cta-group is-split">
+              <button type="button" class="setup-primary-btn" data-action="enter-online-host">创建房间</button>
+              <button type="button" class="setup-secondary-btn" data-action="enter-online-guest">加入好友房间</button>
+            </div>
+            <p class="setup-mode-note">支持 6 位房间号直连与离线口令直连；加入房间将自动同步房主玩法与执棋。</p>
+          </div>
+        `;
 
   return `
     <div class="home-shell">
@@ -4239,66 +4285,23 @@ function renderHomeView(): string {
 
       ${resumeHtml}
 
-      <section class="variant-picker-card" aria-label="选择游戏玩法">
-        <div class="variant-picker-row">
-          <span class="variant-picker-label">玩法规则</span>
-          <div class="seg-group variant-seg-group" role="group" aria-label="选择游戏玩法">
-            <button type="button" class="seg-btn ${store.variant === 'mixed' ? 'active' : ''}" data-action="variant-mixed">全盘混洗</button>
-            <button type="button" class="seg-btn ${store.variant === 'faction' ? 'active' : ''}" data-action="variant-faction">阵营分洗</button>
-          </div>
-        </div>
-        <p class="variant-picker-desc">${variantDesc}</p>
-      </section>
-
-      <section class="mode-grid" aria-label="选择对战模式">
-        <div class="mode-card mode-pve" role="button" tabindex="0" data-action="enter-pve">
-          <div class="mode-card-head">
-            <span class="mode-seal ${store.pveSide}">${store.pveSide === 'red' ? '帅' : '将'}</span>
-            <div class="mode-card-titles">
-              <h2>人机对战</h2>
-              <p class="mode-desc">${store.pveSide === 'red' ? '执红先手' : '执黑后手'} · 对阵 AI</p>
-            </div>
-          </div>
-          <div class="home-diff-row" data-stop-card="true">
-            <span class="home-diff-label">执棋</span>
-            <div class="seg-group home-side-group" role="group" aria-label="选择执红或执黑">
-              <button type="button" class="seg-btn ${store.pveSide === 'red' ? 'active side-red' : ''}" data-action="home-side-red">执红先手</button>
-              <button type="button" class="seg-btn ${store.pveSide === 'black' ? 'active side-black' : ''}" data-action="home-side-black">执黑后手</button>
-            </div>
-          </div>
-          <div class="home-diff-row" data-stop-card="true">
-            <span class="home-diff-label">难度</span>
-            <div class="seg-group home-diff-group" role="group" aria-label="选择AI难度">
-              <button type="button" class="seg-btn ${store.difficulty === 'easy' ? 'active' : ''}" data-action="diff-easy">入门</button>
-              <button type="button" class="seg-btn ${store.difficulty === 'medium' ? 'active' : ''}" data-action="diff-medium">进阶</button>
-              <button type="button" class="seg-btn ${store.difficulty === 'hard' ? 'active' : ''}" data-action="diff-hard">高手</button>
-              <button type="button" class="seg-btn ${store.difficulty === 'master' ? 'active' : ''}" data-action="diff-master">大师</button>
-            </div>
-          </div>
-          <div class="mode-cta">开始对局</div>
+      <section class="setup-console" aria-label="开局配置台">
+        <div class="seg-group setup-mode-tabs" role="tablist" aria-label="选择对战模式">
+          <button type="button" class="seg-btn ${activeTab === 'pve' ? 'active' : ''}" role="tab" aria-selected="${activeTab === 'pve'}" data-action="home-tab-pve">人机对战</button>
+          <button type="button" class="seg-btn ${activeTab === 'pvp' ? 'active' : ''}" role="tab" aria-selected="${activeTab === 'pvp'}" data-action="home-tab-pvp">双人同屏</button>
+          <button type="button" class="seg-btn ${activeTab === 'online' ? 'active' : ''}" role="tab" aria-selected="${activeTab === 'online'}" data-action="home-tab-online">好友联机</button>
         </div>
 
-        <div class="mode-card mode-pvp" role="button" tabindex="0" data-action="enter-pvp">
-          <div class="mode-card-head">
-            <span class="mode-seal black">将</span>
-            <div class="mode-card-titles">
-              <h2>双人同屏</h2>
-              <p class="mode-desc">本地轮流执棋</p>
-            </div>
+        <div class="setup-section">
+          <div class="setup-section-head">
+            <span class="setup-section-label">玩法预设</span>
           </div>
-          <div class="mode-cta">开始对局</div>
+          ${renderVariantCardGrid(store.variant, 'select-variant')}
         </div>
 
-        <div class="mode-card mode-online" role="button" tabindex="0" data-action="enter-online">
-          <div class="mode-card-head">
-            <span class="mode-seal online">联</span>
-            <div class="mode-card-titles">
-              <h2>好友联机</h2>
-              <p class="mode-desc">房间号快速联机 · 支持离线口令直连</p>
-            </div>
-          </div>
-          <div class="mode-cta">创建 / 加入房间</div>
-        </div>
+        <div class="setup-divider" aria-hidden="true"></div>
+
+        ${modePanelHtml}
       </section>
 
       ${renderHomeRecordsBanner()}
@@ -5072,6 +5075,9 @@ function renderOnlineBanner(): string {
     return `
       <div class="online-banner tone-warn" role="status" aria-live="polite">
         <span class="online-banner-text">双方局面校验不一致，建议重新开局</span>
+        <div class="online-banner-actions">
+          <button type="button" class="online-banner-btn reject" data-action="online-disconnect">断开联机</button>
+        </div>
       </div>
     `;
   }
@@ -5109,10 +5115,12 @@ function renderOnlineBanner(): string {
 function renderGameView(state: GameState): string {
   const isOver = Boolean(state.winner || state.draw);
   const threatenedPieces =
-    store.captureHintEnabled && !isOver && isHumanTurn() && !store.aiThinking
+    !isOver && isHumanTurn() && !store.aiThinking
       ? getThreatenedOwnPieces(state, state.turn)
       : [];
   const threatVisual = getActiveThreatVisual(state, threatenedPieces);
+  const currentPreset = getVariantPreset(getGameVariant(state));
+  const variantTooltip = `${currentPreset.name}：${currentPreset.traits.join(' · ')}`;
   const isCheck = !isOver && state.inCheck[state.turn];
   const result = isOver ? getResultPresentation(state) : null;
   const activeWarning = isOver ? null : store.ruleWarning;
@@ -5167,26 +5175,10 @@ function renderGameView(state: GameState): string {
               class="turn-badge ${turnClass} ${isCheck ? 'in-check' : ''} ${isOver ? 'clickable' : ''}"
               ${isOver ? 'data-action="open-victory" role="button" tabindex="0" title="查看结算"' : ''}
             >${turnText}</span>
-            ${getGameVariant(state) === 'faction'
-      ? '<span class="variant-pill" title="阵营分洗：己方半场只翻己子，不可吃己方暗子，动态九宫不变">阵营分洗</span>'
-      : ''
-    }
+            <span class="variant-pill" title="${escapeHtml(variantTooltip)}">${escapeHtml(currentPreset.name)}</span>
           </div>
 
-          <div class="topbar-right">
-            <div class="menu-anchor">
-              <button
-                type="button"
-                class="nav-icon-btn ${store.showMenu ? 'open' : ''}"
-                data-action="toggle-menu"
-                aria-label="对局菜单"
-                aria-expanded="${store.showMenu ? 'true' : 'false'}"
-                aria-haspopup="menu"
-                title="对局菜单"
-              >${renderMenuIconSvg(store.showMenu)}</button>
-              ${renderActionMenu(state)}
-            </div>
-          </div>
+          <div class="topbar-spacer" aria-hidden="true"></div>
         </header>
 
         ${onlineBannerHtml}
@@ -5307,11 +5299,6 @@ document.addEventListener('click', (ev) => {
   const actionEl = target.closest<HTMLElement>('[data-action]');
   if (!actionEl) return;
 
-  // 点击难度行留白不触发整张模式卡跳转
-  if (actionEl.classList.contains('mode-card') && target.closest('[data-stop-card="true"]')) {
-    return;
-  }
-
   // 点击弹窗内部不关闭遮罩
   const action = actionEl.dataset.action;
   if (
@@ -5328,6 +5315,43 @@ document.addEventListener('click', (ev) => {
   }
 
   switch (action) {
+    case 'home-tab-pve':
+      if (store.homeModeTab !== 'pve') {
+        store.homeModeTab = 'pve';
+        persistHomePreferences();
+        render();
+      }
+      break;
+    case 'home-tab-pvp':
+      if (store.homeModeTab !== 'pvp') {
+        store.homeModeTab = 'pvp';
+        persistHomePreferences();
+        render();
+      }
+      break;
+    case 'home-tab-online':
+      if (store.homeModeTab !== 'online') {
+        store.homeModeTab = 'online';
+        persistHomePreferences();
+        render();
+      }
+      break;
+    case 'select-variant': {
+      const nextVariant = actionEl.dataset.variant;
+      if (isValidGameVariant(nextVariant) && store.variant !== nextVariant) {
+        store.variant = nextVariant;
+        if (
+          store.online.status === 'idle' ||
+          store.online.status === 'disconnected' ||
+          store.online.status === 'failed'
+        ) {
+          store.online.hostVariantChoice = nextVariant;
+        }
+        persistHomePreferences();
+        render();
+      }
+      break;
+    }
     case 'enter-pve':
       startMode('pve');
       break;
@@ -5338,9 +5362,25 @@ document.addEventListener('click', (ev) => {
       resumeGame();
       break;
     case 'enter-online':
-      store.showMenu = false;
+    case 'enter-online-host':
+    case 'enter-online-guest': {
+      store.showBottomMenu = false;
       store.showVictoryModal = false;
       store.online.modalIntent = 'new';
+      store.online.editingConfig = false;
+      store.online.errorMessage = null;
+      const targetTab: P2PRole | null =
+        action === 'enter-online-host'
+          ? 'host'
+          : action === 'enter-online-guest'
+            ? 'guest'
+            : null;
+      if (targetTab && store.online.tab !== targetTab) {
+        if (store.online.status !== 'connected' && (onlineSession || roomSignaling)) {
+          clearOnlineHandshake(false);
+        }
+        store.online.tab = targetTab;
+      }
       if (
         store.online.status === 'idle' ||
         store.online.status === 'disconnected' ||
@@ -5352,9 +5392,11 @@ document.addEventListener('click', (ev) => {
       render();
       maybeStartBrokerProbe();
       break;
+    }
     case 'online-reconnect':
-      store.showMenu = false;
+      store.showBottomMenu = false;
       store.showVictoryModal = false;
+      store.online.editingConfig = false;
       store.online.modalIntent = hasResumableOnlineMatch() ? 'resume' : 'new';
       store.online.errorMessage = null;
       if (store.online.status !== 'connected' && (onlineSession || roomSignaling)) {
@@ -5366,12 +5408,14 @@ document.addEventListener('click', (ev) => {
       break;
     case 'online-switch-new':
       store.online.modalIntent = 'new';
+      store.online.editingConfig = false;
       clearOnlineHandshake(true);
       render();
       maybeStartBrokerProbe();
       break;
     case 'close-online':
       store.showOnlineModal = false;
+      store.online.editingConfig = false;
       stopBrokerProbe();
       render();
       break;
@@ -5381,6 +5425,7 @@ document.addEventListener('click', (ev) => {
           clearOnlineHandshake(false);
         }
         store.online.method = 'room';
+        store.online.editingConfig = false;
         store.online.errorMessage = null;
         render();
         maybeStartBrokerProbe();
@@ -5393,6 +5438,7 @@ document.addEventListener('click', (ev) => {
         }
         stopBrokerProbe();
         store.online.method = 'manual';
+        store.online.editingConfig = false;
         store.online.errorMessage = null;
         render();
       }
@@ -5406,6 +5452,7 @@ document.addEventListener('click', (ev) => {
           clearOnlineHandshake(false);
         }
         store.online.tab = 'host';
+        store.online.editingConfig = false;
         store.online.errorMessage = null;
         render();
         maybeStartBrokerProbe();
@@ -5417,26 +5464,39 @@ document.addEventListener('click', (ev) => {
           clearOnlineHandshake(false);
         }
         store.online.tab = 'guest';
+        store.online.editingConfig = false;
         store.online.errorMessage = null;
         render();
         maybeStartBrokerProbe();
       }
       break;
-    case 'online-host-side-red':
-      store.online.hostSideChoice = 'red';
+    case 'online-toggle-config':
+      store.online.editingConfig = !store.online.editingConfig;
       render();
+      break;
+    case 'online-select-variant': {
+      const nextVariant = actionEl.dataset.variant;
+      if (isValidGameVariant(nextVariant)) {
+        store.online.hostVariantChoice = nextVariant;
+        store.variant = nextVariant;
+        persistHomePreferences();
+        render();
+      }
+      break;
+    }
+    case 'online-host-side-red':
+      if (store.online.hostSideChoice !== 'red') {
+        store.online.hostSideChoice = 'red';
+        persistHomePreferences();
+        render();
+      }
       break;
     case 'online-host-side-black':
-      store.online.hostSideChoice = 'black';
-      render();
-      break;
-    case 'online-host-variant-mixed':
-      store.online.hostVariantChoice = 'mixed';
-      render();
-      break;
-    case 'online-host-variant-faction':
-      store.online.hostVariantChoice = 'faction';
-      render();
+      if (store.online.hostSideChoice !== 'black') {
+        store.online.hostSideChoice = 'black';
+        persistHomePreferences();
+        render();
+      }
       break;
     case 'online-create-room':
       handleCreateHostRoom();
@@ -5455,8 +5515,7 @@ document.addEventListener('click', (ev) => {
       if (store.online.roomCode) {
         const url = buildInviteUrl(store.online.roomCode);
         if (url) {
-          const inviteVariantLabel =
-            store.online.hostVariantChoice === 'faction' ? ' · 阵营分洗' : '';
+          const inviteVariantLabel = ` · ${variantName(store.online.hostVariantChoice)}`;
           const inviteText = `来下「动态九宫揭棋${inviteVariantLabel}」！房间号：${store.online.roomCode}\n点击直接加入：${url}`;
           void copyTextToClipboard(inviteText).then((ok) => {
             showToast(ok ? '邀请链接已复制，快发给好友吧' : '自动复制失败，请手动复制房间号');
@@ -5519,143 +5578,75 @@ document.addEventListener('click', (ev) => {
       handleRespondIncoming(false);
       break;
     case 'online-disconnect':
-      resetOnlineSession(true, true);
-      store.showMenu = false;
-      goHome();
-      showToast('已断开联机');
+      handleRequestOnlineDisconnect();
       break;
     case 'go-home':
       goHome();
       break;
-    case 'toggle-menu':
-      store.showMenu = !store.showMenu;
+    case 'toggle-bottom-menu':
+      store.showBottomMenu = !store.showBottomMenu;
       render();
       break;
-    case 'close-menu':
-      store.showMenu = false;
+    case 'close-bottom-menu':
+      store.showBottomMenu = false;
       render();
       break;
     case 'open-victory':
       if (store.state.winner || store.state.draw) {
         clearVictoryModalTimer();
-        store.showMenu = false;
+        store.showBottomMenu = false;
         store.showVictoryModal = true;
         render();
       }
       break;
-    case 'variant-mixed':
-      if (store.variant !== 'mixed') {
-        store.variant = 'mixed';
-        saveGameVariant('mixed');
-        render();
-      }
-      break;
-    case 'variant-faction':
-      if (store.variant !== 'faction') {
-        store.variant = 'faction';
-        saveGameVariant('faction');
-        render();
-      }
-      break;
-    case 'menu-variant-mixed':
-      store.showMenu = false;
-      if (store.variant !== 'mixed' || getGameVariant(store.state) !== 'mixed') {
-        store.variant = 'mixed';
-        saveGameVariant('mixed');
-        resetGame();
-      } else {
-        render();
-      }
-      break;
-    case 'menu-variant-faction':
-      store.showMenu = false;
-      if (store.variant !== 'faction' || getGameVariant(store.state) !== 'faction') {
-        store.variant = 'faction';
-        saveGameVariant('faction');
-        resetGame();
-      } else {
-        render();
-      }
-      break;
-    case 'mode-pve':
-      store.showMenu = false;
-      if (store.mode !== 'pve') {
-        store.mode = 'pve';
-        store.humanSide = store.pveSide;
-        store.flippedView = store.humanSide === 'black';
-        resetGame();
-      } else {
-        render();
-      }
-      break;
-    case 'mode-pvp':
-      store.showMenu = false;
-      if (store.mode !== 'pvp') {
-        store.mode = 'pvp';
-        store.flippedView = false;
-        resetGame();
-      } else {
-        render();
-      }
-      break;
     case 'home-side-red':
-      store.pveSide = 'red';
-      render();
+      if (store.pveSide !== 'red') {
+        store.pveSide = 'red';
+        persistHomePreferences();
+        render();
+      }
       break;
     case 'home-side-black':
-      store.pveSide = 'black';
-      render();
-      break;
-    case 'side-red':
-      store.showMenu = false;
-      if (store.humanSide !== 'red' || store.pveSide !== 'red') {
-        store.pveSide = 'red';
-        store.humanSide = 'red';
-        store.flippedView = false;
-        resetGame();
-      } else {
-        render();
-      }
-      break;
-    case 'side-black':
-      store.showMenu = false;
-      if (store.humanSide !== 'black' || store.pveSide !== 'black') {
+      if (store.pveSide !== 'black') {
         store.pveSide = 'black';
-        store.humanSide = 'black';
-        store.flippedView = true;
-        resetGame();
-      } else {
+        persistHomePreferences();
         render();
       }
       break;
     case 'diff-easy':
-      store.difficulty = 'easy';
-      render();
+      if (store.difficulty !== 'easy') {
+        store.difficulty = 'easy';
+        persistHomePreferences();
+        render();
+      }
       break;
     case 'diff-medium':
-      store.difficulty = 'medium';
-      render();
+      if (store.difficulty !== 'medium') {
+        store.difficulty = 'medium';
+        persistHomePreferences();
+        render();
+      }
       break;
     case 'diff-hard':
-      store.difficulty = 'hard';
-      render();
+      if (store.difficulty !== 'hard') {
+        store.difficulty = 'hard';
+        persistHomePreferences();
+        render();
+      }
       break;
     case 'diff-master':
-      store.difficulty = 'master';
-      render();
-      break;
-    case 'toggle-capture-hint':
-      store.captureHintEnabled = !store.captureHintEnabled;
-      saveCaptureHintEnabled(store.captureHintEnabled);
-      refreshSelectionTargetRisks();
-      render();
+      if (store.difficulty !== 'master') {
+        store.difficulty = 'master';
+        persistHomePreferences();
+        render();
+      }
       break;
     case 'toggle-sound':
       sound.enabled = !sound.enabled;
       render();
       break;
     case 'open-rules':
-      store.showMenu = false;
+      store.showBottomMenu = false;
       store.showRulesModal = true;
       render();
       break;
@@ -5664,7 +5655,7 @@ document.addEventListener('click', (ev) => {
       render();
       break;
     case 'open-update-notice':
-      store.showMenu = false;
+      store.showBottomMenu = false;
       store.showUpdateNoticeModal = true;
       markUpdateNoticeSeen();
       void gameRecordRepo.markUpdateNoticeSeenInCloud(CURRENT_UPDATE_NOTICE.version);
@@ -5681,13 +5672,8 @@ document.addEventListener('click', (ev) => {
       render();
       break;
     case 'undo':
-      store.showMenu = false;
+      store.showBottomMenu = false;
       handleUndo();
-      break;
-    case 'flip-view':
-      store.showMenu = false;
-      store.flippedView = !store.flippedView;
-      render();
       break;
     case 'restart':
       resetGame();
@@ -5880,8 +5866,8 @@ document.addEventListener('keydown', (ev) => {
     } else if (store.showVictoryModal) {
       store.showVictoryModal = false;
       render();
-    } else if (store.showMenu) {
-      store.showMenu = false;
+    } else if (store.showBottomMenu) {
+      store.showBottomMenu = false;
       render();
     } else if (store.view === 'game' && store.selected) {
       clearSelection();
@@ -5951,7 +5937,7 @@ document.addEventListener('keydown', (ev) => {
   if (ev.key !== 'Enter' && ev.key !== ' ') return;
   if (!target || target.tagName === 'BUTTON') return;
   const card = target.closest<HTMLElement>(
-    '.mode-card[data-action], .resume-card[data-action], .records-entry-card[data-action], .record-item-main[data-action], .turn-badge[data-action]'
+    '.resume-card[data-action], .records-entry-card[data-action], .record-item-main[data-action], .turn-badge[data-action]'
   );
   if (card) {
     ev.preventDefault();
