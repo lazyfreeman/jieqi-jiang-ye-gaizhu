@@ -9,4 +9,3 @@ training/checkpoints_faction/
 training/datasets/
 training/datasets_faction/
 training/__pycache__/
-.agents/
